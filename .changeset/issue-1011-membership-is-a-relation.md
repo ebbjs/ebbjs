@@ -9,8 +9,10 @@ names `ebb/membership` any more. A projected-row result declares
 `membership:<entityId>` for each row it projects — derived from the ids alone,
 never from a value or a group list — through the `depend(dependencies, indices?)`
 seam #1007 added. A membership write now touches only the results holding that
-entity, a write to an entity no result projects touches none, and an invite (a
-new `ebb/grant` row) reaches no projected read. A `where("groups", …)` predicate
+entity, and a write to an entity no result projects touches none. An invite (a
+new `ebb/grant` row, a membership change naming model `ebb`) reaches no projected
+read that does not itself declare `ebb/link` or `ebb/group`: such a read observes
+the `ebb` row set, and that breadth is unchanged here. A `where("groups", …)` predicate
 keeps `scope:<groupId>` as its only membership dependency.
 
 `groupIds` is unchanged: still on every replica-backed query row, still

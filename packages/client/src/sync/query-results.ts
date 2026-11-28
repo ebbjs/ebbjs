@@ -26,8 +26,10 @@
  * `ebb/membership`: a `rows` result declares `membership:<entityId>` for each
  * row it projects, derived from the ids alone, and a `where("groups", …)`
  * predicate declares the group's `scope` key. Membership dispatch is therefore
- * proportional to the results holding the changed entity, and an invite — a new
- * `ebb/grant` row — reaches no projected result.
+ * proportional to the results holding the changed entity. An invite — a new
+ * `ebb/grant` row, which is a membership change naming model `ebb` — reaches no
+ * projected read that does not itself declare `ebb/link` or `ebb/group`, since
+ * such a read observes the `ebb` row set.
  *
  * A change is one of two kinds (#939). A content change names the components it
  * touched, so a result re-runs only when one of them is in its read set. A
@@ -317,7 +319,11 @@ export const createQueryResults = (
     memberships: ReadonlySet<string> | null,
   ): ReadonlyMap<string, ReadonlySet<string> | null> => {
     const named = new Map<string, string[]>();
-    for (const { index, key } of declared) named.set(index, [...(named.get(index) ?? []), key]);
+    for (const { index, key } of declared) {
+      const keys = named.get(index);
+      if (keys === undefined) named.set(index, [key]);
+      else keys.push(key);
+    }
     const keys = new Map<string, ReadonlySet<string> | null>(
       [...named].map(([index, keys]) => [index, new Set(keys)]),
     );
