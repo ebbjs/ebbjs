@@ -277,19 +277,18 @@ export const createQueryResults = (
     }));
   };
 
-  const resolvers = createIndexResolvers(replica);
+  const resolvers = createIndexResolvers();
   /** One name lookup per index, resolved the one way dispatch resolves it. */
-  const resolverCache = new Map<string, IndexResolver | null>();
+  const resolverCache = new Map<string, IndexResolver>();
   /**
    * The keys one change names, memoized for the batch: a result's re-check runs
-   * per touched entry, while the resolver reads the changed row, so without
-   * this a batch costs one read per result instead of one per change (#1011).
-   * The memo follows the replica's revision, because a resolver answers from
-   * the row as it stands now, not as it stood when the change was journaled.
+   * per touched entry, so without this the same change costs one resolution per
+   * result rather than one per change (#1011). A resolver answers from the
+   * change alone now (ADR 0006), so the memo is keyed by the change's revision.
    */
   let resolvedAt: Revision | null = null;
-  let resolved = new Map<string, readonly string[] | null>();
-  const resolveIndex = (index: string, change: ReplicaChange): readonly string[] | null => {
+  let resolved = new Map<string, readonly string[]>();
+  const resolveIndex = (index: string, change: ReplicaChange): readonly string[] => {
     if (resolvedAt !== replica.revision) {
       resolvedAt = replica.revision;
       resolved.clear();
@@ -302,7 +301,7 @@ export const createQueryResults = (
       resolve = resolverOf(resolvers, index);
       resolverCache.set(index, resolve);
     }
-    const keys = resolve === null ? null : resolve(change, index);
+    const keys = resolve(change, index);
     resolved.set(cacheKey, keys);
     return keys;
   };
