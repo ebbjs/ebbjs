@@ -151,15 +151,15 @@ docker run --rm --entrypoint sh "$IMAGE" -c '
 '
 
 # The release has to carry the gateway: the BEAM resolves it through
-# `Application.app_dir(:ebb_server, "priv/tsnode/ebb_tsnode")`, so a missing or
+# `Application.app_dir(:ebb_server, "priv/tssp/tssp")`, so a missing or
 # non-executable file is a boot failure for every tailscale deployment.
 log "bundled tailscale gateway"
-GATEWAY_PATH="$(docker run --rm --entrypoint sh "$IMAGE" -c 'ls /app/lib/ebb_server-*/priv/tsnode/ebb_tsnode' 2>/dev/null || true)"
+GATEWAY_PATH="$(docker run --rm --entrypoint sh "$IMAGE" -c 'ls /app/lib/ebb_server-*/priv/tssp/tssp' 2>/dev/null || true)"
 if [ -z "$GATEWAY_PATH" ]; then
-  echo "FAIL: no ebb_tsnode binary in the release (expected /app/lib/ebb_server-*/priv/tsnode/ebb_tsnode)"
+  echo "FAIL: no tssp binary in the release (expected /app/lib/ebb_server-*/priv/tssp/tssp)"
   exit 1
 fi
-if ! docker run --rm --entrypoint sh "$IMAGE" -c 'test -x /app/lib/ebb_server-*/priv/tsnode/ebb_tsnode'; then
+if ! docker run --rm --entrypoint sh "$IMAGE" -c 'test -x /app/lib/ebb_server-*/priv/tssp/tssp'; then
   echo "FAIL: ${GATEWAY_PATH} is not executable"
   exit 1
 fi
@@ -278,7 +278,7 @@ log "logs show a login URL, or why the node is not up"
 TAILSCALE_LOGS="$(docker logs "$NAME" 2>&1 || true)"
 if ! printf '%s\n' "$TAILSCALE_LOGS" | grep -Eq \
     -e 'tailscale login required: https://login\.tailscale\.com/a/' \
-    -e 'ebb_tsnode: control server unreachable or node not authorized'; then
+    -e 'tssp: control server unreachable or node not authorized'; then
   echo "FAIL: neither a login URL nor the control-unreachable message in the tailscale logs"
   printf '%s\n' "$TAILSCALE_LOGS" | tail -n 50
   exit 1

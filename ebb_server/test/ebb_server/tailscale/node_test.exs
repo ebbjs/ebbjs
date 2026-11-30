@@ -2,7 +2,7 @@ defmodule EbbServer.Tailscale.NodeTest do
   @moduledoc """
   Drives `EbbServer.Tailscale.Node` against a scripted stand-in for the Go
   gateway: a shell script that reads the configuration line, emits NDJSON the
-  way `ebb_tsnode` does, and then blocks on stdin until the BEAM closes it.
+  way `tssp` does, and then blocks on stdin until the BEAM closes it.
 
   The fixture proves the child-process contract from this side: what arrives on
   stdin, how each event is logged, and that a dead gateway is replaced. No test
@@ -23,7 +23,7 @@ defmodule EbbServer.Tailscale.NodeTest do
     original_level = Logger.level()
     Logger.configure(level: :info)
 
-    dir = Path.join(System.tmp_dir!(), "ebb_ts_node_#{System.unique_integer([:positive])}")
+    dir = Path.join(System.tmp_dir!(), "ebb_tssp_#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
 
     on_exit(fn ->
@@ -49,7 +49,16 @@ defmodule EbbServer.Tailscale.NodeTest do
                "tags" => ["tag:ebb"],
                "https" => "auto",
                "backend_addr" => "127.0.0.1:4000",
-               "proxy_secret" => @secret,
+               "ephemeral" => false,
+               "identity" => %{
+                 "login_header" => "Tailscale-User-Login",
+                 "name_header" => "Tailscale-User-Name",
+                 "user_id_header" => "X-Ebb-Tailscale-User-Id",
+                 "secret_header" => "X-Ebb-Tailscale-Secret",
+                 "secret" => @secret,
+                 "strip_prefixes" => ["tailscale-", "x-ebb-tailscale-"],
+                 "strip_headers" => ["x-ebb-actor-id"]
+               },
                "qr" => true
              }
     end
@@ -279,7 +288,7 @@ defmodule EbbServer.Tailscale.NodeTest do
         end)
 
       assert log =~ "tailscale node is serving https://ebb.example.ts.net"
-      assert log =~ "ebb_tsnode: control server unreachable"
+      assert log =~ "tssp: control server unreachable"
     end
   end
 
@@ -296,13 +305,13 @@ defmodule EbbServer.Tailscale.NodeTest do
           wait_for_status(pid)
         end)
 
-      assert log =~ "ebb_tsnode: control unreachable"
+      assert log =~ "tssp: control unreachable"
     end
 
     test "forwards a non-JSON line such as a Go stderr log", %{dir: dir} do
       lines = [
         "2026/01/01 tsnet: dial tcp: connection refused",
-        "ebb_tsnode: already prefixed",
+        "tssp: already prefixed",
         event(running(tags: ["tag:ebb"]))
       ]
 
@@ -312,9 +321,9 @@ defmodule EbbServer.Tailscale.NodeTest do
           wait_for_status(pid)
         end)
 
-      assert log =~ "ebb_tsnode: 2026/01/01 tsnet: dial tcp: connection refused"
-      assert log =~ "ebb_tsnode: already prefixed"
-      refute log =~ "ebb_tsnode: ebb_tsnode:"
+      assert log =~ "tssp: 2026/01/01 tsnet: dial tcp: connection refused"
+      assert log =~ "tssp: already prefixed"
+      refute log =~ "tssp: tssp:"
     end
 
     test "survives a line longer than the port's line limit", %{dir: dir} do
@@ -334,7 +343,7 @@ defmodule EbbServer.Tailscale.NodeTest do
       assert log =~ "tailscale node is serving"
       # The overlong line is forwarded as a fragment rather than stored, which
       # is how the dropped chunk shows up: the log carries its tail.
-      assert log =~ "ebb_tsnode: aaa"
+      assert log =~ "tssp: aaa"
     end
   end
 
@@ -371,8 +380,8 @@ defmodule EbbServer.Tailscale.NodeTest do
           GenServer.stop(pid)
         end)
 
-      assert log =~ "ebb_tsnode exited with status 3"
-      assert log =~ "ebb_tsnode restarting in 10ms (attempt 1)"
+      assert log =~ "tssp exited with status 3"
+      assert log =~ "tssp restarting in 10ms (attempt 1)"
 
       # A fresh OS process means a fresh port, so the replacement really is a
       # new child rather than the dead one being reused.
@@ -384,13 +393,13 @@ defmodule EbbServer.Tailscale.NodeTest do
       pid =
         start_node!(dir, [event(running(tags: ["tag:ebb"]))],
           tags: ["tag:ebb"],
-          name: :ebb_tsnode_test
+          name: :tssp_test
         )
 
       wait_for_status(pid)
 
-      assert Process.whereis(:ebb_tsnode_test) == pid
-      assert Node.status(:ebb_tsnode_test)["tags"] == ["tag:ebb"]
+      assert Process.whereis(:tssp_test) == pid
+      assert Node.status(:tssp_test)["tags"] == ["tag:ebb"]
     end
 
     test "ignores a message that is not from the port it owns", %{dir: dir} do
@@ -421,7 +430,7 @@ defmodule EbbServer.Tailscale.NodeTest do
           assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
         end)
 
-      assert log =~ "ebb_tsnode exited with status #{Node.fatal_exit_status()} (fatal"
+      assert log =~ "tssp exited with status #{Node.fatal_exit_status()} (fatal"
       refute log =~ "restarting in"
     end
 
@@ -478,7 +487,7 @@ defmodule EbbServer.Tailscale.NodeTest do
   # The same file the Go suite asserts its emitter against, so the fixture stops
   # being our own idea of the protocol.
   defp transcript do
-    "../../../tsnode/testdata/events.ndjson"
+    "../../support/gateway_events.ndjson"
     |> Path.expand(__DIR__)
     |> File.read!()
     |> String.split("\n", trim: true)
@@ -555,10 +564,10 @@ defmodule EbbServer.Tailscale.NodeTest do
     :exit, _reason -> :ok
   end
 
-  # A stand-in for `ebb_tsnode`: one config line in, scripted NDJSON out, then
+  # A stand-in for `tssp`: one config line in, scripted NDJSON out, then
   # it blocks on stdin the way the real gateway does until the port closes.
   defp write_fixture!(dir, lines, exit_status, stubborn) do
-    path = Path.join(dir, "ebb_tsnode")
+    path = Path.join(dir, "tssp")
 
     script =
       [

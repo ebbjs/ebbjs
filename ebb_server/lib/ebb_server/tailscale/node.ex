@@ -1,6 +1,6 @@
 defmodule EbbServer.Tailscale.Node do
   @moduledoc """
-  Owns the embedded `ebb_tsnode` gateway and turns its output into logs.
+  Owns the embedded `tssp` gateway and turns its output into logs.
 
   The gateway is an ordinary executable rather than an Erlang port-protocol
   peer: the BEAM writes one JSON configuration line to its stdin and reads one
@@ -34,9 +34,9 @@ defmodule EbbServer.Tailscale.Node do
 
   @expiry_warning_days 14
 
-  # `contract.json` pins this for both sides: `ebb_server/tsnode/main.go` exits
-  # with it when the next attempt cannot succeed either, so the child is not
-  # restarted. Not 2, which is the Go runtime's status for an unrecovered panic.
+  # The gateway contract pins this for both sides: tssp exits with it when the
+  # next attempt cannot succeed either, so the child is not restarted. Not 2,
+  # which is the Go runtime's status for an unrecovered panic.
   @fatal_exit_status 78
 
   # The drain budget sits between the gateway's own 3s shutdown and the
@@ -80,7 +80,8 @@ defmodule EbbServer.Tailscale.Node do
   def last_login_url(server \\ __MODULE__), do: GenServer.call(server, :last_login_url)
 
   @doc false
-  # Exposed for the contract test, which pins it against `tsnode/contract.json`.
+  # Exposed for the contract test, which pins it against
+  # `test/support/gateway_contract.json`.
   def fatal_exit_status, do: @fatal_exit_status
 
   defp gen_server_opts(opts) do
@@ -131,13 +132,13 @@ defmodule EbbServer.Tailscale.Node do
 
     if status == @fatal_exit_status do
       Logger.error(
-        "ebb_tsnode exited with status #{status} (fatal: the next attempt cannot " <>
+        "tssp exited with status #{status} (fatal: the next attempt cannot " <>
           "succeed), so the gateway is not being restarted"
       )
 
       {:stop, :normal, state}
     else
-      Logger.warning("ebb_tsnode exited with status #{status}")
+      Logger.warning("tssp exited with status #{status}")
       {:noreply, schedule_restart(state)}
     end
   end
@@ -165,7 +166,7 @@ defmodule EbbServer.Tailscale.Node do
     try do
       stop_child(state.port, state.shutdown_timeout_ms)
     rescue
-      error -> Logger.error("ebb_tsnode shutdown failed: #{Exception.message(error)}")
+      error -> Logger.error("tssp shutdown failed: #{Exception.message(error)}")
     end
 
     :ok
@@ -202,6 +203,24 @@ defmodule EbbServer.Tailscale.Node do
     ]
   end
 
+  # The identity payload is the only place the gateway learns what to inject.
+  # Header names and strip rules are pinned to the checked-in gateway contract
+  # by `GatewayContractTest`; a rename fails there instead of 401ing every
+  # proxied request.
+  @doc false
+  @spec gateway_identity(String.t() | nil) :: map()
+  def gateway_identity(secret) do
+    %{
+      "login_header" => "Tailscale-User-Login",
+      "name_header" => "Tailscale-User-Name",
+      "user_id_header" => "X-Ebb-Tailscale-User-Id",
+      "secret_header" => "X-Ebb-Tailscale-Secret",
+      "secret" => secret || "",
+      "strip_prefixes" => ["tailscale-", "x-ebb-tailscale-"],
+      "strip_headers" => ["x-ebb-actor-id"]
+    }
+  end
+
   # The stdin payload is the whole contract with the Go side: string keys, and
   # the empty string instead of `null` for an unset option so the Go side keeps
   # plain string fields.
@@ -214,7 +233,8 @@ defmodule EbbServer.Tailscale.Node do
       "tags" => config.tags,
       "https" => config.https,
       "backend_addr" => config.backend_addr,
-      "proxy_secret" => Map.get(config, :proxy_secret) || "",
+      "ephemeral" => false,
+      "identity" => gateway_identity(Map.get(config, :proxy_secret)),
       "qr" => config.qr
     }
   end
@@ -369,16 +389,16 @@ defmodule EbbServer.Tailscale.Node do
   end
 
   defp error(event, state) do
-    Logger.error("ebb_tsnode: #{event["message"] || Jason.encode!(event)}")
+    Logger.error("tssp: #{event["message"] || Jason.encode!(event)}")
     {:noreply, state}
   end
 
   defp forward(line, state) do
-    # The Go side prefixes its own lines; tsnet's `UserLogf` lines arrive bare.
-    if String.starts_with?(line, "ebb_tsnode: ") do
+    # tssp prefixes its own lines; tsnet's `UserLogf` lines arrive bare.
+    if String.starts_with?(line, "tssp: ") do
       Logger.warning(line)
     else
-      Logger.warning("ebb_tsnode: #{line}")
+      Logger.warning("tssp: #{line}")
     end
 
     {:noreply, state}
@@ -388,7 +408,7 @@ defmodule EbbServer.Tailscale.Node do
     attempts = state.attempts + 1
     delay = min(state.backoff_initial_ms * Integer.pow(2, attempts - 1), state.backoff_max_ms)
 
-    Logger.warning("ebb_tsnode restarting in #{delay}ms (attempt #{attempts})")
+    Logger.warning("tssp restarting in #{delay}ms (attempt #{attempts})")
     Process.send_after(self(), :restart, delay)
 
     %{state | attempts: attempts}

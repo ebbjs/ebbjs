@@ -65,13 +65,13 @@ defmodule EbbServer.Tailscale.ConfigTest do
 
     test "defaults the proxy binary to the bundled gateway" do
       System.put_env("EBB_TAILSCALE_NODE", "external")
-      expected = Application.app_dir(:ebb_server, "priv/tsnode/ebb_tsnode")
+      expected = Application.app_dir(:ebb_server, "priv/tssp/tssp")
 
       assert %{proxy_bin: ^expected} = Config.resolve(@data_dir, 4000)
     end
 
     test "names the variable and the override when the binary is missing" do
-      missing = "/nonexistent/ebb_tsnode"
+      missing = "/nonexistent/tssp"
       System.put_env("EBB_TAILSCALE_PROXY_BIN", missing)
 
       error = assert_raise RuntimeError, fn -> Config.resolve(@data_dir, 4000) end
@@ -269,9 +269,9 @@ defmodule EbbServer.Tailscale.ConfigTest do
 
     test "is not required for an external node" do
       System.put_env("EBB_TAILSCALE_NODE", "external")
-      System.put_env("EBB_TAILSCALE_PROXY_BIN", "/nonexistent/ebb_tsnode")
+      System.put_env("EBB_TAILSCALE_PROXY_BIN", "/nonexistent/tssp")
 
-      assert %{node: :external, proxy_bin: "/nonexistent/ebb_tsnode"} =
+      assert %{node: :external, proxy_bin: "/nonexistent/tssp"} =
                Config.resolve(@data_dir, 4000)
     end
   end

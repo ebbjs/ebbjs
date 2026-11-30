@@ -6,30 +6,28 @@
 # builder's glibc and OpenSSL, so a release built on a newer host libc fails to
 # load on the runtime base below.
 #
-# The Tailscale gateway (`ebb_server/tsnode`) is a static Go binary that the
-# release has to carry, so its stage precedes the Elixir builder. Nothing from
-# this stage reaches the runtime image except the binary itself: the runtime
-# has no Go toolchain and no gateway source.
+# The Tailscale gateway (`tssp`) is a static Go binary that the release has to
+# carry, so its stage precedes the Elixir builder. Nothing from this stage
+# reaches the runtime image except the binary itself: the runtime has no Go
+# toolchain and no gateway source.
 #
-# Tag + digest pin: `golang:1.27.3-bookworm` is the Go release that
-# `ebb_server/tsnode/go.mod` requires, and bookworm keeps the Go toolchain on
-# the same libc family as the Elixir base; refresh the digest deliberately when
-# bumping Go.
-FROM golang:1.27.3-bookworm@sha256:b08bc99468058b6d8a0ada17fa54996b910d5e82a7e95bee0372e3bd98415258 AS tsnode
+# tssp lives in its own repository. `scripts/build-tssp.sh` installs the pinned
+# release with cgo disabled and the `ts_omit_logtail` build tag, matching the
+# old gateway's no-phone-home behavior. bookworm keeps the Go toolchain on the
+# same libc family as the Elixir base.
+FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS tssp
+
+ARG TSSP_VERSION=v0.1.0
 
 WORKDIR /src
 
-# `scripts/build-tsnode.sh` derives its output path from the repository root,
-# so this stage mirrors the repository layout instead of passing a path the
-# script and CI would then have to agree on separately.
-COPY ebb_server/tsnode/go.mod ebb_server/tsnode/go.sum ./ebb_server/tsnode/
-RUN cd ebb_server/tsnode && go mod download
-
-COPY ebb_server/tsnode ./ebb_server/tsnode
-COPY scripts/build-tsnode.sh ./scripts/build-tsnode.sh
-RUN mkdir -p ebb_server/priv/tsnode && \
-    bash scripts/build-tsnode.sh && \
-    test -x ebb_server/priv/tsnode/ebb_tsnode
+# `scripts/build-tssp.sh` derives its output path from the repository root, so
+# this stage mirrors the repository layout instead of passing a path the script
+# and CI would then have to agree on separately.
+COPY scripts/build-tssp.sh ./scripts/build-tssp.sh
+RUN mkdir -p ebb_server/priv/tssp && \
+    EBB_TSSP_VERSION="${TSSP_VERSION}" bash scripts/build-tssp.sh && \
+    test -x ebb_server/priv/tssp/tssp
 
 # Tag + digest pin: `elixir:1.17.3-otp-27` is the Elixir 1.17 / OTP 27 pair that
 # `ebb_server/mix.exs` and `.tool-versions` target; refresh the digest
@@ -68,9 +66,9 @@ COPY ebb_server/lib ./lib
 COPY ebb_server/priv ./priv
 
 # `EbbServer.Tailscale.Node` resolves the gateway through
-# `Application.app_dir(:ebb_server, "priv/tsnode/ebb_tsnode")`, so it has to be
-# in the app priv before `mix release` snapshots it.
-COPY --from=tsnode --chmod=0755 /src/ebb_server/priv/tsnode/ebb_tsnode ./priv/tsnode/ebb_tsnode
+# `Application.app_dir(:ebb_server, "priv/tssp/tssp")`, so it has to be in the
+# app priv before `mix release` snapshots it.
+COPY --from=tssp --chmod=0755 /src/ebb_server/priv/tssp/tssp ./priv/tssp/tssp
 
 # `elixirc_paths(:prod)` is `["lib"]`, so `test/` and `bench/` never reach the
 # compiler and are not part of the build context.
@@ -81,7 +79,7 @@ RUN mix compile
 # content the release would otherwise drop silently.
 RUN mix release && \
     test -f _build/prod/rel/ebb_server/lib/ebb_server-*/priv/runner/main.js && \
-    test -x _build/prod/rel/ebb_server/lib/ebb_server-*/priv/tsnode/ebb_tsnode
+    test -x _build/prod/rel/ebb_server/lib/ebb_server-*/priv/tssp/tssp
 
 # Same Debian release as the builder: the bundled ERTS and the NIFs inside the
 # release are linked against bookworm's glibc 2.36 and OpenSSL 3.

@@ -27,7 +27,7 @@ defmodule EbbServer.Tailscale.Config do
   @default_node :embedded
   @default_hostname "ebb"
   @default_https "auto"
-  @default_proxy_bin "priv/tsnode/ebb_tsnode"
+  @default_proxy_bin "priv/tssp/tssp"
 
   # Tailscale tag names are DNS-label-like and always prefixed; a value that
   # does not match is a typo that would otherwise register the node untagged.
@@ -93,7 +93,7 @@ defmodule EbbServer.Tailscale.Config do
       EBB_TAILSCALE_NODE=embedded but the gateway binary is missing or not executable:
       #{inspect(path)}
 
-      Build it with `bash scripts/build-tsnode.sh` (the release image does this at
+      Build it with `bash scripts/build-tssp.sh` (the release image does this at
       build time), point EBB_TAILSCALE_PROXY_BIN at an executable, or set
       EBB_TAILSCALE_NODE=external when another process already fronts this server.
       """

@@ -258,13 +258,19 @@ $ docker compose --profile tailscale up ebb-tailscale
 
 #### Node state and persistence
 
-The node's registration lives in `EBB_TAILSCALE_STATE_DIR`, default
-`<EBB_DATA_DIR>/tailscale` (`/app/data/tailscale` in the image), and must be on
-the volume. A restart with that directory reuses the existing node and does not
-ask for authorization again. Deleting the volume — or just that directory —
-re-registers the node: it appears as a new device in the tailnet and prints a
-new login URL, so the old device stays behind until removed from the admin
-console.
+The node's registration lives at
+`<EBB_TAILSCALE_STATE_DIR>/<hostname>/tailscaled.state` (by default
+`<EBB_DATA_DIR>/tailscale/<hostname>`, and `/app/data/tailscale/<hostname>` in
+the image), and must be on the volume. A restart with that directory reuses the
+existing node and does not ask for authorization again. Deleting the volume —
+or just that directory — re-registers the node: it appears as a new device in
+the tailnet and prints a new login URL, so the old device stays behind until
+removed from the admin console.
+
+The old bespoke gateway stored its state directly in
+`<EBB_TAILSCALE_STATE_DIR>/tailscaled.state`. Upgrading to tssp uses the
+per-hostname layout, so an existing installation registers once as a new device;
+remove the old device from the tailnet afterwards.
 
 The directory is part of the data you back up; see [Persistence, upgrades, and
 backups](#5-persistence-upgrades-and-backups). Restoring it restores the same
@@ -352,7 +358,7 @@ does not spawn a gateway.
 | Variable                     | Default                                    | Description                                                                                     |
 | ---------------------------- | ------------------------------------------ | ----------------------------------------------------------------------------------------------- |
 | `EBB_TAILSCALE_NODE`         | `embedded` in the image, `external` in dev | Who runs the node: the bundled gateway, or the operator's `tailscale serve` / sidecar           |
-| `EBB_TAILSCALE_STATE_DIR`    | `<EBB_DATA_DIR>/tailscale`                 | tsnet state directory. Must be on the volume, or every restart re-registers.                    |
+| `EBB_TAILSCALE_STATE_DIR`    | `<EBB_DATA_DIR>/tailscale`                 | Base tsnet state directory; tssp stores `<dir>/<hostname>`. Must be on the volume.              |
 | `EBB_TAILSCALE_HOSTNAME`     | `ebb`                                      | MagicDNS hostname; the node is `<hostname>.<tailnet>.ts.net`.                                   |
 | `EBB_TAILSCALE_AUTHKEY`      | (unset)                                    | Optional auth key for unattended registration. The state directory is the normal path.          |
 | `EBB_TAILSCALE_CONTROL_URL`  | (unset)                                    | Self-hosted control server (Headscale). Untested.                                               |
@@ -360,7 +366,7 @@ does not spawn a gateway.
 | `EBB_TAILSCALE_REQUIRE_TAGS` | `false`                                    | Stop the gateway rather than warn when requested tags were not applied.                         |
 | `EBB_TAILSCALE_HTTPS`        | `auto`                                     | `auto`, `on`, or `off`; see [HTTPS](#https).                                                    |
 | `EBB_TAILSCALE_QR`           | `true`                                     | Render the login URL as an ASCII QR in the logs.                                                |
-| `EBB_TAILSCALE_PROXY_BIN`    | bundled `ebb_tsnode`                       | Gateway path override for dev and tests. Embedded mode fails at boot if it is not executable.   |
+| `EBB_TAILSCALE_PROXY_BIN`    | bundled `tssp`                             | Gateway path override for dev and tests. Embedded mode fails at boot if it is not executable.   |
 
 #### Health and operations
 
@@ -658,11 +664,18 @@ and prints a fresh URL.
   anonymous volume is writable out of the box.
 - **Bundled ERTS.** The release carries its own Erlang runtime; the container is
   `exec`'d into the BEAM, so the BEAM is PID 1 and shuts down on `SIGTERM`.
-- **Bundled gateway.** The embedded Tailscale gateway (`ebb_server/tsnode`) is
-  built in a pinned Go builder stage by `scripts/build-tsnode.sh` and copied
-  into the release as `priv/tsnode/ebb_tsnode`. It is a static binary on
-  tsnet's userspace network stack: no `/dev/net/tun`, no root, no privileged
-  port. The runtime image keeps no Go toolchain and no gateway source.
+- **Bundled gateway.** The embedded Tailscale gateway is
+  [`tssp`](https://github.com/drewlyton/tssp), installed in a pinned Go builder
+  stage by `scripts/build-tssp.sh` and copied into the release as
+  `priv/tssp/tssp`. It is a static binary on tsnet's userspace network stack:
+  no `/dev/net/tun`, no root, no privileged port. The runtime image keeps no Go
+  toolchain and no gateway source.
+- **Gateway state.** tssp stores state at
+  `<EBB_TAILSCALE_STATE_DIR>/<hostname>/tailscaled.state` and registers a
+  non-ephemeral node. An interactive login survives restarts; the node is not
+  reaped when it goes offline. Installations from the old bespoke gateway will
+  register once as a new device because the layout changed, so remove the old
+  device from the tailnet after upgrading.
 - **Size.** The gateway stage adds its ~22 MiB static binary to the runtime
   image (267 MiB with it), and the smoke test fails if the image grows past
   300 MiB; the image job reports the measured size for a release.
@@ -696,16 +709,18 @@ contract fails CI instead of shipping. Tagged releases publish
 `.github/workflows/release-image.yml`, which then pulls the pushed digest back
 and runs the same script against it.
 
-### Automated tailnet harness
+### Real-tailnet test
 
-`scripts/tsnode-e2e.sh` (CI job `tsnode-e2e`) runs the real gateway binary
-against a real Headscale control plane and a second real tailnet node, then
-asserts that the backend receives the connecting user's identity, that a
-peer-supplied identity or `X-Forwarded-For` is stripped, and that an SSE stream
-is not buffered. It needs Docker, Go, Node, and curl.
+The old Headscale harness was removed with the bespoke gateway. tssp carries a
+build-tagged real-tailnet test in its own repository; it creates an ephemeral
+node and drives the gateway through a fake backend:
 
-Headscale keeps a user identity on tagged nodes, unlike Tailscale, so the
-tagged-peer rejection and TLS below still need the manual run.
+```console
+$ TSSP_TEST_AUTHKEY=tskey-auth-... go test -tags tailscale -run TestRealTailnet -v
+```
+
+The manual acceptance below still covers TLS and identity from a real user
+device, which the automated test cannot do without an interactive login.
 
 ### Manual acceptance on a real tailnet
 
