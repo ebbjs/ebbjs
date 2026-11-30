@@ -1569,12 +1569,20 @@ describe("subscription registry: the lease watchdog (#944)", () => {
  * answered more narrowly would re-run for a change nobody made.
  */
 describe("subscriptions: index keys as a result sees them", () => {
+  /** Nothing moved: every journal entry states all three parts (ADR 0006). */
+  const noMovement = {
+    edges: [],
+    existence: { added: [], removed: [] },
+    membership: { before: null, after: null },
+  } as const;
+
   const content = (id: string, components: readonly string[]): ReplicaChange => ({
     revision: 1,
     id,
     kind: "content",
     deleted: false,
     components,
+    delta: noMovement,
   });
 
   const refile = (id: string, entityId: string): ReplicaChange => ({
@@ -1584,6 +1592,7 @@ describe("subscriptions: index keys as a result sees them", () => {
     deleted: false,
     components: ["ebb/membership"],
     delta: {
+      ...noMovement,
       membership: {
         before: { entityId, groupId: "grp_2" },
         after: { entityId, groupId: "grp_3" },
