@@ -390,8 +390,10 @@ projected from the row index, one lookup per row, so no read declares
 `ebb/membership`: a projected-row result declares `membership:<entityId>` for
 each row it holds, and a `where("groups", …)` predicate declares the group's
 `scope` key. A membership write therefore touches only the results that hold
-that entity — a write to a row no result projects touches none, and an invite
-(a new `ebb/grant` row) no longer reaches projected reads.
+that entity — a write to a row no result projects touches none. An invite (a new
+`ebb/grant` row) no longer reaches a plain projected read, though one that
+declares `ebb/link` or `ebb/group` still observes the `ebb` row set and is
+touched.
 
 ## Seeding fixtures
 
