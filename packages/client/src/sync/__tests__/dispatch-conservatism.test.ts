@@ -659,7 +659,9 @@ const step = (h: Harness, random: () => number): string => {
   }
 
   if (kind === 8 && total > 8) {
-    const subject = pick(random, [...pages, ...todos, ...users, ...labels]);
+    // A membership row is evictable too, and an evicted one no longer states
+    // the entity it filed — the departure path this guard exists to cover.
+    const subject = pick(random, [...pages, ...todos, ...users, ...labels, ...membershipRows]);
     if (subject === undefined) return "evict: no rows";
     replica.evict([subject]);
     return `evict ${subject}`;
