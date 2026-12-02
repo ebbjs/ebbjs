@@ -87,7 +87,7 @@ mix openapi.gen.spec
 | `EBB_CORS_ALLOW_ANY`         | (unset)                                     | `1` admits every browser origin; overrides the mode default and logs at boot.          |
 | `EBB_FUNCTIONS_ENABLED`      | compiled `:functions, enabled`              | Enable the `/functions` routes, store, and bundle cache (`true`/`false`, `1`/`0`).     |
 | `EBB_TAILSCALE_NODE`         | `embedded` in the image / `external` in dev | Who runs the node: the bundled gateway, or the operator's `tailscale serve` / sidecar. |
-| `EBB_TAILSCALE_STATE_DIR`    | `<EBB_DATA_DIR>/tailscale`                  | tsnet state directory; must be on the volume or every restart re-registers.            |
+| `EBB_TAILSCALE_STATE_DIR`    | `<EBB_DATA_DIR>/tailscale`                  | Base tsnet state directory; tssp stores `<dir>/<hostname>`. Must be on the volume.     |
 | `EBB_TAILSCALE_HOSTNAME`     | `ebb`                                       | MagicDNS hostname; the node is `<hostname>.<tailnet>.ts.net`.                          |
 | `EBB_TAILSCALE_AUTHKEY`      | (unset)                                     | Optional auth key for unattended registration; the state directory is the normal path. |
 | `EBB_TAILSCALE_CONTROL_URL`  | (unset)                                     | Self-hosted control server (Headscale). Untested.                                      |
@@ -95,7 +95,7 @@ mix openapi.gen.spec
 | `EBB_TAILSCALE_REQUIRE_TAGS` | `false`                                     | Stop the gateway instead of warning when requested tags were not applied.              |
 | `EBB_TAILSCALE_HTTPS`        | `auto`                                      | Tailnet listener: `auto` (TLS when the tailnet serves certs), `on`, or `off`.          |
 | `EBB_TAILSCALE_QR`           | `true`                                      | Render the login URL as an ASCII QR in the logs.                                       |
-| `EBB_TAILSCALE_PROXY_BIN`    | bundled `ebb_tsnode`                        | Gateway path override for dev and tests.                                               |
+| `EBB_TAILSCALE_PROXY_BIN`    | bundled `tssp`                              | Gateway path override for dev and tests.                                               |
 
 Auth — and, for the same reason, the `EBB_TAILSCALE_*` settings — has its
 precedence reversed: `EBB_AUTH_MODE` and `EBB_AUTH_URL` win over the compiled
@@ -126,16 +126,19 @@ identity it cannot know in advance.
 `external` in `config/dev.exs`) boot resolves the `EBB_TAILSCALE_*` settings,
 mints the per-boot `x-ebb-tailscale-secret` before Bandit starts, and starts
 `EbbServer.Tailscale.Node` after Bandit, so the backend exists before the
-gateway accepts tailnet traffic. The gateway is built from `ebb_server/tsnode`
-by `scripts/build-tsnode.sh` and bundled into the release's
-`priv/tsnode/ebb_tsnode`; a gateway that exits is restarted with exponential
-backoff, and the last `running` status is kept for
-`EbbServer.Tailscale.Node.status/1`. The secret is minted at boot unless one
-is already configured (tests or an operator override): `:tailscale_proxy_secret`
-is set from that value for the embedded node and left unset in external mode,
-where the loopback peer is the only credential.
-First-login URL and QR, state directory, tags and key expiry, and the HTTPS
-modes are operator-facing detail in
+gateway accepts tailnet traffic. The gateway is
+[`tssp`](https://github.com/drewlyton/tssp), installed at the release pinned by
+`scripts/build-tssp.sh` and bundled into the release's `priv/tssp/tssp`. It
+injects the identity payload from `EbbServer.Tailscale.Node`,
+carries the proxy secret in `X-Ebb-Tailscale-Secret`, and registers a
+non-ephemeral node so an interactive login survives restarts. A gateway that
+exits is restarted with exponential backoff, and the last `running` status is
+kept for `EbbServer.Tailscale.Node.status/1`. The secret is minted at boot
+unless one is already configured (tests or an operator override):
+`:tailscale_proxy_secret` is set from that value for the embedded node and left
+unset in external mode, where the loopback peer is the only credential.
+Interactive login, QR rendering, the per-hostname state directory, tags and key
+expiry, and the HTTPS modes are operator-facing detail in
 [`docs/self-hosting.md`](../docs/self-hosting.md#tailscale-identity).
 
 `EBB_PORT` and `EBB_DATA_DIR` keep the opposite precedence: a compiled

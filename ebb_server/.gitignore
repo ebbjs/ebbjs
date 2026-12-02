@@ -5,5 +5,5 @@
 erl_crash.dump
 .elixir_ls/
 
-# Built by scripts/build-tsnode.sh; the image compiles its own copy.
-/priv/tsnode/
+# Built by scripts/build-tssp.sh; the image installs its own copy.
+/priv/tssp/

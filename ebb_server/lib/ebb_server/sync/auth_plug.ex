@@ -39,9 +39,10 @@ defmodule EbbServer.Sync.AuthPlug do
 
   @loopback_addresses [{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}]
 
-  # The embedded gateway writes these names in `ebb_server/tsnode/proxy.go`.
-  # `ebb_server/tsnode/headers.json` is the contract both suites assert against,
-  # so a rename on one side fails a test instead of a 401 on every request.
+  # The embedded gateway writes these names from its `identity` config.
+  # `test/support/gateway_contract.json` is the contract the gateway payload
+  # test asserts against, so a rename fails a test instead of a 401 on every
+  # request.
   @login_header "tailscale-user-login"
   @name_header "tailscale-user-name"
   @user_id_header "x-ebb-tailscale-user-id"
@@ -218,7 +219,7 @@ defmodule EbbServer.Sync.AuthPlug do
   end
 
   @doc false
-  # Exposed so the suite can pin these names against `tsnode/headers.json`
+  # Exposed so the suite can pin these names against the gateway contract
   # without restating them, which is what let a rename drift before.
   def tailscale_header_names do
     %{

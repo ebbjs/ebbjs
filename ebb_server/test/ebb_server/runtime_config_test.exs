@@ -255,7 +255,7 @@ defmodule EbbServer.RuntimeConfigTest do
 
       dir = Path.join(System.tmp_dir!(), "ebb_ts_app_#{System.unique_integer([:positive])}")
       File.mkdir_p!(dir)
-      bin = Path.join(dir, "ebb_tsnode")
+      bin = Path.join(dir, "tssp")
       File.write!(bin, "#!/bin/sh\nexit 0\n")
       File.chmod!(bin, 0o755)
 
@@ -314,7 +314,7 @@ defmodule EbbServer.RuntimeConfigTest do
 
     test "writes the boot failure to stderr before raising", %{data_dir: dir} do
       System.put_env("EBB_TAILSCALE_NODE", "embedded")
-      System.put_env("EBB_TAILSCALE_PROXY_BIN", "/nonexistent/ebb_tsnode")
+      System.put_env("EBB_TAILSCALE_PROXY_BIN", "/nonexistent/tssp")
 
       stderr =
         capture_io(:stderr, fn ->

@@ -86,24 +86,24 @@ for missing build output and points back here if you skipped it.
 
 See `ebb_server/README.md` for the Elixir server's own setup notes.
 
-### Tailscale gateway (`ebb_server/tsnode`)
+### Tailscale gateway (`tssp`)
 
-The embedded gateway is Go; the version is pinned in `ebb_server/.tool-versions`
-(`asdf plugin add golang && asdf install`). Three loops, cheapest first:
+The embedded gateway is [`tssp`](https://github.com/drewlyton/tssp), a separate
+Go project pinned by `scripts/build-tssp.sh`. It is not built from this
+repository.
 
 ```bash
-bash scripts/check-tsnode-contract.sh  # Go↔BEAM contract, seconds (pre-commit)
-bash scripts/dev-tsnode.sh             # gateway + stub backend, no tailnet
-bash scripts/tsnode-e2e.sh             # real Headscale + real client, Docker
+bash scripts/build-tssp.sh             # install the pinned release into priv/tssp/tssp
+bash scripts/docker-smoke-test.sh      # image-level check, needs Docker
 ```
 
-`scripts/tsnode-e2e.sh` is also the `tsnode-e2e` CI job: it runs the real binary
-against a real control plane and asserts that identity reaches the backend
-through `WhoIs`.
+The gateway's own tests live in its repository: `go test ./...`, plus
+`go test -tags tailscale -run TestRealTailnet -v` with `TSSP_TEST_AUTHKEY` for a
+real tailnet. The BEAM side pins the identity payload against
+`ebb_server/test/support/gateway_contract.json` in `mix test`.
 
-Hooks are fast by design. `pre-commit` runs formatters, `gofmt`, and the
-contract check, scoped to the staged side (seconds). `pre-push` runs
-`mix compile --warnings-as-errors` and `go test`, nothing more. The Elixir
-suite, Credo, the Docker smoke test, and the Headscale harness run in CI, which
-gates every merge; run `pnpm test`, `mix test`, or `mix credo --strict` yourself
-when you want them before pushing.
+Hooks are fast by design. `pre-commit` runs formatters on the staged side
+(seconds); `pre-push` runs `mix compile --warnings-as-errors`. The Elixir suite,
+Credo, and the Docker smoke test run in CI, which gates every merge; run
+`pnpm test`, `mix test`, or `mix credo --strict` yourself when you want them
+before pushing.
