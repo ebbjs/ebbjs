@@ -10,9 +10,11 @@ defmodule EbbServer.Tailscale.Node do
   either half can be replaced without the other.
 
   A gateway that exits is restarted with exponential backoff, because the usual
-  reason is a control-plane outage the operator cannot act on. The attempt
-  counter resets on `running`, so a node that never reaches the tailnet retries
-  slowly instead of hammering the control plane.
+  reason is a control-plane outage the operator cannot act on. An exit the node
+  did not fail on is the exception: 0 is a shutdown after stdin closed or a
+  terminating signal, and 78 is a failure no retry can fix, so neither is
+  restarted. The attempt counter resets on `running`, so a node that never
+  reaches the tailnet retries slowly instead of hammering the control plane.
 
   The node stops itself when tags were requested, Tailscale applied none of
   them, and `EBB_TAILSCALE_REQUIRE_TAGS` is set. A tagged node is the
@@ -38,6 +40,10 @@ defmodule EbbServer.Tailscale.Node do
   # next attempt cannot succeed either, so the child is not restarted. Not 2,
   # which is the Go runtime's status for an unrecovered panic.
   @fatal_exit_status 78
+
+  # tssp exits 0 when stdin closes (its shutdown request) and when it is
+  # terminated. Neither is a failure, so neither is restarted.
+  @clean_exit_status 0
 
   # The drain budget sits between the gateway's own 3s shutdown and the
   # supervisor's patience, so a draining gateway finishes by itself and a
@@ -130,16 +136,24 @@ defmodule EbbServer.Tailscale.Node do
   def handle_info({port, {:exit_status, status}}, %{port: port} = state) do
     state = %{state | port: nil}
 
-    if status == @fatal_exit_status do
-      Logger.error(
-        "tssp exited with status #{status} (fatal: the next attempt cannot " <>
-          "succeed), so the gateway is not being restarted"
-      )
+    cond do
+      status == @fatal_exit_status ->
+        Logger.error(
+          "tssp exited with status #{status} (fatal: the next attempt cannot " <>
+            "succeed), so the gateway is not being restarted"
+        )
 
-      {:stop, :normal, state}
-    else
-      Logger.warning("tssp exited with status #{status}")
-      {:noreply, schedule_restart(state)}
+        {:stop, :normal, state}
+
+      status == @clean_exit_status ->
+        # A warning, not info: the release image logs at `:warning`, and a
+        # gateway that stopped for good must not disappear from the logs.
+        Logger.warning("tssp exited cleanly, so the gateway is not being restarted")
+        {:stop, :normal, state}
+
+      true ->
+        Logger.warning("tssp exited with status #{status}")
+        {:noreply, schedule_restart(state)}
     end
   end
 

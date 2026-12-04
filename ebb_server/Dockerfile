@@ -17,7 +17,7 @@
 # same libc family as the Elixir base.
 FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS tssp
 
-ARG TSSP_VERSION=v0.1.0
+ARG TSSP_VERSION=v0.5.0
 
 WORKDIR /src
 

@@ -435,13 +435,29 @@ defmodule EbbServer.Tailscale.NodeTest do
     end
 
     test "stops cleanly while it waits to restart", %{dir: dir} do
-      pid = start_node!(dir, [], exit_status: 0, backoff_initial_ms: 60_000)
+      pid = start_node!(dir, [], exit_status: 1, backoff_initial_ms: 60_000)
 
       # The fixture exits once it has the configuration, so until the backoff
       # elapses the node owns no port and stopping it must not raise.
       wait_until(fn -> :sys.get_state(pid).port == nil end)
 
       assert GenServer.stop(pid) == :ok
+    end
+
+    test "does not restart a gateway that exited cleanly", %{dir: dir} do
+      log =
+        capture_log(fn ->
+          pid = start_node!(dir, [], exit_status: 0, backoff_initial_ms: 10, backoff_max_ms: 10)
+
+          ref = Process.monitor(pid)
+
+          assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
+        end)
+
+      # tssp exits 0 when its stdin closes, which is how it is asked to stop.
+      # Restarting that would undo the shutdown and burn a backoff attempt.
+      assert log =~ "tssp exited cleanly"
+      refute log =~ "restarting in"
     end
 
     test "drains the gateway when a supervisor shuts it down", %{dir: dir} do
