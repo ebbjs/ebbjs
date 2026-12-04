@@ -132,7 +132,9 @@ gateway accepts tailnet traffic. The gateway is
 injects the identity payload from `EbbServer.Tailscale.Node`,
 carries the proxy secret in `X-Ebb-Tailscale-Secret`, and registers a
 non-ephemeral node so an interactive login survives restarts. A gateway that
-exits is restarted with exponential backoff, and the last `running` status is
+exits with a failure is restarted with exponential backoff; one that exits 0 (a
+shutdown request or a terminating signal) or 78 (a failure no retry can fix) is
+left stopped. The last `running` status is
 kept for `EbbServer.Tailscale.Node.status/1`. The secret is minted at boot
 unless one is already configured (tests or an operator override):
 `:tailscale_proxy_secret` is set from that value for the embedded node and left
