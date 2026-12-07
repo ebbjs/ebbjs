@@ -16,7 +16,7 @@ The old model had no state for "the row exists, but its values are not in memory
 2. The values of other components live in durable storage when no reader holds them. A read loads the values for the page it projects.
 3. Query planning and narrowing stay synchronous and read the row index. A query re-run does not wait for storage.
 4. A read that selects N components returns all N or fails loudly.
-5. Map-shaped components may leave memory when nothing holds them. Large single values may leave only when declared. The system components that feed edges never leave.
+5. Map-shaped components may leave memory when nothing holds them. Large single values may leave only when declared. The system components that feed edges never leave. [ADR 0007](0007-removability-follows-from-shape.md) settles the second clause: the declaration this decision named was deleted by #943, and removability follows from a component's shape instead — map-shaped values may leave, atomic values stay, and a value too large for its shape becomes a keyed component (#775) rather than a declared exception.
 
 ## Consequences
 

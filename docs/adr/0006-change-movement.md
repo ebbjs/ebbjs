@@ -99,6 +99,9 @@ Permitting it costs more than the type:
   plus structural keys is a different, unmeasured trade, not a replacement.
 - **Residency policy** is #975's decision, not this one. `isAlwaysResident`'s
   `ebb/` namespace check remains a policy-in-code wart until that lands.
+  [ADR 0007](0007-removability-follows-from-shape.md) has since decided it:
+  removability follows from the component's shape, no declaration surface
+  returns, and #975 states and tests that rule.
 - **One query semantics** between the server's wire `Filter`/SQL path and the
   replica engine is a separate decision, out of scope for #965.
 - **Server derived caches** are a separate concern. `apply_post_commit/2`
@@ -130,7 +133,7 @@ Permitting it costs more than the type:
 | ------------------------------------------------------------ | ------------------------------------------------------------------- | -------------------------------- |
 | `storeRows`, `fullyResident`                                 | A row could have values the replica did not hold                    | #981                             |
 | `replica` and `storage.entities.queryBy*` both serve reads   | The per-component store and the row index are both live             | #980, #981                       |
-| `isAlwaysResident`'s `ebb/` check                            | No declared residency policy yet                                    | #975                             |
+| `isAlwaysResident`'s unnamed `ebb/` check                    | The shape rule, before ADR 0007 named and tested it                 | #975                             |
 | Optional delta parts, `IndexResolver`'s `null`, `byIndexAll` | This decision's starting point                                      | #1024, #1025                     |
 | Server derived caches                                        | Applied after durable commit; a Writer-only restart skips the apply | #1026                            |
 | `componentRowView`                                           | Platform components are atomic; the public read shape is the value  | stays — it is a view             |
