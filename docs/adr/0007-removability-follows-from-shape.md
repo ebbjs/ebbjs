@@ -52,7 +52,6 @@ declares the component — not by a flag on it.
 
 2. **A value may leave memory when no filter or sort can read it, except a system
    component.**
-
    - **Map-shaped component — removable.** A filter never matches it and a sort
      refuses it, so its absence cannot change which rows a query sees or where
      they sort. This covers `e.map`, `e.log`, and every nested map.
