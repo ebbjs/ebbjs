@@ -9,12 +9,12 @@
 #
 # Usage:
 #   bash scripts/build-tssp.sh
-#   EBB_TSSP_VERSION=v0.1.0 EBB_TSSP_OUT=/tmp/tssp bash scripts/build-tssp.sh
+#   EBB_TSSP_VERSION=v0.5.0 EBB_TSSP_OUT=/tmp/tssp bash scripts/build-tssp.sh
 #
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${EBB_TSSP_VERSION:-v0.1.0}"
+VERSION="${EBB_TSSP_VERSION:-v0.5.0}"
 OUT="${EBB_TSSP_OUT:-ebb_server/priv/tssp/tssp}"
 case "$OUT" in
   /*) ;;
@@ -36,7 +36,7 @@ CGO_ENABLED=0 GOBIN="$TMP_DIR" "$GO" install \
   -tags ts_omit_logtail \
   -trimpath \
   -ldflags="-s -w" \
-  "github.com/drewlyton/tssp@${VERSION}"
+  "github.com/drewlyton/tssp/cmd/tssp@${VERSION}"
 
 mv "$TMP_DIR/tssp" "$OUT"
 chmod 0755 "$OUT"

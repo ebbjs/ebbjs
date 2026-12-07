@@ -10,8 +10,7 @@
 # The embedded Tailscale gateway (#728) adds: the bundled binary is present
 # and executable in the release, tailscale mode boots and stays healthy with
 # no published port, publishing the port still does not expose the API
-# (Bandit binds loopback), and the logs name the login URL or why the control
-# server is unreachable.
+# (Bandit binds loopback), and the gateway's own start line reaches the BEAM.
 #
 # The checks run without a tailnet: the container points
 # `EBB_TAILSCALE_CONTROL_URL` at a dead port, so the node stays in
@@ -247,10 +246,10 @@ log "tailscale mode boots with no published port and stays healthy"
 docker rm -f "$NAME" >/dev/null
 start_tailscale
 wait_for_container_health
-# The gateway cannot reach its control server, so its supervisor spends the
-# whole run in the restart path. The BEAM and the storage healthcheck must not
-# follow it down: tailnet state is reported in the logs, never by failing the
-# container healthcheck. 15s clears two healthcheck intervals (10s each), so a
+# The gateway cannot reach its control server, so it spends the whole run
+# trying to enrol. The BEAM and the storage healthcheck must not follow it
+# down: tailnet state is reported in the logs, never by failing the container
+# healthcheck. 15s clears two healthcheck intervals (10s each), so a
 # crash-on-restart would have flipped the status.
 sleep 15
 if [ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$NAME")" != "healthy" ]; then
@@ -270,21 +269,26 @@ if ! docker exec "$NAME" curl --fail --silent --show-error --max-time 2 \
 fi
 echo "tailscale mode is healthy on loopback with nothing published"
 
-# The container points the gateway at a dead control port, so the only two
-# outcomes are a login URL or the explicit unreachable line, emitted after the
-# 5s grace. Either proves the gateway started and reported through the BEAM.
-# Read from this container: it has already been up for the 15s above.
-log "logs show a login URL, or why the node is not up"
+# The gateway emits its start line before any network I/O, so it is the one
+# signal that proves what this check is for: the gateway started inside the
+# BEAM, parsed the container's configuration, and its output reaches the log.
+# The tailnet-side lines cannot be asserted offline. A dead control port never
+# yields a login URL, and tssp's "still connecting" warning only appears after
+# its 30s control grace, past the point this check reads the log.
+#
+# Exactly one start line, because the 15s above is longer than a crash loop: a
+# gateway that started and then died would be replaced, and that shows up here
+# as a second start line rather than passing on the first one.
+log "logs show the gateway started with the container's configuration"
 TAILSCALE_LOGS="$(docker logs "$NAME" 2>&1 || true)"
-if ! printf '%s\n' "$TAILSCALE_LOGS" | grep -Eq \
-    -e 'tailscale login required: https://login\.tailscale\.com/a/' \
-    -e 'tssp: control server unreachable or node not authorized'; then
-  echo "FAIL: neither a login URL nor the control-unreachable message in the tailscale logs"
+START_LINES="$(printf '%s\n' "$TAILSCALE_LOGS" | grep -c 'tssp: starting hostname=ebb-smoke' || true)"
+if [ "$START_LINES" != "1" ]; then
+  echo "FAIL: expected one gateway start line, got ${START_LINES}" \
+    "(more than one means it restarted)"
   printf '%s\n' "$TAILSCALE_LOGS" | tail -n 50
   exit 1
 fi
-printf '%s\n' "$TAILSCALE_LOGS" | grep -E \
-  'tailscale login required|control server unreachable' | tail -n 5 || true
+printf '%s\n' "$TAILSCALE_LOGS" | grep -E 'tssp: starting hostname=' | tail -n 5 || true
 
 log "the loopback bind holds even when the port is published"
 docker rm -f "$NAME" >/dev/null

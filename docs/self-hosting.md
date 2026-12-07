@@ -699,8 +699,9 @@ from a new container on the same volume, that the image refuses to boot without
 `EBB_AUTH_MODE`, and that no build toolchain or repository source leaked into
 the runtime image. It also boots a tailscale-mode container against an
 unreachable control server and asserts that it stays healthy, publishes no host
-port, keeps Bandit on loopback even when a port is published, and logs either a
-login URL or why the node is not up.
+port, keeps Bandit on loopback even when a port is published, and that the
+gateway starts inside the BEAM with the container's configuration exactly once
+(a restart loop would show more than one start line).
 
 CI builds the image and runs that script on pull requests — the `docker-image`
 job in `.github/workflows/ci.yml` — so a Dockerfile that stops satisfying this
