@@ -143,6 +143,8 @@ export {
 } from "./sync/query-results";
 
 export { UnknownIndexError, type IndexDependency } from "./sync/dependency-index";
+
+export { defaultPlatform, type Platform, type Timers } from "./sync/platform";
 export {
   createSubscriptionRegistry,
   touchesReadSet,

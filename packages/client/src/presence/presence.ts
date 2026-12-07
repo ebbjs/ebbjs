@@ -42,6 +42,7 @@ import {
   type AnyPresenceRegistry,
   type PresenceChannelConfig,
 } from "./define";
+import type { Timers } from "../sync/platform";
 import { targetKey } from "./keys";
 import {
   createPresenceStore,
@@ -178,6 +179,10 @@ export interface PresenceOptions {
   readonly fetchImpl: typeof fetch;
   /** Channel declarations; absent means dynamic, unvalidated channels. */
   readonly registry?: AnyPresenceRegistry;
+  /** Timer seam for the sweeps and debounces. Defaults to the host timers. */
+  readonly timers?: Timers;
+  /** Wall clock for receive timestamps and peer staleness. Defaults to `Date.now`. */
+  readonly now?: () => number;
 }
 
 /**
@@ -191,6 +196,8 @@ export function createPresence(opts: PresenceOptions): PresenceRuntime {
   const store: PresenceStore = createPresenceStore({
     localActorId: opts.actorId,
     channels,
+    timers: opts.timers,
+    now: opts.now,
   });
   /**
    * The `(entity, channel)` targets this session has announced state on, so
@@ -202,6 +209,7 @@ export function createPresence(opts: PresenceOptions): PresenceRuntime {
     actorId: opts.actorId,
     fetchImpl: opts.fetchImpl,
     channels,
+    timers: opts.timers,
   });
 
   /**

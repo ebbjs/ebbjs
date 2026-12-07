@@ -15,6 +15,7 @@ import { Type } from "@sinclair/typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createClient, type SyncClient } from "../sync/client";
+import { createPresence, type PresenceRuntime } from "./presence";
 import {
   createPresenceStore,
   DEFAULT_PRESENCE_MAX_ENTRIES,
@@ -854,6 +855,43 @@ describe("presence receive store", () => {
       store.ingest({ actor_id: "a_alice", entity_id: "doc_a", data: { channel: "" } });
     }).not.toThrow();
     expect(store.forEntity("doc_a", "cursor").size).toBe(0);
+  });
+
+  /**
+   * The runtime arms and reads through the host's seam, not the host's globals:
+   * the debounce is the injected timers' and the receive time is the injected
+   * clock's, so a host without either still works (#984).
+   */
+  it("arms its debounce and stamps receives through the injected platform", async () => {
+    const delays: number[] = [];
+    const armed: number[] = [];
+    const timers = {
+      setTimeout: (callback: () => void, delayMs: number) => {
+        delays.push(delayMs);
+        const handle = globalThis.setTimeout(callback, delayMs);
+        armed.push(handle as unknown as number);
+        return handle;
+      },
+      clearTimeout: (handle: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(handle),
+      setInterval: (callback: () => void, intervalMs: number) =>
+        globalThis.setInterval(callback, intervalMs),
+      clearInterval: (handle: ReturnType<typeof setInterval>) => globalThis.clearInterval(handle),
+    };
+    const presence: PresenceRuntime = createPresence({
+      serverUrl: SERVER_URL,
+      actorId: LOCAL_ACTOR,
+      fetchImpl: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
+      timers,
+      now: () => 1_700_000_000_000,
+    });
+
+    presence.set("doc_a", "cursor", cursor);
+    expect(delays).toEqual([100]);
+
+    presence.ingest(packet("a_alice", "doc_a", "cursor", cursor));
+    expect(presence.forEntity("doc_a", "cursor").get("a_alice")?.updatedAt).toBe(1_700_000_000_000);
+
+    presence.close();
   });
 });
 
