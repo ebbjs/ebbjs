@@ -36,7 +36,13 @@
 
 import { describe, expect, it } from "vitest";
 import { Type } from "@sinclair/typebox";
-import { makeHlc, type Action, type FieldValue, type Update } from "@ebbjs/core";
+import {
+  makeHlc,
+  type Action,
+  type ComponentName,
+  type FieldValue,
+  type Update,
+} from "@ebbjs/core";
 import { createMemoryAdapter } from "@ebbjs/storage/memory";
 
 import { defineModel, defineSchema, e } from "@ebbjs/schema";
@@ -81,8 +87,8 @@ const doc = defineModel("doc", {
 
 const schema = defineSchema({ models: { doc }, version: 1 });
 
-const TITLE = "doc/title";
-const BODY = "doc/body";
+const TITLE: ComponentName = "doc/title";
+const BODY: ComponentName = "doc/body";
 
 const HLC_A = makeHlc(1_711_036_800_000);
 
@@ -130,7 +136,7 @@ const seedDoc = (gsn: number, id: string, fields: Record<string, FieldValue>): A
 };
 
 /** One inbound Action that detaches a component from a row it does not delete. */
-const dropComponent = (gsn: number, id: string, component: string): Action => ({
+const dropComponent = (gsn: number, id: string, component: ComponentName): Action => ({
   id: `a_${gsn}`,
   actor_id: "actor_1",
   hlc: makeHlc(1_711_036_800_000 + gsn),
@@ -253,7 +259,10 @@ describe("the carried set is not the resident set (#973)", () => {
     const { client } = harness({ residencyTtlMs: 10 });
     await seed(client);
 
-    const named = async (): Promise<{ body: string[]; title: string[] }> => ({
+    const named = async (): Promise<{
+      body: readonly string[];
+      title: readonly string[];
+    }> => ({
       body: client.replica.components(BODY),
       title: client.replica.components(TITLE),
     });
@@ -363,7 +372,10 @@ describe("a row the store supplies rather than the log", () => {
     const installed = await client.doc.get(docId);
     expect(Object.keys(installed?.body ?? {})).toEqual(["run_1"]);
 
-    const named = async (): Promise<{ body: string[]; title: string[] }> => ({
+    const named = async (): Promise<{
+      body: readonly string[];
+      title: readonly string[];
+    }> => ({
       body: client.replica.components(BODY),
       title: client.replica.components(TITLE),
     });
