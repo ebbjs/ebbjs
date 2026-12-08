@@ -20,13 +20,17 @@ export interface LeaseKey {
   readonly component: string;
 }
 
-/** Handle returned by {@link LeaseTimers.setTimeout}. Opaque to callers. */
-export type LeaseTimerHandle = ReturnType<typeof setTimeout>;
-
-/** Timer seam. The default uses the host's `setTimeout` / `clearTimeout`. */
+/**
+ * Timer seam. The default uses the host's `setTimeout` / `clearTimeout`.
+ *
+ * The armed handle is opaque: Node hands back a `Timeout`, a browser and React
+ * Native a number, and the lease table only ever gives one back to the same
+ * `LeaseTimers` that armed it. Naming a concrete handle type would force every
+ * other host to forge one.
+ */
 export interface LeaseTimers {
-  setTimeout(callback: () => void, delayMs: number): LeaseTimerHandle;
-  clearTimeout(handle: LeaseTimerHandle): void;
+  setTimeout(callback: () => void, delayMs: number): unknown;
+  clearTimeout(handle: unknown): void;
 }
 
 /** Drops one lease. Idempotent: a second call does nothing. */
@@ -121,12 +125,15 @@ export const residencyTtlOf = (ttlMs: number | undefined): number => {
 };
 
 /** A pending expiry must not keep a Node process alive. */
-export const unrefTimer = (timer: LeaseTimerHandle): void => {
+export const unrefTimer = (timer: unknown): void => {
   if (typeof timer === "object" && timer !== null && "unref" in timer) {
     const unref = (timer as { unref?: unknown }).unref;
     if (typeof unref === "function") unref.call(timer);
   }
 };
+
+/** The handle the host's `clearTimeout` wants back, named only inside the default. */
+type HostHandle = ReturnType<typeof setTimeout>;
 
 const defaultTimers: LeaseTimers = {
   setTimeout: (callback, delayMs) => {
@@ -134,7 +141,7 @@ const defaultTimers: LeaseTimers = {
     unrefTimer(handle);
     return handle;
   },
-  clearTimeout: (handle) => clearTimeout(handle),
+  clearTimeout: (handle) => clearTimeout(handle as HostHandle),
 };
 
 /** `ComponentLeaseStats` while the one pass over the entries fills it in. */
@@ -150,7 +157,12 @@ interface LeaseEntry {
   /** Clock time of the release to zero; `null` while leased. */
   inactiveSince: number | null;
   /** `null` while nothing is pending, including when expiry is disabled. */
-  timer: LeaseTimerHandle | null;
+  /**
+   * The armed handle, boxed so "nothing pending" is distinguishable from a host
+   * whose `setTimeout` returned `undefined`: an unarmed timer is `null`, while a
+   * box that exists is a timer that ran, whatever the host handed back.
+   */
+  timer: { readonly handle: unknown } | null;
   /**
    * Bumped when a pending timer is cancelled. An expiry carries the generation
    * it was armed for, so a callback that was already dispatched cannot free a
@@ -162,7 +174,10 @@ interface LeaseEntry {
 export const createLeaseTable = (options?: LeaseTableOptions): LeaseTable => {
   const residencyTtlMs = residencyTtlOf(options?.residencyTtlMs);
   const timers = options?.timers ?? defaultTimers;
-  const now = options?.now ?? Date.now;
+  // Late-bound: `?? Date.now` would capture the function that existed when the
+  // table was built, so a clock installed afterwards would be ignored and an
+  // inactive age would be measured against the wrong one.
+  const now = options?.now ?? (() => Date.now());
   const entries = new Map<string, LeaseEntry>();
 
   /**
@@ -174,7 +189,7 @@ export const createLeaseTable = (options?: LeaseTableOptions): LeaseTable => {
 
   const clearTimer = (entry: LeaseEntry): void => {
     if (entry.timer === null) return;
-    timers.clearTimeout(entry.timer);
+    timers.clearTimeout(entry.timer.handle);
     entry.timer = null;
     entry.generation = ++nextGeneration;
   };
@@ -193,7 +208,7 @@ export const createLeaseTable = (options?: LeaseTableOptions): LeaseTable => {
     if (!Number.isFinite(residencyTtlMs)) return;
     entry.generation = ++nextGeneration;
     const generation = entry.generation;
-    entry.timer = timers.setTimeout(() => expire(id, generation), residencyTtlMs);
+    entry.timer = { handle: timers.setTimeout(() => expire(id, generation), residencyTtlMs) };
   };
 
   const acquire = (key: LeaseKey): Release => {

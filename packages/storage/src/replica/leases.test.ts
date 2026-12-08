@@ -12,7 +12,6 @@ import {
   type LeaseKey,
   type LeaseTable,
   type LeaseTableOptions,
-  type LeaseTimerHandle,
   type LeaseTimers,
 } from "./leases";
 
@@ -44,7 +43,7 @@ const mkHarnessWith = (
       const id = nextId++;
       tasks.set(id, { at: clock + delayMs, fn });
       scheduled.push(fn);
-      return id as unknown as LeaseTimerHandle;
+      return id;
     },
     clearTimeout: (handle) => {
       tasks.delete(handle as unknown as number);

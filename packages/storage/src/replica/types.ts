@@ -1,6 +1,6 @@
 import type { Action, Entity, Update } from "@ebbjs/core";
 
-import type { LeaseStats, Release } from "./leases";
+import type { LeaseStats, LeaseTimers, Release } from "./leases";
 import type { MembershipRow } from "./row-index";
 import type { MembershipLink } from "../types/entity-store";
 import type { ReplicaRecord } from "../types/replica-store";
@@ -162,6 +162,23 @@ export interface ReplicaOptions {
    * the journal unbounded; a positive fraction retains at least one entry.
    */
   readonly journalCapacity?: number;
+  /**
+   * Timer seam for residency expiry. Defaults to the host's `setTimeout` /
+   * `clearTimeout`, which unrefs each armed handle so a pending grace period
+   * never keeps a Node process alive.
+   *
+   * A host without Node's timers — a React Native app (#988), a test driving
+   * its own clock — supplies one here rather than leaving the replica to reach
+   * for a global. The client passes its `Platform.timers` (#984) so one host
+   * answer covers every timer the client and its replica arm.
+   */
+  readonly timers?: LeaseTimers;
+  /**
+   * Millisecond clock for a value's inactive age. Defaults to `Date.now`. Read
+   * per call rather than captured, so a clock installed after the replica was
+   * built is still the one an expiry is measured against.
+   */
+  readonly now?: () => number;
 }
 
 /** A snapshot of what the replica currently materializes and retains. */

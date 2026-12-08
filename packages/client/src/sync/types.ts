@@ -299,9 +299,9 @@ export interface SyncClientOptions<
    * development-only diagnostics run. Defaults to the web/Node host, so a
    * client that passes nothing behaves exactly as one built before the seam.
    * A host that is neither — React Native, a worker, a test harness — supplies
-   * its own: the client's own modules all take this seam, and the replica's
-   * lease timers remain the storage package's global default until it accepts a
-   * `timers` option.
+   * its own. Every timer and clock on the client's path comes from here,
+   * the replica's residency timers included, so no module below reaches a
+   * global for one.
    */
   platform?: Platform;
   /**

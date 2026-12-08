@@ -8,7 +8,6 @@ export type {
   LeaseStats,
   LeaseTable,
   LeaseTableOptions,
-  LeaseTimerHandle,
   LeaseTimers,
   Release,
 } from "./leases";

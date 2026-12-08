@@ -508,4 +508,111 @@ describe("platform: a client built on an injected platform", () => {
     client.close();
     expect(fake.armed()).toHaveLength(0);
   });
+
+  /**
+   * The replica's residency timers are the largest timer population on the core
+   * path — one per released component value — so they have to come from the same
+   * host answer as everything else. A host that cannot arm a Node timer would
+   * otherwise reach a global from inside the replica on its first release.
+   *
+   * The eviction rules themselves (ADR 0007's shape rule, store-owned values)
+   * are the storage package's to test; this pins only that the *timer* is the
+   * injected one, which is the seam this slice adds.
+   */
+  it("expires a released component through the injected timers", async () => {
+    const fake = fakeTimers();
+    const platform: Platform = {
+      dev: false,
+      timers: fake.timers,
+      now: () => 0,
+      monotonicNow: () => 0,
+    };
+    const replica = createReplica({ timers: platform.timers, now: platform.now });
+
+    replica.ingest(
+      { id: "a_seed", actor_id: "actor_1", hlc: makeHlc(1), gsn: 1, updates: [] },
+      [
+        {
+          id: "u_seed_create",
+          subject_id: "doc_1",
+          model: "document",
+          method: "create",
+          hlc: makeHlc(1),
+          data: null,
+        },
+        {
+          id: "u_seed_title",
+          subject_id: "doc_1",
+          component: COMPONENT,
+          method: "replace",
+          data: leaf("doc_1 title"),
+        },
+      ],
+      1,
+    );
+
+    const release = await replica.acquire("doc_1", [COMPONENT]);
+    // Leased: nothing is armed, because an expired value is never a held one.
+    expect(fake.armed()).toHaveLength(0);
+
+    release();
+    // The grace period is the injected timers', not the host's global. This is
+    // the assertion the gap left open: before the seam, the lease table armed a
+    // host `setTimeout` here and no caller could observe or replace it.
+    expect(fake.armed()).toHaveLength(1);
+    expect(fake.armed()[0].at).toBe(60_000);
+    expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 1, timers: 1 });
+
+    // `load` replaces the whole table, and the replacement has to take the same
+    // seam: a load that quietly reverted to the host's timers would leave the
+    // largest population of them outside the host's answer for the rest of the
+    // session.
+    const armedBefore = fake.armed().length;
+    replica.load(replica.toRecord());
+    const afterLoad = await replica.acquire("doc_1", [COMPONENT]);
+    afterLoad();
+    // One more grace period, from the replaced table, on the same seam.
+    expect(fake.armed()).toHaveLength(armedBefore + 1);
+    expect(fake.armed().at(-1)?.at).toBe(60_000);
+  });
+
+  /**
+   * The client is what actually hands the platform down, so the wiring itself
+   * needs a test: a replica built inside a client must arm the client's timers,
+   * not the storage package's defaults.
+   */
+  it("hands the client's platform to its replica", async () => {
+    const fake = fakeTimers();
+    const client = createClient({
+      serverUrl: "http://localhost:0",
+      actorId: "actor_1",
+      storage: createMemoryAdapter(),
+      fetchImpl: async () => new Response("{}"),
+      platform: { dev: false, timers: fake.timers, now: () => 0, monotonicNow: () => 0 },
+    });
+
+    await callApplyAction(
+      client,
+      {
+        id: "a_1",
+        actor_id: "actor_1",
+        hlc: makeHlc(1),
+        gsn: 1,
+        updates: rowComponents("todo", { title: "Ship" }).map(([component, value]) => ({
+          id: `u_1_${component}`,
+          subject_id: "todo_1",
+          component,
+          method: "replace" as const,
+          data: { value, update_id: "u_1", hlc: makeHlc(1) },
+        })),
+      },
+      "grp_1",
+    );
+
+    // The replica the client built expires through the client's timers.
+    const release = await client.replica.acquire("todo_1", [componentName("todo", "title")]);
+    release();
+    expect(fake.armed().some((task) => task.at === 60_000 && !task.interval)).toBe(true);
+    client.close();
+  });
 });
