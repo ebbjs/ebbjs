@@ -1,5 +1,10 @@
 {
   "files": [],
+  // `www` is deliberately absent. It is an Astro site whose tsconfig needs the
+  // `.astro/types.d.ts` that only `astro sync` writes, and it has two
+  // pre-existing errors in `src/lib/og.ts`, so including it keeps `tsc -b` red
+  // for reasons unrelated to the packages. See scripts/typecheck.mjs, which
+  // names the packages it checks instead.
   "references": [
     {
       "path": "./packages/client"
@@ -14,7 +19,7 @@
       "path": "./packages/react"
     },
     {
-      "path": "./packages/www"
+      "path": "./packages/storage"
     },
     {
       "path": "./packages/schema"

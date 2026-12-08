@@ -28,10 +28,13 @@ rest.
 The plugin works on the Oxlint version already in our lockfile even though
 upstream targets a newer one; every rule was verified to fire on a fixture.
 
-Note: the root `pnpm typecheck` runs `tsc --noEmit` over a solution-style
-`tsconfig.json` with only project references, so it does not actually check the
-packages. The real typecheck is `pnpm build` (via `vite-plugin-checker` inside
-each package). Verify type changes with `pnpm build`, not `pnpm typecheck`.
+Note: the root `pnpm typecheck` runs each package's `tsconfig.typecheck.json`,
+which resolves sibling packages from source, so it needs no build and fails on
+any error in `cli`, `client`, `codemirror`, `core`, `react`, `schema`, `storage`,
+`testing`, and `write` (issue #1044; `www` is still not checked — see
+`scripts/typecheck.mjs`). `pnpm build` is also a typecheck, via
+`vite-plugin-checker` inside each package, and the extra coverage that buys is
+`www`. Use `pnpm typecheck` while iterating; `pnpm build` still catches `www`.
 
 ## Scope
 
@@ -183,7 +186,8 @@ The opt-in Effect rules are not relevant: no package depends on Effect.
 pnpm lint                        # enforced rules error; pending rules are off
 pnpm exec oxlint --format=json   # machine-readable findings
 pnpm exec oxlint --fix           # style autofix (blank lines)
-pnpm build                       # real typecheck; pnpm typecheck is a no-op
+pnpm typecheck                   # per-package typecheck, no build needed
+pnpm build                       # also a typecheck, and the only one covering www
 ```
 
 To re-measure a single pending rule, temporarily move it to
