@@ -9,7 +9,7 @@
 
 import { describe, expect, it } from "vitest";
 import { makeHlc, type Entity, type FieldValue } from "@ebbjs/core";
-import { createReplica, REPLICA_RECORD_FORMAT } from "@ebbjs/storage/replica";
+import { createReplica } from "@ebbjs/storage/replica";
 import type { ReplicaRecord } from "@ebbjs/storage/types";
 import { defineModel, e, ModelRegistry, seedRegistry } from "@ebbjs/schema";
 
@@ -17,7 +17,7 @@ import { buildReplicaQueryBuilder, type QueryContext } from "../query-builder";
 import { createQueryResults } from "../query-results";
 import { createSubscriptionRegistry } from "../subscriptions";
 import { traversalCounter } from "../traversal-counter";
-import { waitFor } from "../test-utils";
+import { seedReplicaRow, waitFor } from "../test-utils";
 
 const page = defineModel("page", {
   title: e.string(),
@@ -79,13 +79,16 @@ const coldPageRow = (index: number): Entity => {
   return { ...row, data: { fields } };
 };
 
-const record = (entities: readonly Entity[]): ReplicaRecord => ({
-  format: REPLICA_RECORD_FORMAT,
-  componentVersions: {},
-  position: 0,
-  revision: 1,
-  entities,
-});
+/**
+ * The record these rows would leave behind: the row list a hydrated client
+ * holds. Built by folding the rows through `ingest` and reading `toRecord()`,
+ * because a record carries entries rather than rows now (#977).
+ */
+const record = (rows: readonly Entity[]): ReplicaRecord => {
+  const seeded = createReplica();
+  for (const row of rows) seedReplicaRow(seeded, row);
+  return seeded.toRecord();
+};
 
 /**
  * The shipped chain over a scratch replica, mounted the way `namespace.ts`

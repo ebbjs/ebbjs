@@ -9,10 +9,11 @@
  * residency counters a remount and a batch expose, and the replica's retained
  * bytes split by memory category (#966).
  *
- * The replica is seeded directly: one `ReplicaRecord` is built in memory and
- * handed to `replica.load(record)`. Seeding through the memory adapter's
- * `set` is O(n²) (the spike measured 507.7 s for 39,999 inserts) and would
- * measure the adapter's write path, not the replica's read path.
+ * The replica is seeded directly: one `ReplicaRecord` — a position and a row
+ * list — is built in memory and handed to `replica.load(record)`. Seeding
+ * through the memory adapter's `set` is O(n²) (the spike measured 507.7 s for
+ * 39,999 inserts) and would measure the adapter's write path, not the replica's
+ * read path.
  *
  * Run from the repo root: `pnpm client:benchmark`
  * Env: N (documents, default 10000), SAMPLE (sampled ids, default 25),
@@ -25,15 +26,9 @@
 
 import { arch, cpus, platform, release } from "node:os";
 import { Type } from "@sinclair/typebox";
-import {
-  carriesComponent,
-  EBB_COMPONENTS,
-  EBB_MODEL_NAME,
-  type Entity,
-  type Update,
-} from "@ebbjs/core";
+import { EBB_COMPONENTS, EBB_MODEL_NAME, type Entity, type Update } from "@ebbjs/core";
 import { createReplica, DEFAULT_JOURNAL_CAPACITY, jsonBytes } from "@ebbjs/storage/replica";
-import type { Replica, ReplicaStats } from "@ebbjs/storage/replica";
+import type { Replica, ReplicaBytes, ReplicaStats } from "@ebbjs/storage/replica";
 import type { ReplicaRecord } from "@ebbjs/storage/types";
 import { defineModel, e, ModelRegistry, seedRegistry } from "@ebbjs/schema";
 
@@ -68,7 +63,7 @@ import {
 } from "./harness";
 import {
   configFromEnv,
-  createResidentRows,
+  createResidentEntries,
   createWorkspace,
   BODY_TYPE,
   membershipRowId,
@@ -79,6 +74,7 @@ import {
   UPDATED_AT_BASE,
   WORKSPACE_GROUP_ID,
   type BenchConfig,
+  type RowEntry,
   type Workspace,
 } from "./workspace";
 
@@ -159,26 +155,30 @@ const workspace = createWorkspace(config);
 const generateMs = performance.now() - generateStart;
 log(`workspace generated in ${ms(generateMs)}`);
 
-const residentRows = workspace.record.entities;
+const residentEntries = workspace.record.entries;
 const store = createCountingStore(workspace.rows);
 
 // ---------------------------------------------------------------------------
-// 1a. Footprint — JSON bytes of the resident rows (independent of V8)
+// 1a. Footprint — JSON bytes of the resident row list (independent of V8)
 // ---------------------------------------------------------------------------
 
-const rowsOfModel = (type: string): readonly Entity[] =>
-  residentRows.filter((entity) => entity.model === type);
+const rowsOfModel = (type: string): readonly RowEntry[] =>
+  residentEntries.filter((entry) => entry.model === type);
 
 const pageJson = jsonBytes(rowsOfModel("page"));
 // Every platform row is an `ebb` row, so the component is what splits them out.
 // A link is not one of them: it is a key of its source page.
-const platformRows = residentRows.filter((entity) => entity.model === EBB_MODEL_NAME);
+const platformEntries = residentEntries.filter((entry) => entry.model === EBB_MODEL_NAME);
 const groupJson = jsonBytes(
-  platformRows.filter(
-    (entity) => carriesComponent(entity, "membership") || carriesComponent(entity, "group"),
+  platformEntries.filter(
+    (entry) =>
+      entry.components.includes(EBB_COMPONENTS.membership) ||
+      entry.components.includes(EBB_COMPONENTS.group),
   ),
 );
 const metadataJson = pageJson + groupJson;
+// A body's hypothetical weight is its value, which the record does not carry: the
+// list below is what a client would retain if every body were held whole.
 const bodyJson = workspace.bodyBytes * config.n;
 const workspaceJson = metadataJson + bodyJson;
 
@@ -196,10 +196,11 @@ const heapAfterGc = (force: () => void): number => {
 };
 
 /**
- * Paired heap accounts, every rep inside one measurement window: the resident rows
- * are allocated fresh so the account owns their objects, one `Map<id, row>` is
- * built over exactly those rows as the reference cost of a base map, and then
- * a replica is `load`ed over the same rows so its own structures land on top.
+ * Paired heap accounts, every rep inside one measurement window: the resident
+ * row entries are allocated fresh so the account owns their objects, one
+ * `Map<id, entry>` is built over exactly those entries as the reference cost of
+ * a base map, and then a replica is `load`ed over the same entries so its own
+ * structures land on top.
  *
  * The earlier rows-only `Map` baseline reused the workspace's row objects, so
  * it never counted them and the replica figure read as a metadata total when
@@ -219,18 +220,18 @@ const measureHeap = (
   seed: Workspace["record"],
   options: typeof loadOptions,
 ): HeapAccounts => {
-  // The workspace record carries the metadata rows only: since #943 a body is
-  // the fixture's store's to serve, so a body read is observable as a store
-  // read. `rows` is built from the same `residentRowSet` as the record's
-  // metadata, so the guard below is one-directional (`>`): a row builder that
-  // grows past the record's set is drift, while the record carrying extra rows
-  // is not.
-  const recordFor = (rows: readonly Entity[]): Workspace["record"] => ({
+  // The workspace record carries the metadata row entries and the body entries;
+  // a body value is the fixture's store's to serve, so a body read is observable
+  // as a store read. `entries` is built from the same `residentRowSet` as the
+  // record's metadata, so the guard below is one-directional (`>`): an entry
+  // builder that grows past the record's set is drift, while the record carrying
+  // extra rows (the bodies) is not.
+  const recordFor = (entries: readonly RowEntry[]): Workspace["record"] => ({
     ...seed,
-    entities: rows,
+    entries,
   });
-  const mapOf = (rows: readonly Entity[]): ReadonlyMap<string, Entity> =>
-    new Map(rows.map((entity) => [entity.id, entity]));
+  const mapOf = (entries: readonly RowEntry[]): ReadonlyMap<string, RowEntry> =>
+    new Map(entries.map((entry) => [entry.id, entry]));
 
   const rowsAccount: number[] = [];
   const baseMapAccount: number[] = [];
@@ -244,21 +245,21 @@ const measureHeap = (
 
   // One untimed rep: the first build pays the JIT and inline-cache warm-up and
   // would otherwise read as a systematically larger account.
-  const warmRows = createResidentRows(config);
-  const warmRecord = recordFor(warmRows);
-  const warmBaseMap = mapOf(warmRows);
+  const warmEntries = createResidentEntries(config);
+  const warmRecord = recordFor(warmEntries);
+  const warmBaseMap = mapOf(warmEntries);
   const warmReplica = createReplica(options);
   warmReplica.load(warmRecord);
   heapAfterGc(force);
 
   for (let rep = 0; rep < HEAP_REPS; rep += 1) {
     const base = heapAfterGc(force);
-    const rows = createResidentRows(config);
-    const record = recordFor(rows);
-    pinned.push(rows, record);
-    const withRows = heapAfterGc(force);
+    const entries = createResidentEntries(config);
+    const record = recordFor(entries);
+    pinned.push(entries, record);
+    const withEntries = heapAfterGc(force);
 
-    const baseMap = mapOf(rows);
+    const baseMap = mapOf(entries);
     pinned.push(baseMap);
     const withBaseMap = heapAfterGc(force);
 
@@ -268,15 +269,15 @@ const measureHeap = (
     const withReplica = heapAfterGc(force);
 
     if (
-      rows.length === 0 ||
-      rows.length > seed.entities.length ||
-      baseMap.size !== rows.length ||
-      probe.stats().entities !== rows.length
+      entries.length === 0 ||
+      entries.length > seed.entries.length ||
+      baseMap.size !== entries.length ||
+      probe.stats().entities !== entries.length
     ) {
       throw new Error("heap account: built object is not the resident row set");
     }
-    const rowsBytes = withRows - base;
-    const baseMapBytes = withBaseMap - withRows;
+    const rowsBytes = withEntries - base;
+    const baseMapBytes = withBaseMap - withEntries;
     const replicaBytes = withReplica - withBaseMap;
     rowsAccount.push(rowsBytes);
     baseMapAccount.push(baseMapBytes);
@@ -287,9 +288,9 @@ const measureHeap = (
 
   if (pinned.length !== HEAP_REPS * 4) throw new Error("heap account: lost an account");
   if (
-    warmRows.length === 0 ||
-    warmBaseMap.size !== warmRows.length ||
-    warmReplica.stats().entities !== warmRows.length
+    warmEntries.length === 0 ||
+    warmBaseMap.size !== warmEntries.length ||
+    warmReplica.stats().entities !== warmEntries.length
   ) {
     throw new Error("heap account: warm-up is not the resident row set");
   }
@@ -327,7 +328,7 @@ if (heapGc === undefined) {
 const replica: Replica = createReplica(loadOptions);
 const copyRecord = (): ReplicaRecord => ({
   ...workspace.record,
-  entities: [...workspace.record.entities],
+  entries: [...workspace.record.entries],
 });
 const assemblySamples = Array.from({ length: LOAD_REPS }, () => {
   const start = performance.now();
@@ -351,13 +352,15 @@ const loadSamples = Array.from({ length: LOAD_REPS }, () => {
 });
 const loadMedian = median(loadSamples);
 const stats: ReplicaStats = replica.stats();
-const indexShape = summariseIndexKeys(residentRows);
+const indexShape = summariseIndexKeys(residentEntries);
 
 // ---------------------------------------------------------------------------
 // Self-checks: fail loudly rather than measure a fixture that is not the
 // documented shape.
 // ---------------------------------------------------------------------------
 
+/** The one component a body row carries: named by its entry, served by the store. */
+const bodyComponent = `${BODY_TYPE}/content`;
 const indexCounter = createIndexCounter();
 const counters = createCounterSet(store, indexCounter);
 const reader = replicaRowReader(replica);
@@ -392,13 +395,22 @@ const groupsOfFirst = await membershipGroups(
 if (groupsOfFirst.length !== 1 || groupsOfFirst[0]?.id !== WORKSPACE_GROUP_ID) {
   throw new Error("self-check: page_1 is not filed in exactly the workspace group");
 }
-if (stats.entities !== workspace.counts.residentRows) {
+if (stats.entities !== workspace.counts.recordRows) {
   throw new Error(
-    `self-check: replica holds ${stats.entities} rows, fixture generates ${workspace.counts.residentRows}`,
+    `self-check: replica holds ${stats.entities} rows, fixture generates ${workspace.counts.recordRows}`,
   );
 }
-if (stats.byModel[BODY_TYPE] !== undefined || replica.get(workspace.bodyIds[0]) !== undefined) {
-  throw new Error("self-check: a store-backed body is resident after load");
+// #977: the record is a row list, so a body row is in it and its value is not.
+const bodyRowsHeld = stats.byModel[BODY_TYPE] ?? 0;
+if (bodyRowsHeld !== workspace.counts.bodyRows) {
+  throw new Error(
+    `self-check: the loaded row list holds ${bodyRowsHeld} of ${workspace.counts.bodyRows} body rows`,
+  );
+}
+const firstBodyId = workspace.bodyIds[0];
+if (firstBodyId === undefined) throw new Error("self-check: fixture produced no body row");
+if (replica.isComponentResident(firstBodyId, bodyComponent)) {
+  throw new Error("self-check: a body value is resident after load");
 }
 counters.reset();
 await forwardOne(reader, adjacency, pageId(1), "page", "parent", "page");
@@ -589,7 +601,7 @@ for (const searchCase of searchCases) {
 const bodySample = workspace.bodyIds.slice(0, Math.min(100, workspace.bodyIds.length));
 const primaryBody = bodySample[0];
 if (primaryBody === undefined) throw new Error("fixture produced no store-backed bodies");
-const bodyComponents = [`${BODY_TYPE}/content`];
+const bodyComponents = [bodyComponent];
 
 // Warm the read path so the first timed read is not JIT + first-read.
 for (const id of bodySample.slice(0, 3)) await replica.read(id, bodyComponents);
@@ -633,7 +645,11 @@ mounted.close();
 // Let the released claims age a little so the oldest-inactive counter has a
 // non-zero age to report.
 await new Promise((resolve) => setTimeout(resolve, 20));
-const bodiesResident = replica.stats().byModel[BODY_TYPE] ?? 0;
+// The row is in the record either way; what the reads install is the value, so
+// this counts bodies whose `page_content/content` is in memory.
+const bodiesResident = bodySample.filter((id) =>
+  replica.isComponentResident(id, bodyComponent),
+).length;
 const bodyLeases = replica.stats().leases;
 if (coldReads !== 1) {
   throw new Error(`store-backed body self-check: cold read touched ${coldReads} store rows`);
@@ -643,7 +659,7 @@ if (warmReads !== 0) {
 }
 if (bodiesResident < bodySample.length) {
   throw new Error(
-    `store-backed body self-check: ${bodiesResident} of ${bodySample.length} bodies stayed resident`,
+    `store-backed body self-check: ${bodiesResident} of ${bodySample.length} body values stayed resident`,
   );
 }
 if (bodyLeases.leased !== 0) {
@@ -1009,34 +1025,148 @@ const spliceMs = (() => {
 })();
 
 // ---------------------------------------------------------------------------
-// 1c. Production shape: a folded body is resident and lease-free (#943, #957)
+// 1c. Bodies: a row in the record, a value only when the log folds one
 // ---------------------------------------------------------------------------
 
+/** What one body case holds: rows in the row list, and the value bytes in memory. */
+interface BodyHolding {
+  readonly rows: number;
+  /** Body rows whose `page_content/content` value is in memory. */
+  readonly residentValues: number;
+  /** JSON bytes of those values; 0 when no body is resident. */
+  readonly valueBytes: number;
+}
+
+/** The record's own body entries: the rows whose values the store serves. */
+const bodyEntries = (): readonly RowEntry[] =>
+  workspace.record.entries.filter((entry) => entry.model === BODY_TYPE);
+
 /**
- * The fixture keeps bodies in the store so sections 2 and 5 can measure the
- * store-backed read. A synced body does not stay there: the log folds it whole
- * and nothing reclaims it. Load the fixture's own body rows into a throwaway
- * replica and measure the retention, so the footprint above is not read as
- * production memory.
+ * What a replica holds of the fixture's bodies, read the way memory shows it:
+ * the row is there, and the value is there only if a fold installed it.
  */
-const measureFoldedBodies = (): { readonly rows: number; readonly bytes: number } => {
-  const bodyRows = [...workspace.rows.values()].filter((entity) => entity.model === BODY_TYPE);
-  if (bodyRows.length === 0) throw new Error("folded-body measurement: no body rows");
-  const folded = createReplica(loadOptions);
-  folded.load({ ...workspace.record, entities: [...workspace.record.entities, ...bodyRows] });
-  const stats = folded.stats();
-  const rows = stats.byModel[BODY_TYPE] ?? 0;
-  if (rows !== bodyRows.length) {
+const heldBodies = (probe: Replica): BodyHolding => {
+  let residentValues = 0;
+  let valueBytes = 0;
+  for (const id of workspace.bodyIds) {
+    const value = probe.get(id)?.data.fields["content"];
+    if (value === undefined) continue;
+    residentValues += 1;
+    valueBytes += jsonBytes(value);
+  }
+  return {
+    rows: probe.stats().byModel[BODY_TYPE] ?? 0,
+    residentValues,
+    valueBytes,
+  };
+};
+
+/**
+ * #977: a body **in the record** is not resident.
+ *
+ * The record is the row list, so a body row is in it — in `stats().byModel`,
+ * findable by id — and its entry names `page_content/content` with no value.
+ * Loading the record therefore retains the body rows and none of their bytes,
+ * which is what makes a cold start cheap and what #966's full-row snapshot
+ * could not do.
+ */
+const measureRecordBodies = (): BodyHolding & { readonly replicaBytes: ReplicaBytes } => {
+  const entries = bodyEntries();
+  if (entries.length === 0) throw new Error("record-body measurement: no body entries");
+  const named = entries.filter((entry) => entry.components.includes(bodyComponent));
+  if (named.length !== entries.length) {
     throw new Error(
-      `folded-body measurement: ${rows} of ${bodyRows.length} bodies stayed resident`,
+      `record-body measurement: ${named.length} of ${entries.length} body entries name ${bodyComponent}`,
     );
   }
+  if (entries.some((entry) => entry.fields["content"] !== undefined)) {
+    throw new Error("record-body measurement: a body entry carries a value");
+  }
+
+  const fromRecord = createReplica(loadOptions);
+  fromRecord.load(workspace.record);
+  const held = heldBodies(fromRecord);
+  if (held.rows !== entries.length) {
+    throw new Error(
+      `record-body measurement: the loaded row list holds ${held.rows} of ${entries.length} body rows`,
+    );
+  }
+  if (held.residentValues !== 0 || held.valueBytes !== 0) {
+    throw new Error(
+      `record-body measurement: ${held.residentValues} body values (${grouped(
+        held.valueBytes,
+      )} bytes) survived the load`,
+    );
+  }
+  return { ...held, replicaBytes: fromRecord.bytes() };
+};
+
+/**
+ * #975's remaining half: a body **folded by a live ingest** is still resident.
+ *
+ * The same rows arrive the way a synced body does — a create, then one map
+ * `merge` carrying the body — so the replica folds the value and owns it. No
+ * claim owns a folded value, so no grace period takes it back, and it is not
+ * the record's to drop: #972 and #976 are what free it. This figure staying
+ * non-zero is correct today, not a regression against the record figure above.
+ */
+const measureFoldedBodies = (): BodyHolding & { readonly replicaBytes: ReplicaBytes } => {
+  const bodies = workspace.bodyIds.flatMap((id) => {
+    const entity = workspace.rows.get(id);
+    return entity === undefined ? [] : [entity];
+  });
+  if (bodies.length === 0) throw new Error("folded-body measurement: no body rows");
+
+  const folded = createReplica(loadOptions);
+  let position = 0;
+  for (const body of bodies) {
+    const content = body.data.fields["content"];
+    if (content === undefined) throw new Error(`folded-body measurement: ${body.id} has no body`);
+    position += 1;
+    const hlc = makeHlc(position);
+    const updates: readonly Update[] = [
+      {
+        id: `u_body_${position}_create`,
+        subject_id: body.id,
+        model: BODY_TYPE,
+        method: "create",
+        hlc,
+        data: null,
+      },
+      {
+        id: `u_body_${position}_content`,
+        subject_id: body.id,
+        component: bodyComponent,
+        method: "merge",
+        data: content,
+      },
+    ];
+    folded.ingest(
+      { id: `a_body_${position}`, actor_id: "bench", hlc, gsn: position, updates: [] },
+      updates,
+      position,
+    );
+  }
+
+  const held = heldBodies(folded);
+  if (held.rows !== bodies.length) {
+    throw new Error(
+      `folded-body measurement: ${held.rows} of ${bodies.length} body rows stayed resident`,
+    );
+  }
+  if (held.residentValues !== bodies.length) {
+    throw new Error(
+      `folded-body measurement: ${held.residentValues} of ${bodies.length} folded body values stayed resident`,
+    );
+  }
+  const stats = folded.stats();
   if (stats.leases.leased !== 0 || stats.leases.inactive !== 0) {
     throw new Error("folded-body measurement: a folded row was lease-owned");
   }
-  return { rows, bytes: jsonBytes(bodyRows) };
+  return { ...held, replicaBytes: folded.bytes() };
 };
 
+const recordBodies = measureRecordBodies();
 const foldedBodies = measureFoldedBodies();
 
 // ---------------------------------------------------------------------------
@@ -1472,8 +1602,24 @@ interface MemoryCategories {
   readonly inactiveResults: number;
   readonly inactiveEntries: number;
   readonly inactiveRows: number;
-  /** The full-row `ReplicaRecord` `toRecord()` serializes. */
+  /** The row-list `ReplicaRecord` `toRecord()` writes. */
   readonly snapshot: number;
+  /**
+   * What the snapshot's bytes are, so the figure explains itself instead of
+   * being read as a regression. The old record rebuilt each of these on load
+   * and so did not write them; the row list states them.
+   */
+  readonly snapshotParts: {
+    readonly entryFields: number;
+    readonly edges: number;
+    readonly components: number;
+    readonly versions: number;
+    readonly membership: number;
+    readonly bodyEntries: number;
+    readonly bodyEntriesCount: number;
+    /** The same rows written in the pre-#977 shape: `entities` + `componentVersions`. */
+    readonly previousShape: number;
+  };
 }
 
 /**
@@ -1492,6 +1638,33 @@ const measureMemoryCategories = (): MemoryCategories => {
     throw new Error("memory categories: a loaded replica already retained writes");
   }
   const snapshot = jsonBytes(scratch.toRecord());
+  const record = scratch.toRecord();
+  const partOf = (pick: (entry: (typeof record.entries)[number]) => unknown): number =>
+    record.entries.reduce((sum, entry) => sum + jsonBytes(pick(entry)), 0);
+  const snapshotParts = {
+    entryFields: partOf((entry) => entry.fields),
+    edges: partOf((entry) => entry.edges),
+    components: partOf((entry) => entry.components),
+    versions: partOf((entry) => entry.versions),
+    membership: partOf((entry) => entry.membership),
+    bodyEntries: jsonBytes(record.entries.filter((entry) => entry.model === BODY_TYPE)),
+    bodyEntriesCount: record.entries.filter((entry) => entry.model === BODY_TYPE).length,
+    // The pre-#977 record was the same rows with their values and a separate
+    // version map, so this is the number the 9.1 MB figure was taken from.
+    previousShape:
+      jsonBytes(
+        record.entries.map((entry) => ({
+          id: entry.id,
+          model: entry.model,
+          data: { fields: entry.fields },
+          exists: entry.exists,
+          created_hlc: entry.createdHlc,
+          updated_hlc: entry.updatedHlc,
+          deleted_hlc: entry.deletedHlc,
+          last_gsn: entry.lastGsn,
+        })),
+      ) + jsonBytes(Object.fromEntries(record.entries.map((entry) => [entry.id, entry.versions]))),
+  };
 
   // Fill the default journal window with real changes: one title edit per
   // Action. This is what makes the journal category non-zero.
@@ -1586,6 +1759,7 @@ const measureMemoryCategories = (): MemoryCategories => {
     inactiveEntries: inactive.entries,
     inactiveRows: inactive.rows,
     snapshot,
+    snapshotParts,
   };
 };
 
@@ -1594,20 +1768,33 @@ const memory = measureMemoryCategories();
 const loadedBytes = memory.loaded.rows + memory.loaded.values + memory.loaded.index;
 const steadyBytes =
   loadedBytes + memory.journal + memory.unconfirmedWrites + memory.inactiveResults;
-// The two base categories partition each loaded row's JSON apart from the
-// 19 bytes they share: the `,"data":{"fields":` join (18) between the row
-// envelope and the bare fields map, plus the extra closing `}` the full row
-// carries. #971 moved `values` to `jsonBytes(entry.fields)`, where #966 read
-// `jsonBytes(row.data)`. Recount per row: section 1a's totals serialize
-// arrays, whose commas and brackets a row sum does not carry.
-const ROW_VALUE_JOIN_BYTES = 19;
-const splitJson = memory.loaded.rows + memory.loaded.values;
-const expectedSplit =
-  residentRows.reduce((sum, row) => sum + jsonBytes(row), 0) -
-  ROW_VALUE_JOIN_BYTES * residentRows.length;
-if (splitJson !== expectedSplit) {
+// `rows` is an entry's envelope and `values` is its `fields`, so a loaded record
+// — which holds no value cache and no store-owned value — accounts for exactly
+// what its row list carries. The entry's `components`, `versions`, `edges` and
+// `membership` are derived index, counted in the index category instead.
+const envelopeJson = (entry: RowEntry): number =>
+  jsonBytes({
+    id: entry.id,
+    model: entry.model,
+    exists: entry.exists,
+    created_hlc: entry.createdHlc,
+    updated_hlc: entry.updatedHlc,
+    deleted_hlc: entry.deletedHlc,
+    last_gsn: entry.lastGsn,
+  });
+const expectedRows = workspace.record.entries.reduce((sum, entry) => sum + envelopeJson(entry), 0);
+const expectedValues = workspace.record.entries.reduce(
+  (sum, entry) => sum + jsonBytes(entry.fields),
+  0,
+);
+if (memory.loaded.rows !== expectedRows) {
   throw new Error(
-    `memory categories: rows + values is ${splitJson} bytes, expected ${expectedSplit}`,
+    `memory categories: row envelopes are ${memory.loaded.rows} bytes, expected ${expectedRows}`,
+  );
+}
+if (memory.loaded.values !== expectedValues) {
+  throw new Error(
+    `memory categories: entry fields are ${memory.loaded.values} bytes, expected ${expectedValues}`,
   );
 }
 
@@ -1634,10 +1821,17 @@ seedRegistry(projectionRegistry, { page: projectionModel }, undefined);
  */
 const coldRecord = (): ReplicaRecord => ({
   ...workspace.record,
-  entities: workspace.record.entities.map((entity) => {
-    if (entity.model !== "page") return entity;
-    const { icon: _icon, ...fields } = entity.data.fields;
-    return { ...entity, data: { fields } };
+  entries: workspace.record.entries.map((entry) => {
+    if (entry.model !== "page") return entry;
+    const { icon: _icon, ...fields } = entry.fields;
+    return {
+      ...entry,
+      components: entry.components.filter((component) => component !== "page/icon"),
+      versions: Object.fromEntries(
+        Object.entries(entry.versions).filter(([component]) => component !== "page/icon"),
+      ),
+      fields,
+    };
   }),
 });
 
@@ -1786,11 +1980,19 @@ push(
 
 // 1. Footprint
 const footprintRows: readonly (readonly [string, number, number])[] = [
-  ["`page` (title, icon, updated_at, `ebb/link` edge keys)", workspace.counts.pages, pageJson],
-  ["`membership` + `group`", workspace.counts.memberships + workspace.counts.groups, groupJson],
+  [
+    "`page` entries (envelope, title, icon, updated_at, `ebb/link`)",
+    workspace.counts.pages,
+    pageJson,
+  ],
+  [
+    "`ebb/membership` + `ebb/group` entries",
+    workspace.counts.memberships + workspace.counts.groups,
+    groupJson,
+  ],
   ["**resident metadata subtotal**", workspace.counts.residentRows, metadataJson],
   [
-    `\`${BODY_TYPE}\` bodies (representative row × ${grouped(config.n)}, store-backed)`,
+    `\`${BODY_TYPE}\` bodies if held whole (representative row × ${grouped(config.n)})`,
     config.n,
     bodyJson,
   ],
@@ -1812,27 +2014,27 @@ push(
   `One representative body row is ${kb(workspace.bodyBytes)}; the store materializes ${grouped(
     workspace.counts.bodyRows,
   )} of them, not all ${grouped(config.n)}.`,
-  `The record carries the metadata rows only: a \`${BODY_TYPE}\` row is the store's, and`,
-  "`replica.read` installs it under a lease. That split is this fixture's, not the shape",
-  "production produces: a synced body folds whole and is resident (#943), and no claim owns it,",
-  "so nothing reclaims it today (#957). Loading the fixture's own body rows into a fresh replica",
-  `leaves **${grouped(foldedBodies.rows)} body rows resident (${mb(foldedBodies.bytes)} JSON)**`,
-  `with **0 leases and 0 inactive claims**; the metadata totals above therefore understate a`,
-  "real client's memory. #957 measured 500 bodies × 64 KiB ≈ 63.4 MiB retained with every",
-  "subscription ended.",
+  "The record is a row list (#977): each of its body entries names `page_content/content` and",
+  `carries no value, so loading it retains ${grouped(recordBodies.rows)} body rows in`,
+  `\`stats().byModel[\`${BODY_TYPE}\`]\` and ${grouped(recordBodies.valueBytes)} bytes of body JSON (section 1c).`,
+  "A synced body still folds whole: a live `ingest` leaves its value resident, with no claim",
+  `owning it, so **${grouped(foldedBodies.residentValues)} folded body values stay resident`,
+  `(${mb(foldedBodies.valueBytes)} of body JSON)** until #972/#976 reclaim them. That, not the row`,
+  "list, is why a real client's memory exceeds the metadata totals above. #957 measured 500 bodies",
+  "× 64 KiB ≈ 63.4 MiB retained with every subscription ended.",
   "The totals run ~14% above the #495 spike's 15.1 MB for the same 50,000 rows because every",
   "field here carries a per-field `update_id` of realistic length (`u_page_1234_title`, ~20–22",
   "chars, close to a 21-char nanoid) where the spike used short `u_${n}` placeholders, so the",
-  "row bytes are not a like-for-like comparison with the spike.",
+  "entry bytes are not a like-for-like comparison with the spike.",
   "",
 );
 
 // Per-component attribution of the resident bytes: a row's value bytes are
 // readable per component rather than only per row.
 const componentBytes = new Map<string, { rows: number; bytes: number }>();
-for (const row of residentRows) {
-  for (const [field, value] of Object.entries(row.data.fields)) {
-    const component = fieldComponent(row.model, field);
+for (const entry of residentEntries) {
+  for (const [field, value] of Object.entries(entry.fields)) {
+    const component = fieldComponent(entry.model, field);
     const bucket = componentBytes.get(component) ?? { rows: 0, bytes: 0 };
     bucket.rows += 1;
     bucket.bytes += jsonBytes(value);
@@ -1844,9 +2046,10 @@ const componentSubtotal = componentRows.reduce((sum, [, bucket]) => sum + bucket
 
 push("### Resident bytes by component", "");
 push(
-  "Every component of every resident row, attributed by its value bytes. This",
+  "Every resident component, attributed by its value bytes. This is the",
   "residency view: the row-level buckets above are models, these are the units the replica keeps",
-  "or leaves to the store.",
+  "or leaves to the store. A map-shaped component a row names without a value has no row here —",
+  `\`${BODY_TYPE}/content\`, for one, is named by every body entry and costs no bytes.`,
   "",
   "| component | rows carrying | JSON bytes | size | % of resident components |",
   "| --- | ---: | ---: | ---: | ---: |",
@@ -1864,11 +2067,12 @@ push(
 push("### Heap bytes the replica retains (V8)", "");
 push(
   "Each rep runs in one measurement window, sampling `heapUsed` after two forced GCs at every",
-  "step: the resident rows allocated fresh (their own row objects, not the workspace's), then one",
-  "`Map<id, row>` over exactly those rows, then a replica `load`ed over the same rows — so",
+  "step: the resident row entries allocated fresh (their own entry objects, not the workspace's),",
+  "then one `Map<id, entry>` over exactly those entries (the reference cost of a base map), then a",
+  "replica `load`ed over the same entries — so",
   "**adjacency indices + model index = replica structures − base map** and **resident metadata",
-  "total = resident rows + replica structures**, with the base map kept as the subtraction baseline",
-  "and not added to the total. Every rep's rows, record, map, and replica stay pinned, so a",
+  "total = resident entries + replica structures**, with the base map kept as the subtraction baseline",
+  "and not added to the total. Every rep's entries, record, map, and replica stay pinned, so a",
   "later forced GC cannot reclaim an earlier rep's account.",
   "",
 );
@@ -1889,19 +2093,54 @@ if (heapAccounts === null) {
   push(
     "| account | median | min | max | reps | % of hypothetical full workspace |",
     "| --- | ---: | ---: | ---: | ---: | ---: |",
-    `| resident rows (fresh row objects + the record's reference array) | ${mb(median(rowsAccount))} | ${mb(minOf(rowsAccount))} | ${mb(maxOf(rowsAccount))} | ${HEAP_REPS} | — |`,
-    `| base map (\`Map<id, row>\` over the same rows — reference cost, not in the total) | ${mb(median(baseMapAccount))} | ${mb(minOf(baseMapAccount))} | ${mb(maxOf(baseMapAccount))} | ${HEAP_REPS} | — |`,
+    `| resident entries (fresh entry objects + the record's reference array) | ${mb(median(rowsAccount))} | ${mb(minOf(rowsAccount))} | ${mb(maxOf(rowsAccount))} | ${HEAP_REPS} | — |`,
+    `| base map (\`Map<id, entry>\` over the same entries — reference cost, not in the total) | ${mb(median(baseMapAccount))} | ${mb(minOf(baseMapAccount))} | ${mb(maxOf(baseMapAccount))} | ${HEAP_REPS} | — |`,
     `| replica structures (its own base map + model index + both adjacency indices) | ${mb(median(replicaAccount))} | ${mb(minOf(replicaAccount))} | ${mb(maxOf(replicaAccount))} | ${HEAP_REPS} | — |`,
     `| **adjacency indices + model index (replica structures − base map)** | **${mb(median(indicesAccount))}** | ${mb(minOf(indicesAccount))} | ${mb(maxOf(indicesAccount))} | ${HEAP_REPS} | — |`,
-    `| **resident metadata total (resident rows + replica structures)** | **${mb(median(totals))}** | ${mb(minOf(totals))} | ${mb(maxOf(totals))} | ${HEAP_REPS} | **${fullWorkspaceShare}** |`,
+    `| **resident metadata total (resident entries + replica structures)** | **${mb(median(totals))}** | ${mb(minOf(totals))} | ${mb(maxOf(totals))} | ${HEAP_REPS} | **${fullWorkspaceShare}** |`,
     "",
-    `The indices are ${indicesShare} of that total; the replica's own base map is about ${baseMapShare} (the reference map above), and the freshly allocated rows are the rest.`,
-    "The JSON row number above and this heap total are different units and must not be added",
-    "to each other: JSON bytes are the serialized rows, heap bytes are what V8 retains for the",
-    "rows plus the indices built over them.",
+    `The indices are ${indicesShare} of that total; the replica's own base map is about ${baseMapShare} (the reference map above), and the freshly allocated entries are the rest.`,
+    "A row's entry carries its component names, their versions, its edges and its membership",
+    "alongside its fields, so the entry object graph is larger than #966's row envelope (2.2 MB of",
+    "JSON, 17.4 MB of heap) by exactly the metadata the index used to hold alone; read the",
+    "entries and indices lines together rather than as one having grown.",
+    "The JSON entry number above and this heap total are different units and must not be added",
+    "to each other: JSON bytes are the serialized row list, heap bytes are what V8 retains for the",
+    "entries plus the indices built over them.",
     "",
   );
 }
+
+// 1c. Bodies: a row in the record, a value in memory
+push(
+  "### Bodies: a row in the record, a value only when the log folds one (#977)",
+  "",
+  "Two different claims, measured separately because they answer different questions.",
+  "",
+  "| case | body rows held | body values resident | body value JSON | replica JSON (rows + values + index) |",
+  "| --- | ---: | ---: | ---: | ---: |",
+  `| body rows in the record, \`load\`ed | ${grouped(recordBodies.rows)} | ${grouped(recordBodies.residentValues)} | ${bytes(recordBodies.valueBytes)} | ${mb(recordBodies.replicaBytes.total)} (rows ${kb(recordBodies.replicaBytes.rows)}, values ${kb(recordBodies.replicaBytes.values)}, index ${mb(recordBodies.replicaBytes.index)}) |`,
+  `| body rows folded by a live \`ingest\` | ${grouped(foldedBodies.rows)} | ${grouped(foldedBodies.residentValues)} | ${mb(foldedBodies.valueBytes)} | ${mb(foldedBodies.replicaBytes.total)} (rows ${kb(foldedBodies.replicaBytes.rows)}, values ${mb(foldedBodies.replicaBytes.values)}, index ${kb(foldedBodies.replicaBytes.index)}) |`,
+  "",
+  `**${grouped(recordBodies.rows)} body rows in the record, ${grouped(recordBodies.residentValues)} body values resident, ${grouped(recordBodies.valueBytes)} bytes of body JSON.**`,
+  "That is the row list working: the entry names `page_content/content`, the row is findable in",
+  "`stats().byModel`, and the value is the row store's until a read installs it (section 5). The",
+  `record's ${grouped(recordBodies.rows)} body entries cost ${kb(jsonBytes(bodyEntries()))} of JSON — about ${bytes(
+    jsonBytes(bodyEntries()) / Math.max(1, recordBodies.rows),
+  )} each, an envelope and a component name with no value — so all ${grouped(
+    config.n,
+  )} would cost ~${mb((jsonBytes(bodyEntries()) / Math.max(1, recordBodies.rows)) * config.n)} against the ${mb(
+    bodyJson,
+  )} below if every body were held whole.`,
+  "",
+  `**A body folded by a live ingest is still resident: ${mb(foldedBodies.valueBytes)} of body JSON.**`,
+  "That is **not** a regression of the figure above and it is not this slice's to fix: the value",
+  "arrived as a map `merge`, the replica folded it and owns it, and no claim owns a folded value so",
+  "no grace period reclaims it. #972 and #976 are what free it; until then the record is cheap and",
+  "the fold is not. The values were never in the snapshot under either shape — under the old one",
+  "because the fixture left the body rows out, under this one because the entry carries no value.",
+  "",
+);
 
 // 2. Traversal
 const degreeCell = (sample: LatencySample): string =>
@@ -2007,14 +2246,14 @@ push(
   "| step | median | min | max | reps |",
   "| --- | ---: | ---: | ---: | ---: |",
   `| fixture row generation (one-time, excluded from the build) | ${ms(generateMs)} | — | — | 1 |`,
-  `| record assembly (copy of ${grouped(workspace.record.entities.length)} row references) | ${usPerCall(median(assemblySamples))} | ${usPerCall(minOf(assemblySamples))} | ${usPerCall(maxOf(assemblySamples))} | ${LOAD_REPS} |`,
+  `| record assembly (copy of ${grouped(workspace.record.entries.length)} entry references) | ${usPerCall(median(assemblySamples))} | ${usPerCall(minOf(assemblySamples))} | ${usPerCall(maxOf(assemblySamples))} | ${LOAD_REPS} |`,
   `| \`replica.load(record)\` — first load in this process | **${ms(firstLoadMs)}** | — | — | 1 |`,
   `| \`replica.load(record)\` — repeat loads (each also drops the previous base) | ${ms(loadMedian)} | ${ms(minOf(loadSamples))} | ${ms(maxOf(loadSamples))} | ${LOAD_REPS} |`,
   "",
-  `Rows resident after load: ${grouped(stats.entities)} (${Object.entries(stats.byModel)
+  `Rows in the loaded row list: ${grouped(stats.entities)} (${Object.entries(stats.byModel)
     .map(([type, count]) => `\`${type}\` ${grouped(count)}`)
     .join(", ")}).`,
-  `Adjacency keys built (derived from the same rows): ${grouped(indexShape.reverseKeys)} reverse, ${grouped(
+  `Adjacency keys built (derived from the same entries): ${grouped(indexShape.reverseKeys)} reverse, ${grouped(
     indexShape.forwardKeys,
   )} forward, over ${grouped(indexShape.reverseRows)} + ${grouped(indexShape.forwardRows)} index rows.`,
   `The spike's projection build was **${fixed(SPIKE_PROJECTION_BUILD_MS, 1)} ms**; this is the shipped replica's \`load\` on a`,
@@ -2024,11 +2263,11 @@ push(
   )}× that`,
   "narrower projection because it derives both adjacency directions for `relationship`",
   "and `membership` rows into plain objects, plus the model index. Measured:",
-  `${usPerCall(loadMedian / Math.max(1, stats.entities))} per resident row and ${fixed(
+  `${usPerCall(loadMedian / Math.max(1, stats.entities))} per row entry and ${fixed(
     (loadMedian / Math.max(1, indexShape.reverseRows + indexShape.forwardRows)) * 1000,
     3,
   )} µs per index entry — the repeat-load median divided by the`,
-  `${grouped(stats.entities)} resident rows and by the ${grouped(
+  `${grouped(stats.entities)} row entries and by the ${grouped(
     indexShape.reverseRows + indexShape.forwardRows,
   )} reverse+forward index rows above.`,
   "The build is a measurement, not a gate.",
@@ -2039,11 +2278,11 @@ push(
 push(
   "## 5. Leased bodies",
   "",
-  `\`${BODY_TYPE}\` is the store-backed type: the record does not carry it, so`,
-  "`replica.read(id, components)` reads it through the store under a lease",
-  "(`residencyTtlMs: 0` here, so a read stays warm for the whole sweep). Each document",
-  "below is read once, so every timed read is cold; a second read inside the grace",
-  "period is what a remount costs.",
+  `\`${BODY_TYPE}\` is the store-backed type: the record carries the row and names`,
+  "`page_content/content` without a value, so `replica.read(id, components)` reads that value",
+  "through the store under a lease (`residencyTtlMs: 0` here, so a read stays warm for the whole",
+  "sweep). Each document below is read once, so every timed read is cold; a second read inside the",
+  "grace period is what a remount costs.",
   "",
   "| measure | value |",
   "| --- | ---: |",
@@ -2055,7 +2294,7 @@ push(
   `| store rows read per cold read | ${grouped(coldReads)} |`,
   `| store rows read by a warm re-read | ${grouped(warmReads)} |`,
   `| store rows read per remount (mean over ${MOUNT_REMOUNTS}) | ${fixed(remountReads, 2)} |`,
-  `| resident bodies after the sweep | ${grouped(bodiesResident)} |`,
+  `| body values resident after the sweep | ${grouped(bodiesResident)} |`,
   `| lease count after the sweep (leased + inactive) | ${grouped(bodyLeases.leased + bodyLeases.inactive)} |`,
   `| leases held by a mounted row subscription | ${grouped(mountedLeases.leased)} |`,
   `| claims waiting out their grace period | ${grouped(bodyLeases.inactive)} |`,
@@ -2199,12 +2438,12 @@ const memoryRows: readonly (readonly [string, number, string])[] = [
   [
     "rows — row envelopes (id, model, existence, timestamps, `last_gsn`)",
     memory.loaded.rows,
-    `${grouped(workspace.counts.residentRows)} loaded rows`,
+    `${grouped(workspace.counts.recordRows)} loaded rows`,
   ],
   [
-    "in-memory values — every component value with its `update_id`/`hlc` envelope",
+    "in-memory values — each entry's `fields`",
     memory.loaded.values,
-    "the same rows",
+    "the same rows; a body's map value is not one of them",
   ],
   [
     "index — model, component, and adjacency indices, plus version stamps",
@@ -2229,9 +2468,9 @@ const memoryRows: readonly (readonly [string, number, string])[] = [
     `${grouped(memory.inactiveEntries)} entry holding ${grouped(memory.inactiveRows)} projected rows`,
   ],
   [
-    "snapshot — the full-row `ReplicaRecord` `toRecord()` serializes",
+    "snapshot — the row-list `ReplicaRecord` `toRecord()` writes",
     memory.snapshot,
-    "the loaded base, versions included",
+    "the loaded row list: one entry per row, versions included, no values",
   ],
 ];
 
@@ -2242,7 +2481,7 @@ push(
   "write belong to the client around it, so all seven are measured here. UTF-8 bytes of JSON,",
   "one throwaway replica loaded from the fixture's record, so every figure describes the same",
   "workspace. This is a category account, not a heap measurement (section 1b is the heap",
-  "account): the units compare with section 1a's row JSON and with each other, not with the V8",
+  "account): the units compare with section 1a's entry JSON and with each other, not with the V8",
   "total.",
   "",
   "| category | bytes | size | measured on |",
@@ -2257,18 +2496,34 @@ push(
   `| **steady state** (loaded replica + journal + unconfirmed writes + inactive result) | **${bytes(steadyBytes)}** | **${mb(steadyBytes)}** |`,
   `| snapshot written on top (not resident unless persisting) | ${bytes(memory.snapshot)} | ${mb(memory.snapshot)} |`,
   "",
-  "`rows + values` partitions each resident row's JSON apart from the 19 bytes the two",
-  'share — the `,"data":{"fields":` join plus the full row\'s extra closing `}`; the values',
-  "category is the bare fields map since #971. Section 1a's model buckets serialize arrays,",
-  "whose punctuation a per-row sum does not carry. The split attributes row identity separately",
-  "from values; the heap total in 1b is a different unit, not their sum. The index figure is the",
-  "derived structures only — the model, component, and adjacency maps and the version stamps —",
-  "which section 1b sees as heap bytes",
-  "on top of its base map. The journal is one array at its default capacity; the overlay holds",
-  "the composed view of every row an optimistic write touched, which is the cost the",
-  "unconfirmed-writes line adds to the base. The snapshot is the whole base written out again",
-  "for persistence (#977 replaces it with a row list), so it is the one line that must not be",
-  "added to a resident total.",
+  "`rows + values` partitions a loaded entry: `rows` is the envelope, `values` is the entry's",
+  "`fields`. A loaded record holds no value cache, so the two together are exactly what the row",
+  "list carries, and the harness asserts both halves against the record. An entry's `components`,",
+  "`versions`, `edges` and `membership` are derived index — the model, component, and adjacency",
+  "maps and the version stamps — which section 1b sees as heap bytes on top of its base map. The",
+  "journal is one array at its default capacity; the overlay holds the composed view of every row",
+  "an optimistic write touched, which is the cost the unconfirmed-writes line adds to the base.",
+  "The snapshot is the row list written out for persistence (#977): one entry per row, and no",
+  "values beyond the ones an entry's `fields` already holds. It is the one line that must not be",
+  "added to a resident total. It is larger than #966's 9.1 MB full-row record, and the difference",
+  "is not the row list's price — it is what the old record left out and rebuilt on load. Measured",
+  `on this record: entries' \`fields\` ${mb(memory.snapshotParts.entryFields)}, edges ${mb(
+    memory.snapshotParts.edges,
+  )}, component names ${mb(memory.snapshotParts.components)}, version stamps ${mb(
+    memory.snapshotParts.versions,
+  )}, membership pairs ${mb(memory.snapshotParts.membership)}.`,
+  "The old record wrote the rows and a separate `componentVersions` map and rebuilt the component,",
+  "edge and membership indices from those rows on every load; the row list states them, which is",
+  "what makes it the feed's unit (ADR 0004) and what lets a load skip the derivation.",
+  `Written in the pre-#977 shape the same rows cost ${mb(memory.snapshotParts.previousShape)}, so the`,
+  "added bytes are the derived facts, not the values.",
+  "What the row list buys is the row that is *not* in it: a body value is a map-shaped component,",
+  `so the ${grouped(memory.snapshotParts.bodyEntriesCount)} body entries cost ${bytes(
+    memory.snapshotParts.bodyEntries,
+  )} in total against 31.4 KB each if held whole, and #966's record`,
+  "omitted those rows entirely and so could not restore them. The figure would only fall below",
+  "9.1 MB on a workspace whose bytes are mostly removable values, which this metadata-heavy",
+  "fixture is not.",
   "",
 );
 

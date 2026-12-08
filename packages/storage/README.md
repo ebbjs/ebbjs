@@ -27,7 +27,7 @@ import { createMemoryAdapter } from "@ebbjs/storage/memory";
 | **EntityStore**    | Materialized entity cache. Handles `get` (by ID) and `query` (by type).                                                                                                                               |
 | **CursorStore**    | Per-group GSN cursor tracking for sync resumption.                                                                                                                                                    |
 | **OutboxStore**    | Durable buffer of locally-authored Actions awaiting acknowledgement, keyed by `action.id`.                                                                                                            |
-| **ReplicaStore**   | Single-slot persistence for the materialized replica (`ReplicaRecord`: format, position, revision, entities). A fast path only — an absent or corrupt record reads as `null`.                         |
+| **ReplicaStore**   | Single-slot persistence for the replica's row list (`ReplicaRecord`: format, position, revision, `RowEntry[]`). A fast path only — an absent or corrupt record reads as `null`.                       |
 | **StorageAdapter** | Unified interface composing all components. `createMemoryAdapter()` returns a full in-memory implementation.                                                                                          |
 
 ## Usage

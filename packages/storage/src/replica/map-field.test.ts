@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   componentName,
+  ebbComponent,
   makeHlc,
   type Action,
   type Entity,
@@ -57,6 +58,50 @@ const patchRun = (key: string, value: string, gsn: number, ms: number): Action =
 
 const contentOf = (entity: Entity | undefined): FieldValue | undefined =>
   entity?.data.fields.content;
+
+/**
+ * A wide keyed value on an `ebb/*` component. ADR 0007 keeps an `ebb/*` value
+ * resident however large it is, so the record does carry it — over the flip
+ * point the replica holds it in the sharded container, which is the resident
+ * layout `toRecord` must flatten and `load` must adopt back. A large user
+ * component would be removable and its value absent from the record, so the
+ * platform components are the ones that exercise this boundary.
+ */
+const grant = (map_: Record<string, FieldValue>, gsn: number): Update => ({
+  id: `upd_grant_${gsn}`,
+  subject_id: "grant_1",
+  component: ebbComponent("grant"),
+  method: "merge",
+  data: { map: map_ },
+});
+
+const putGrant = (n: number): Action => ({
+  id: "act_grant_put",
+  actor_id: "user_1",
+  hlc: makeHlc(1),
+  gsn: 1,
+  updates: [
+    {
+      id: "upd_grant_create",
+      subject_id: "grant_1",
+      model: "ebb",
+      method: "create",
+      hlc: makeHlc(1),
+      data: null,
+    },
+    grant(content(n), 1),
+  ],
+});
+
+const patchGrant = (key: string, value: string, gsn: number, ms: number): Action => ({
+  id: `act_grant_${gsn}`,
+  actor_id: "user_1",
+  hlc: makeHlc(ms),
+  gsn,
+  updates: [grant({ [key]: leaf(value, ms) }, gsn)],
+});
+
+const grantOf = (entity: Entity | undefined): FieldValue | undefined => entity?.data.fields.grant;
 
 describe("replica map fields over the flip point", () => {
   it("adopts a large map from a put and keeps the wire view intact", () => {
@@ -116,15 +161,21 @@ describe("replica map fields over the flip point", () => {
     expect(replica.revision).toBeGreaterThan(revision);
   });
 
-  it("writes only the flat wire shape into the persisted record", () => {
+  it("writes only the flat wire shape into the persisted row list", () => {
     const replica = createReplica();
-    const put = putDoc(1000);
+    const put = putGrant(1000);
     replica.ingest(put, put.updates, 1);
-    const patch = patchRun("run_0", "edited", 2, 2);
+    const patch = patchGrant("run_0", "edited", 2, 2);
     replica.ingest(patch, patch.updates, 2);
 
+    // The replica itself holds the wide value as a resident container ...
+    const resident = grantOf(replica.get("grant_1"));
+    expect(resident !== undefined && isShardedMapField(resident)).toBe(true);
+
+    // ... and its row list carries the plain wire shape, not the container: a
+    // record is plain data wherever it goes (a store, or the feed of #986).
     const record = replica.toRecord();
-    const persisted = record.entities[0]?.data.fields.content as FieldValue;
+    const persisted = record.entries[0]?.fields.grant as FieldValue;
 
     expect(isShardedMapField(persisted)).toBe(false);
     expect(persisted).toEqual({ map: { ...content(1000), run_0: leaf("edited", 2) } });
@@ -132,15 +183,20 @@ describe("replica map fields over the flip point", () => {
 
   it("re-adopts the container when the record is loaded back", () => {
     const replica = createReplica();
-    const put = putDoc(1000);
+    const put = putGrant(1000);
     replica.ingest(put, put.updates, 1);
+    const patch = patchGrant("run_0", "edited", 2, 2);
+    replica.ingest(patch, patch.updates, 2);
     const record = replica.toRecord();
 
     const reloaded = createReplica();
     reloaded.load(record);
 
-    const content = contentOf(reloaded.get("doc_1"));
-    expect(content !== undefined && isShardedMapField(content)).toBe(true);
+    const adopted = grantOf(reloaded.get("grant_1"));
+    expect(adopted !== undefined && isShardedMapField(adopted)).toBe(true);
+    expect((adopted as { map: Record<string, FieldValue> }).map.run_0).toEqual(
+      leaf("edited", 2, "u_2"),
+    );
   });
 
   it("adopts a large map read through the cold-read seam", async () => {

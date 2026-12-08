@@ -7,26 +7,33 @@
  *   - one `parent` edge per page (a BRANCH-ary tree) plus REFS_PER_PAGE
  *     `references` edges per page — resident `relationship` rows,
  *   - one `ebb/membership` row per page plus a workspace `ebb/group` — resident,
- *   - heavy `page_content` rows the record leaves out, so the store serves them.
+ *   - heavy `page_content` rows the store serves; the record carries their row
+ *     entries, which name the component and hold no value (#977).
  *
  * Every row is generated once, in memory: seeding through the memory
  * adapter's `set` is O(n²) (39,999 inserts took 507.7 s on the spike), so
- * the benchmark builds a `ReplicaRecord` and calls `replica.load(record)`.
+ * the benchmark builds a `ReplicaRecord` — a row list, not rows — and calls
+ * `replica.load(record)`.
  *
  * Pure and parameterised so the harness test can assert the same shape at a
  * few hundred rows without running the 10k bench.
  */
 
 import {
-  carriesComponent,
+  fieldComponent,
   isFieldLeaf,
+  isFieldMap,
   linkEdges,
   systemValue,
+  systemValueString,
   type Entity,
   type FieldValue,
 } from "@ebbjs/core";
 import { REPLICA_RECORD_FORMAT } from "@ebbjs/storage/replica";
 import type { ReplicaRecord } from "@ebbjs/storage/types";
+
+/** One element of a record's row list. */
+export type RowEntry = ReplicaRecord["entries"][number];
 
 /** The model whose rows only the store carries: a read installs them under a lease. */
 export const BODY_TYPE = "page_content";
@@ -43,6 +50,9 @@ export const UPDATED_AT_BASE = 1_700_000_000_000;
  * footprint of the full body set is measured from one representative row.
  */
 const BODY_DOCS = 100;
+
+/** The declared version every fixture component is materialized at. */
+const DECLARED_VERSION = 1;
 
 export interface BenchConfig {
   /** Documents (`page` rows). */
@@ -103,15 +113,17 @@ export interface WorkspaceCounts {
   readonly relationships: number;
   readonly memberships: number;
   readonly groups: number;
-  /** Metadata rows the record carries, so `load` makes them resident. */
+  /** Metadata rows the record carries. */
   readonly residentRows: number;
-  /** Body rows the store can serve. */
+  /** Every row the record carries: the metadata plus the body row entries. */
+  readonly recordRows: number;
+  /** Body rows whose entry the record carries; the store serves their values. */
   readonly bodyRows: number;
 }
 
 export interface Workspace {
   readonly config: BenchConfig;
-  /** Metadata rows plus a few `page_content` rows, in load order. */
+  /** The row list: metadata entries followed by the body entries. */
   readonly record: ReplicaRecord;
   /** Every row by id — the store the replica reads bodies through. */
   readonly rows: ReadonlyMap<string, Entity>;
@@ -236,6 +248,50 @@ const groupRow = (): Entity =>
 const bodyRow = (index: number, content: FieldValue): Entity =>
   row(bodyId(index), BODY_TYPE, { content });
 
+/**
+ * One row's entry in the record's row list.
+ *
+ * ADR 0007 keeps leaves and `ebb/*` values in `fields` and names a map-shaped
+ * component without its value, so a body row's entry costs its envelope and a
+ * component name and carries no body. This mirrors `row-index.ts`'s `entryOf`,
+ * which the storage package publishes entries from but does not export;
+ * `replica-read-model.test.ts` pins the two together by comparing this list
+ * against a `toRecord()` of the same rows folded through `ingest`.
+ */
+const entryOf = (entity: Entity): RowEntry => {
+  const components: string[] = [];
+  const fields: Record<string, FieldValue> = {};
+  const versions: Record<string, number> = {};
+  for (const [field, value] of Object.entries(entity.data.fields)) {
+    const component = fieldComponent(entity.model, field);
+    components.push(component);
+    versions[component] = DECLARED_VERSION;
+    // The system prefix is consulted before the shape because `ebb/link` is a
+    // map and its keys are the index's adjacency.
+    if (component.startsWith("ebb/") || !isFieldMap(value)) fields[field] = value;
+  }
+
+  const deleted = entity.deleted_hlc !== null;
+  const groupId = deleted ? null : systemValueString(entity, "membership", "group_id");
+  const entityId = deleted ? null : systemValueString(entity, "membership", "entity_id");
+
+  return {
+    id: entity.id,
+    model: entity.model,
+    exists: entity.exists,
+    deleted,
+    deletedHlc: entity.deleted_hlc,
+    createdHlc: entity.created_hlc,
+    updatedHlc: entity.updated_hlc,
+    lastGsn: entity.last_gsn,
+    components,
+    versions,
+    edges: deleted ? [] : linkEdges(entity),
+    membership: groupId === null || entityId === null ? null : { groupId, entityId },
+    fields,
+  };
+};
+
 // ---------------------------------------------------------------------------
 // Workspace
 // ---------------------------------------------------------------------------
@@ -246,7 +302,7 @@ const edgeCount = (config: BenchConfig): number =>
 
 /**
  * The resident buckets, in load order: pages (each carrying its edge keys),
- * memberships, then the workspace group. `createResidentRows` and
+ * memberships, then the workspace group. `createResidentEntries` and
  * `createWorkspace` both build from here so their id sets cannot drift apart.
  */
 const residentRowSet = (config: BenchConfig) => {
@@ -263,13 +319,13 @@ const residentRowSet = (config: BenchConfig) => {
 };
 
 /**
- * Freshly allocated resident rows only, as `ReplicaRecord.entities` expects them.
- * The heap account needs its own row objects: the workspace record's rows are
- * shared with the store, so their bytes could not be attributed to the
- * benchmark's footprint. Same ids, count, and order as `createWorkspace`.
+ * Freshly allocated metadata entries only, as `ReplicaRecord.entries` expects
+ * them. The heap account needs its own entry objects: the workspace record's
+ * entries are shared with nothing, but a rep must own the ones it measures.
+ * Same ids, count, and order as `createWorkspace`'s metadata entries.
  */
-export const createResidentRows = (config: BenchConfig): readonly Entity[] =>
-  residentRowSet(config).rows;
+export const createResidentEntries = (config: BenchConfig): readonly RowEntry[] =>
+  residentRowSet(config).rows.map(entryOf);
 
 export const createWorkspace = (config: BenchConfig): Workspace => {
   const content = bodyContent(config);
@@ -278,18 +334,16 @@ export const createWorkspace = (config: BenchConfig): Workspace => {
   const bodyIndices = spreadIndices(config.n, BODY_DOCS);
   const bodies = bodyIndices.map((index) => bodyRow(index, content));
 
-  // The record is the metadata base; a body is the store's to serve, which is
-  // what makes a body read observable as a store read. This split is the
-  // benchmark's footprint fixture, not the shape production produces: a synced
-  // row is resident whole, so a real client keeps its bodies in the replica.
-  // Read the numbers as this fixture's footprint until #946 reworks it; #957
-  // is where reclaiming a folded body is decided.
+  // The record is the row list: every row the replica holds, each as an entry.
+  // A body row is one of them and its entry names `page_content/content` with
+  // no value, so loading the record makes the row findable in
+  // `stats().byModel[BODY_TYPE]` without retaining a body (#977, ADR 0007).
+  // The store below is what serves the value.
   const record: ReplicaRecord = {
     format: REPLICA_RECORD_FORMAT,
-    componentVersions: {},
     position: 0,
     revision: 1,
-    entities: [...metadata],
+    entries: [...metadata, ...bodies].map(entryOf),
   };
 
   const bodyIds = bodyIndices.map(bodyId);
@@ -306,6 +360,7 @@ export const createWorkspace = (config: BenchConfig): Workspace => {
       memberships: memberships.length,
       groups: groups.length,
       residentRows: metadata.length,
+      recordRows: metadata.length + bodies.length,
       bodyRows: bodies.length,
     },
     bodyBytes: Buffer.byteLength(JSON.stringify(representative)),
@@ -338,32 +393,31 @@ export interface IndexKeyCounts {
 }
 
 /**
- * Distinct adjacency keys the record implies, derived from the rows. The
- * replica does not expose its indices, so this reports what `load` built
- * rather than reading it back; the key encoding only needs to be injective
- * per `(direction, field, type, id)`, which the real index's separators also
+ * Distinct adjacency keys the record's row list implies. The replica does not
+ * expose its indices, so this reports what `load` built rather than reading it
+ * back; the key encoding only needs to be injective per
+ * `(direction, field, type, id)`, which the real index's separators also
  * guarantee.
  */
-export const summariseIndexKeys = (rows: readonly Entity[]): IndexKeyCounts => {
+export const summariseIndexKeys = (entries: readonly RowEntry[]): IndexKeyCounts => {
   const reverse = new Set<string>();
   const forward = new Set<string>();
   let reverseRows = 0;
   let forwardRows = 0;
 
-  for (const entity of rows) {
-    if (entity.deleted_hlc !== null) continue;
+  for (const entry of entries) {
+    if (entry.deleted) continue;
     // A link contributes one reverse entry per live edge, keyed on the edge and
     // yielding the row that carries it; forward traversal is a component read
     // of that row, so it adds no index entry.
-    for (const edge of linkEdges(entity)) {
+    for (const edge of entry.edges) {
       reverse.add(JSON.stringify([edge.as, edge.type, edge.targetId]));
       reverseRows += 1;
     }
-    const member = stringField(entity, "entity_id");
-    const group = stringField(entity, "group_id");
-    if (carriesComponent(entity, "membership") && member && group) {
-      reverse.add(JSON.stringify(["groups", "ebb/membership", group]));
-      forward.add(JSON.stringify(["groups", "ebb/membership", member]));
+    const membership = entry.membership;
+    if (membership !== null) {
+      reverse.add(JSON.stringify(["groups", "ebb/membership", membership.groupId]));
+      forward.add(JSON.stringify(["groups", "ebb/membership", membership.entityId]));
       reverseRows += 1;
       forwardRows += 1;
     }

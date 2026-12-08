@@ -14,7 +14,8 @@ import {
 import { REPLICA_RECORD_FORMAT } from "../internal/replica-record";
 import type { ReplicaRecord } from "../types/replica-store";
 import { createReplica } from "./replica";
-import type { ChangeDelta, Replica } from "./types";
+import { entryOf } from "./row-index";
+import type { ChangeDelta, Replica, ReplicaOptions } from "./types";
 
 const leaf = (value: unknown, updateId: string, ms: number): FieldValue => ({
   value,
@@ -207,6 +208,18 @@ const entity = (overrides: Partial<Entity> = {}): Entity => ({
   updated_hlc: makeHlc(1),
   deleted_hlc: null,
   last_gsn: 1,
+  ...overrides,
+});
+
+/** A record from hand-built rows: the row list a replica would persist. */
+const recordOf = (
+  rows: readonly Entity[],
+  overrides: Partial<ReplicaRecord> = {},
+): ReplicaRecord => ({
+  format: REPLICA_RECORD_FORMAT,
+  position: 0,
+  revision: 1,
+  entries: rows.map((row) => entryOf(row)),
   ...overrides,
 });
 
@@ -1000,6 +1013,213 @@ describe("replica: load and toRecord", () => {
   });
 });
 
+/**
+ * #977's acceptance fixture, one log every test below replays: a map-shaped
+ * body (removable by shape), an `ebb/link` edge, an `ebb/membership` row, and a
+ * tombstone. The log is delivered in gsn order, so folding it is a plain
+ * replay.
+ */
+const snapshotLog = (): readonly Action[] => [
+  put({
+    actionId: "a_doc",
+    updateId: "u_doc",
+    entityId: "doc_1",
+    model: "document",
+    gsn: 1,
+    ms: 10,
+    fields: {
+      title: leaf("Doc", "u_doc_title", 10),
+      body: map({ intro: leaf("a long body", "u_doc_body", 10) }),
+    },
+  }),
+  relationship("a_link", "src_1", "tgt_1", 2, 20),
+  membership("a_member", "m_1", "grp_1", "e_1", 3, 30),
+  put({
+    actionId: "a_gone",
+    updateId: "u_gone",
+    entityId: "e_gone",
+    gsn: 4,
+    ms: 40,
+    fields: { title: leaf("Gone", "u_gone", 40) },
+  }),
+  remove({ actionId: "a_remove", updateId: "u_remove", entityId: "e_gone", gsn: 5, ms: 50 }),
+];
+
+/** Fold `log` into `replica`, each Action at its index plus one. */
+const replay = (replica: Replica, log: readonly Action[]): void => {
+  log.forEach((write, index) => ingest(replica, write, index + 1));
+};
+
+/**
+ * Every answer a reader can take, compared whole. `doc_1`'s body is removable
+ * by shape, so a replica reads it from the row store before answering: the row
+ * store is the same for the oracle and the cold start, which is the point —
+ * only the index has to match.
+ */
+const observable = async (replica: Replica, models: readonly string[]) => {
+  await replica.read("doc_1", ["document/body"]);
+  return {
+    revision: replica.revision,
+    // The row list the replica would persist, which is #977's unit.
+    rowList: replica.toRecord().entries,
+    rows: {
+      doc: replica.get("doc_1"),
+      page: replica.get("src_1"),
+      member: replica.get("m_1"),
+      gone: replica.get("e_gone"),
+    },
+    iterate: models.map((model) => replica.iterate(model)),
+    components: ["document/title", "document/body", "ebb/link", "ebb/membership"].map((component) =>
+      replica.components(component),
+    ),
+    relationships: [
+      replica.relationships({ as: "author", type: "wrote", targetId: "tgt_1" }),
+      replica.relationships({ as: "author", type: "wrote", sourceId: "src_1" }),
+    ],
+    memberships: [
+      replica.memberships({ groupId: "grp_1" }),
+      replica.memberships({ entityId: "e_1" }),
+    ],
+    membershipRows: replica.membershipRows(),
+  };
+};
+
+/** The row store's copy of `doc_1`, which is what a body read answers from. */
+const storedDoc = (): Entity =>
+  entity({
+    id: "doc_1",
+    model: "document",
+    data: {
+      fields: {
+        title: leaf("Doc", "u_doc_title", 10),
+        body: map({ intro: leaf("a long body", "u_doc_body", 10) }),
+      },
+    },
+    created_hlc: makeHlc(10),
+    updated_hlc: makeHlc(10),
+    last_gsn: 1,
+  });
+
+describe("replica: the row-list snapshot (#977)", () => {
+  const models = ["document", "page", "ebb", "todo"];
+  const open = (): Replica => createReplica({ readComponent: async () => storedDoc() });
+
+  it("answers after a cold start exactly what a full replay answers", async () => {
+    const replica = open();
+    replay(replica, snapshotLog());
+    const record = replica.toRecord();
+
+    // The cold start: install the record alone, with no log replay at all.
+    const hydrated = open();
+    hydrated.load(record);
+    expect(hydrated.toRecord().entries).toEqual(record.entries);
+
+    // A fresh replica from position 0, replaying the whole log, is the oracle.
+    const fromZero = open();
+    replay(fromZero, snapshotLog());
+    expect(await observable(hydrated, models)).toEqual(await observable(fromZero, models));
+  });
+
+  it("folds the tail past the snapshot into the same view as the full replay", async () => {
+    const full = open();
+    replay(full, snapshotLog());
+    // The snapshot is taken partway through the log, then the tail is folded
+    // into the incremental replica and the hydrated one alike.
+    const head = open();
+    const log = snapshotLog();
+    const tailAt = 2;
+    replay(head, log.slice(0, tailAt));
+    const record = head.toRecord();
+    replay(head, log.slice(tailAt));
+
+    const hydrated = open();
+    hydrated.load(record);
+    log.slice(tailAt).forEach((write, index) => ingest(hydrated, write, tailAt + index + 1));
+
+    const fromZero = open();
+    replay(fromZero, log);
+    expect(await observable(hydrated, models)).toEqual(await observable(head, models));
+    expect(await observable(hydrated, models)).toEqual(await observable(fromZero, models));
+  });
+
+  it("names a body's component without carrying its value", () => {
+    const replica = createReplica();
+    replay(replica, snapshotLog());
+    const record = replica.toRecord();
+
+    const doc = record.entries.find((entry) => entry.id === "doc_1");
+    // The row carries the body: its component is in the entry and its value is
+    // not. A body is a removable map by ADR 0007, so the row store has it and a
+    // snapshot that persisted it would be the full-row record again.
+    expect(doc?.components).toEqual(["document/title", "document/body"]);
+    expect(doc?.fields).toEqual({ title: leaf("Doc", "u_doc_title", 10) });
+    expect(JSON.stringify(record)).not.toContain("a long body");
+  });
+
+  it("keeps a carried component whose value is not resident on the row", () => {
+    const replica = createReplica();
+    replay(replica, snapshotLog());
+    const hydrated = createReplica();
+    hydrated.load(replica.toRecord());
+
+    // Existence is the entry's fact, not the value's: the row still carries
+    // `document/body` and the index still lists it (ADR 0007 decision 7).
+    expect(hydrated.components("document/body")).toEqual(["doc_1"]);
+    expect(hydrated.get("doc_1")?.data.fields.body).toBeUndefined();
+    expect(hydrated.get("doc_1")?.data.fields.title).toEqual(leaf("Doc", "u_doc_title", 10));
+  });
+
+  it("keeps the version a component was materialized at, and the record's stamps", () => {
+    const replica = createReplica({ versions: { declared: () => 3 } });
+    ingest(
+      replica,
+      put({ actionId: "a_1", updateId: "u_1", ms: 10, fields: { title: leaf("Doc", "u_1", 10) } }),
+      1,
+    );
+    const record = replica.toRecord();
+    expect(record.entries[0]?.versions).toEqual({ "todo/title": 3 });
+
+    const hydrated = createReplica();
+    hydrated.load(record);
+    expect(hydrated.componentVersion("e_1", "todo/title")).toBe(3);
+  });
+
+  it("persists a row's durable base, never its unconfirmed optimistic writes", () => {
+    const replica = createReplica();
+    ingest(
+      replica,
+      put({ actionId: "a_1", updateId: "u_1", ms: 10, fields: { title: leaf("Base", "u_1", 10) } }),
+      1,
+    );
+    replica.optimistic(
+      patch({
+        actionId: "a_local",
+        updateId: "u_local",
+        gsn: 1,
+        ms: 20,
+        fields: { title: leaf("Local", "u_local", 20) },
+      }),
+    );
+    expect(replica.get("e_1")?.data.fields.title).toEqual(leaf("Local", "u_local", 20));
+
+    // An unconfirmed write is the overlay's, not the base's: the record carries
+    // the durable value, so a reload cannot confirm what the server never saw.
+    expect(replica.toRecord().entries[0]?.fields.title).toEqual(leaf("Base", "u_1", 10));
+  });
+
+  it("stamps a carried component the record left unstamped at its declared version", () => {
+    const entry = {
+      ...entryOf(entity({ model: "note" })),
+      components: ["note/title"],
+      versions: {},
+    };
+    const replica = createReplica({ versions: { declared: () => 4 } });
+    replica.load({ format: REPLICA_RECORD_FORMAT, position: 0, revision: 1, entries: [entry] });
+
+    expect(replica.componentVersion("e_1", "note/title")).toBe(4);
+  });
+});
+
 describe("replica: residency is the row's, not a declaration (#943)", () => {
   it("keeps a create's row with no component and journals it entering its model", () => {
     const replica = createReplica();
@@ -1079,6 +1299,197 @@ describe("replica: residency is the row's, not a declaration (#943)", () => {
   });
 });
 
+describe("replica: a write keeps the carried set it did not name (#973)", () => {
+  const titleWrite = (): Action =>
+    patch({
+      actionId: "a_title",
+      updateId: "u_title",
+      entityId: "doc_1",
+      model: "document",
+      gsn: 4,
+      ms: 40,
+      fields: { title: leaf("Edited", "u_title", 40) },
+    });
+
+  /**
+   * `doc_1` carries a title from the log and a body only the row store has, so
+   * the body's value is the store's: a read installs it and a grace period
+   * takes it away, leaving the component carried with no value in memory.
+   */
+  const afterExpiry = async (options: ReplicaOptions = {}): Promise<Replica> => {
+    const replica = createReplica({
+      residencyTtlMs: 1_000,
+      readComponent: async () => storedDoc(),
+      ...options,
+    });
+    replay(replica, [
+      put({
+        actionId: "a_doc",
+        updateId: "u_doc",
+        entityId: "doc_1",
+        model: "document",
+        gsn: 1,
+        ms: 10,
+        fields: { title: leaf("Doc", "u_doc_title", 10) },
+      }),
+      relationship("a_link", "src_1", "tgt_1", 2, 20),
+      membership("a_member", "m_1", "grp_1", "e_1", 3, 30),
+    ]);
+    await replica.read("doc_1", ["document/body"]);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(false);
+    expect(replica.components("document/body")).toEqual(["doc_1"]);
+    return replica;
+  };
+
+  /** The adjacency and membership a write to `doc_1` must leave alone. */
+  const surroundings = (replica: Replica) => ({
+    relationships: [
+      replica.relationships({ as: "author", type: "wrote", targetId: "tgt_1" }),
+      replica.relationships({ as: "author", type: "wrote", sourceId: "src_1" }),
+    ],
+    memberships: [
+      replica.memberships({ groupId: "grp_1" }),
+      replica.memberships({ entityId: "e_1" }),
+    ],
+    membershipRows: replica.membershipRows(),
+  });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("keeps a component the write does not name", async () => {
+    const replica = await afterExpiry();
+    const before = surroundings(replica);
+    const revision = replica.revision;
+
+    expect(ingest(replica, titleWrite(), 4)).toBe(revision + 1);
+
+    // Existence is the entry's fact: a write to one component cannot answer for
+    // another whose value merely left memory (ADR 0007 decision 7).
+    expect(replica.components("document/title")).toEqual(["doc_1"]);
+    expect(replica.components("document/body")).toEqual(["doc_1"]);
+    expect(replica.get("doc_1")?.data.fields.title).toEqual(leaf("Edited", "u_title", 40));
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(false);
+
+    expect(surroundings(replica)).toEqual(before);
+
+    const changes = replica.changesSince(revision);
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({
+      revision: revision + 1,
+      id: "doc_1",
+      kind: "content",
+      deleted: false,
+      components: ["document/title"],
+    });
+    expect(changes[0]?.delta.existence).toEqual({ added: [], removed: [] });
+  });
+
+  it("keeps a component through an optimistic write and its discard", async () => {
+    const replica = await afterExpiry();
+    const action = titleWrite();
+
+    replica.optimistic(action);
+
+    expect(replica.get("doc_1")?.data.fields.title).toEqual(leaf("Edited", "u_title", 40));
+    expect(replica.components("document/title")).toEqual(["doc_1"]);
+    expect(replica.components("document/body")).toEqual(["doc_1"]);
+    // The record persists the durable base, which carries the body even while
+    // no value for it is in memory.
+    expect(replica.toRecord().entries.find((entry) => entry.id === "doc_1")?.components).toEqual([
+      "document/title",
+      "document/body",
+    ]);
+
+    replica.discard(action.id);
+
+    // The optimistic write was never the base's, so discarding it restores the
+    // base's carried set rather than the overlay's own.
+    expect(replica.components("document/body")).toEqual(["doc_1"]);
+    expect(replica.components("document/title")).toEqual(["doc_1"]);
+    expect(replica.get("doc_1")?.data.fields.title).toEqual(leaf("Doc", "u_doc_title", 10));
+  });
+
+  it("removes the component a drop names, resident or not", async () => {
+    const replica = await afterExpiry();
+    const revision = replica.revision;
+
+    ingest(
+      replica,
+      drop({
+        actionId: "a_drop",
+        updateId: "u_drop",
+        entityId: "doc_1",
+        model: "document",
+        gsn: 4,
+        ms: 40,
+        fields: { body: leaf(null, "u_drop", 40) },
+      }),
+      4,
+    );
+
+    // A drop is the one write that takes a member out of the carried set, and
+    // its version stamp goes with it.
+    expect(replica.components("document/body")).toEqual([]);
+    expect(replica.componentVersion("doc_1", "document/body")).toBeUndefined();
+    expect(replica.components("document/title")).toEqual(["doc_1"]);
+    expect(replica.changesSince(revision)).toEqual([
+      {
+        revision: revision + 1,
+        id: "doc_1",
+        kind: "content",
+        deleted: false,
+        components: ["document/body"],
+        delta: moved({ existence: { added: [], removed: ["document/body"] } }),
+      },
+    ]);
+  });
+
+  it("tombstones the row and keeps its carried set", async () => {
+    const replica = await afterExpiry();
+    const revision = replica.revision;
+
+    ingest(
+      replica,
+      remove({ actionId: "a_remove", updateId: "u_remove", entityId: "doc_1", gsn: 4, ms: 40 }),
+      4,
+    );
+
+    expect(replica.get("doc_1")?.deleted_hlc).toBe(makeHlc(40));
+    expect(replica.components("document/body")).toEqual(["doc_1"]);
+    expect(replica.components("document/title")).toEqual(["doc_1"]);
+    expect(replica.changesSince(revision)[0]?.delta.existence).toEqual({
+      added: [],
+      removed: [],
+    });
+  });
+
+  it("keeps a non-resident component's version stamp across a sibling write", async () => {
+    let declared = 4;
+    const replica = await afterExpiry({ versions: { declared: () => declared } });
+    expect(replica.componentVersion("doc_1", "document/body")).toBe(4);
+
+    // The declaration moves, so the next write's stamp must not be the answer
+    // for a component it never wrote.
+    declared = 7;
+    ingest(replica, titleWrite(), 4);
+
+    expect(replica.componentVersion("doc_1", "document/title")).toBe(7);
+    expect(replica.componentVersion("doc_1", "document/body")).toBe(4);
+    expect(replica.toRecord().entries.find((entry) => entry.id === "doc_1")?.versions).toEqual({
+      "document/title": 7,
+      "document/body": 4,
+    });
+  });
+});
+
 describe("replica: change signal", () => {
   it("notifies after an observable fold settles and stops on unsubscribe", () => {
     const replica = createReplica();
@@ -1148,13 +1559,7 @@ describe("replica: change signal", () => {
       fired += 1;
     });
 
-    replica.load({
-      format: REPLICA_RECORD_FORMAT,
-      componentVersions: {},
-      position: 0,
-      revision: 7,
-      entities: [entity({ id: "e_9", model: "note" })],
-    });
+    replica.load(recordOf([entity({ id: "e_9", model: "note" })], { revision: 7 }));
 
     expect(fired).toBe(1);
     expect(replica.revision).toBe(7);
@@ -1312,13 +1717,10 @@ describe("replica: journal capacity (#499)", () => {
     expect(replica.changeFloor).toBe(1);
     expect(replica.stats().changes).toBe(2);
 
-    const record: ReplicaRecord = {
-      format: REPLICA_RECORD_FORMAT,
-      componentVersions: {},
+    const record = recordOf([entity({ id: "e_9", model: "note" })], {
       position: 9,
       revision: 2,
-      entities: [entity({ id: "e_9", model: "note" })],
-    };
+    });
     // The record is older than the resident revision, so load moves the
     // revision forward rather than backwards.
     expect(replica.load(record)).toBe(4);
@@ -1349,13 +1751,10 @@ describe("replica: journal capacity (#499)", () => {
   });
   it("advances the revision when load replaces an equal-revision base", () => {
     const replica = createReplica();
-    const record: ReplicaRecord = {
-      format: REPLICA_RECORD_FORMAT,
-      componentVersions: {},
+    const record = recordOf([entity({ id: "e_9", model: "note" })], {
       position: 4,
       revision: 2,
-      entities: [entity({ id: "e_9", model: "note" })],
-    };
+    });
 
     expect(replica.load(record)).toBe(2);
     expect(replica.load(record)).toBe(3);
@@ -1382,13 +1781,7 @@ describe("replica: retained bytes by category (#966)", () => {
       data: { fields: { title: leaf("Hello", "u_1", 1), icon: leaf("📄", "u_2", 1) } },
     });
     const replica = createReplica();
-    replica.load({
-      format: REPLICA_RECORD_FORMAT,
-      componentVersions: {},
-      position: 0,
-      revision: 1,
-      entities: [row],
-    });
+    replica.load(recordOf([row]));
 
     const bytes = replica.bytes();
     // `rows` counts the entry envelope and `values` its always-resident fields;
@@ -1485,13 +1878,7 @@ describe("replica: retained bytes by category (#966)", () => {
     expect(replica.bytes().journal).toBeGreaterThan(one.journal);
 
     // `load` replaces the journal, so the account returns to the record's.
-    replica.load({
-      format: REPLICA_RECORD_FORMAT,
-      componentVersions: {},
-      position: 2,
-      revision: 3,
-      entities: [entity()],
-    });
+    replica.load(recordOf([entity()], { position: 2, revision: 3 }));
     const loaded = replica.bytes();
     expect(loaded.journal).toBe(0);
     expect(loaded.total).toBe(loaded.rows + loaded.values + loaded.index);
@@ -1997,13 +2384,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
     const reading = replica.read("doc_1", ["document/text"]);
     expect(replica.stats().readsInFlight).toBe(1);
 
-    replica.load({
-      format: REPLICA_RECORD_FORMAT,
-      componentVersions: {},
-      position: 0,
-      revision: 5,
-      entities: [entity({ id: "e_9", model: "todo" })],
-    });
+    replica.load(recordOf([entity({ id: "e_9", model: "todo" })], { revision: 5 }));
     expect(replica.stats().readsInFlight).toBe(0);
 
     deliver(documentRow("doc_1"));
@@ -2198,7 +2579,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
         delta: moved({ existence: { added: ["document/text"], removed: [] } }),
       },
     ]);
-    expect(replica.toRecord().entities).toHaveLength(1);
+    expect(replica.toRecord().entries).toHaveLength(1);
   });
 
   it("keeps 10k loaded rows and installs only the body a read claims", async () => {
@@ -2211,13 +2592,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
       readComponent: reader(rows),
     });
 
-    replica.load({
-      format: REPLICA_RECORD_FORMAT,
-      componentVersions: {},
-      position: 0,
-      revision: 1,
-      entities,
-    });
+    replica.load(recordOf(entities));
 
     expect(replica.stats()).toMatchObject({
       entities: 10_000,
@@ -2282,19 +2657,21 @@ describe("replica: a row a read installs from the store (#500)", () => {
     await replica.read("doc_1", ["document/text"]);
 
     // The record is a snapshot of the materialized view, not a durability
-    // claim: what a read installed is in memory exactly as a folded value is.
+    // claim: what a read installed is on the row exactly as a folded value is.
     // The record is written in the index's ascending id order.
-    expect(replica.toRecord().entities).toEqual([
-      documentRow("doc_1"),
-      entity({
-        id: "e_1",
-        model: "todo",
-        data: { fields: { title: leaf("Todo", "u_1", 10) } },
-        exists: true,
-        created_hlc: makeHlc(10),
-        updated_hlc: makeHlc(10),
-        last_gsn: 1,
-      }),
+    expect(replica.toRecord().entries).toEqual([
+      entryOf(documentRow("doc_1")),
+      entryOf(
+        entity({
+          id: "e_1",
+          model: "todo",
+          data: { fields: { title: leaf("Todo", "u_1", 10) } },
+          exists: true,
+          created_hlc: makeHlc(10),
+          updated_hlc: makeHlc(10),
+          last_gsn: 1,
+        }),
+      ),
     ]);
   });
 
@@ -2303,13 +2680,9 @@ describe("replica: a row a read installs from the store (#500)", () => {
     const replica = createReplica({ readComponent: reader(rows) });
     await replica.read("doc_1", ["document/text"]);
 
-    replica.load({
-      format: REPLICA_RECORD_FORMAT,
-      componentVersions: {},
-      position: 0,
-      revision: 5,
-      entities: [documentRow("doc_2"), entity({ id: "e_1", model: "todo" })],
-    });
+    replica.load(
+      recordOf([documentRow("doc_2"), entity({ id: "e_1", model: "todo" })], { revision: 5 }),
+    );
 
     // A load replaces the view, so the claim on doc_1's value goes with it and
     // nothing in the record is filtered: the record is the whole base.
@@ -3088,13 +3461,12 @@ describe("replica: the persisted record (#943)", () => {
     );
   };
 
-  it("carries rows and component versions only: no residency declaration", () => {
+  it("carries the row list only: no residency declaration and no second version map", () => {
     const replica = createReplica();
     sequence(replica);
 
     expect(Object.keys(replica.toRecord()).sort()).toEqual([
-      "componentVersions",
-      "entities",
+      "entries",
       "format",
       "position",
       "revision",
@@ -3125,8 +3497,7 @@ describe("replica: the persisted record (#943)", () => {
 
     const after = readBack.toRecord();
     const before = folded.toRecord();
-    expect(after.entities).toEqual(before.entities);
-    expect(after.componentVersions).toEqual(before.componentVersions);
+    expect(after.entries).toEqual(before.entries);
   });
 });
 
@@ -3150,13 +3521,7 @@ describe("replica: residency follows the claim (#943)", () => {
 
   const loaded = (row: Entity): Replica => {
     const replica = createReplica({ residencyTtlMs: 0 });
-    replica.load({
-      format: REPLICA_RECORD_FORMAT,
-      componentVersions: {},
-      position: 1,
-      revision: 1,
-      entities: [row],
-    });
+    replica.load(recordOf([row], { position: 1 }));
     return replica;
   };
 
@@ -3282,7 +3647,7 @@ describe("replica: residency follows the claim (#943)", () => {
 
     return replica.read(noteId, ["note/body"]).then(() => {
       const record = replica.toRecord();
-      expect(record.entities[0].data.fields.body).toEqual(leaf("300 KB body", "u_body", 10));
+      expect(record.entries[0].fields.body).toEqual(leaf("300 KB body", "u_body", 10));
 
       const hydrated = createReplica();
       hydrated.load(record);

@@ -103,7 +103,7 @@ describe("replica save policy (#499)", () => {
 
     await waitFor(async () => (await storage.replica.load())?.position === 2);
     const record = await storage.replica.load();
-    expect(record?.entities).toHaveLength(2);
+    expect(record?.entries).toHaveLength(2);
     expect(record?.position).toBe(2);
 
     const reloaded = mkClient(storage);
@@ -157,7 +157,7 @@ describe("replica save policy (#499)", () => {
     releaseFirst();
     await waitFor(() => saves === 2);
     expect(saves).toBe(2);
-    expect((await storage.replica.load())?.entities).toHaveLength(5);
+    expect((await storage.replica.load())?.entries).toHaveLength(5);
   });
 
   it("reports a bounded, measured cold load instead of replaying the whole log", async () => {
@@ -347,7 +347,7 @@ describe("replica scope eviction (#499)", () => {
     await client.persistReplica();
 
     const record = await storage.replica.load();
-    expect(record?.entities.map((row) => row.id).sort()).toEqual(
+    expect(record?.entries.map((entry) => entry.id).sort()).toEqual(
       ["eg_1", "eg_2", "group_1", "group_2", "todo_1", "todo_2"].sort(),
     );
   });

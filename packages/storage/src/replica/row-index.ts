@@ -1,4 +1,5 @@
 import {
+  componentField,
   fieldComponent,
   isFieldMap,
   linkEdges,
@@ -11,9 +12,10 @@ import {
 import { jsonBytes } from "./size";
 
 /**
- * One row's place in every lookup a query decides on. `fields` is the
- * always-resident set: leaves and `ebb/*` values. A map-shaped user component
- * is named in `components` but its value lives in the value cache.
+ * One row's place in every lookup a query decides on. `fields` is the set
+ * ADR 0007 says may not leave memory: leaves and `ebb/*` values. A removable
+ * user component is named in `components` but its value lives in the value
+ * cache.
  */
 export interface RowEntry {
   readonly id: string;
@@ -36,14 +38,24 @@ export interface RowEntry {
   readonly edges: readonly LinkEdge[];
   /** The live `ebb/membership` pair; `null` for a tombstoned row or no membership. */
   readonly membership: { readonly groupId: string; readonly entityId: string } | null;
-  /** The always-resident values: leaves and `ebb/*` components. */
+  /** The values that stay: leaves and `ebb/*` components (see `isRemovable`). */
   readonly fields: Readonly<Record<string, FieldValue>>;
 }
 
-const isAlwaysResident = (component: string, value: FieldValue): boolean =>
-  component.startsWith("ebb/") || !isFieldMap(value);
+/**
+ * ADR 0007: a value may leave memory when no filter or sort can read it, except
+ * a system component. A filter never matches a map-shaped value and a sort
+ * refuses one, so the shape is the whole rule for an app's components. The
+ * `ebb/` prefix is consulted before the shape because `ebb/link` is a map and
+ * its keys are the row index's adjacency: the prefix keeps a fifth system
+ * component resident without a caller noticing.
+ */
+export const isRemovable = (component: string, value: FieldValue): boolean => {
+  if (component.startsWith("ebb/")) return false;
+  return isFieldMap(value);
+};
 
-/** The only place that decides which values stay in the index. */
+/** The row's entry: every component it carries, and the values `isRemovable` keeps. */
 export const entryOf = (row: Entity, versions: Readonly<Record<string, number>> = {}): RowEntry => {
   const components: string[] = [];
   const fields: Record<string, FieldValue> = {};
@@ -52,7 +64,7 @@ export const entryOf = (row: Entity, versions: Readonly<Record<string, number>> 
     const component = fieldComponent(row.model, field);
     components.push(component);
     stamped[component] = versions[component] ?? 1;
-    if (isAlwaysResident(component, value)) fields[field] = value;
+    if (!isRemovable(component, value)) fields[field] = value;
   }
 
   const deleted = row.deleted_hlc !== null;
@@ -74,6 +86,39 @@ export const entryOf = (row: Entity, versions: Readonly<Record<string, number>> 
     membership: groupId === null || entityId === null ? null : { groupId, entityId },
     fields,
   };
+};
+
+/**
+ * The carried set a write leaves. `entryOf` derives a whole row, and a row
+ * states only the components it holds a value for, so a written row cannot
+ * answer this: a removable value that left memory is carried without being
+ * stated (ADR 0007 decision 7). The set is therefore the one the row already
+ * carried, named against its current model, less the components `dropped`
+ * names and plus whatever the write made the row state.
+ *
+ * A `drop` is the one write that removes a member, which is why it is passed in
+ * rather than inferred from the row's silence. Order follows the previous set,
+ * so a write to one component never renumbers the others.
+ */
+export const carriedAfterWrite = (
+  previous: readonly string[],
+  row: Entity,
+  dropped: readonly string[],
+): readonly string[] => {
+  const droppedFields = new Set(dropped.map(componentField));
+  const carried: string[] = [];
+  for (const component of previous) {
+    const field = componentField(component);
+    if (droppedFields.has(field)) continue;
+    const named = fieldComponent(row.model, field);
+    if (!carried.includes(named)) carried.push(named);
+  }
+  for (const field of Object.keys(row.data.fields)) {
+    const named = fieldComponent(row.model, field);
+    if (droppedFields.has(field) || carried.includes(named)) continue;
+    carried.push(named);
+  }
+  return carried;
 };
 
 /**

@@ -10,7 +10,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { Type } from "@sinclair/typebox";
-import { carriesComponent, componentName, isFieldMap, linkEdges, makeHlc } from "@ebbjs/core";
+import { componentName, isFieldMap, linkEdges, makeHlc, systemValue } from "@ebbjs/core";
 import type { Action, Entity } from "@ebbjs/core";
 import { createReplica } from "@ebbjs/storage/replica";
 
@@ -22,6 +22,7 @@ import {
   membershipGroups,
   reverse,
 } from "../../sync/relationship";
+import { seedReplicaRow } from "../../sync/test-utils";
 import {
   createCounterSet,
   createCountingStore,
@@ -32,15 +33,15 @@ import {
 } from "../harness";
 import {
   configWith,
-  createResidentRows,
+  createResidentEntries,
   createWorkspace,
   BODY_TYPE,
   pageId,
   parentIndexOf,
   referenceTargetIndex,
   spreadIndices,
-  stringField,
   summariseIndexKeys,
+  type RowEntry,
 } from "../workspace";
 
 const N = 300;
@@ -119,10 +120,14 @@ const tallyWorkspace = (rows: readonly Entity[]): Tally => {
         append(backlinks, edge.targetId, entity.id);
       }
     }
-    if (carriesComponent(entity, "membership")) {
-      const member = stringField(entity, "entity_id");
-      const group = stringField(entity, "group_id");
-      if (member !== undefined && group !== undefined) append(groups, member, group);
+    // The store's rows are whole, so the tally reads membership off the row
+    // rather than off the record's entry: the recount shares no code with the
+    // fixture's entry builder.
+    const membership = systemValue(entity, "membership");
+    const member = membership?.["entity_id"];
+    const group = membership?.["group_id"];
+    if (typeof member === "string" && typeof group === "string") {
+      append(groups, member, group);
     }
   }
 
@@ -133,34 +138,67 @@ const idsOf = (rows: readonly { readonly id: string }[]): readonly string[] =>
   rows.map((row) => row.id).sort();
 
 describe("replica read-model workspace", () => {
-  it("builds the resident rows the workspace record holds", () => {
+  it("builds the resident entries the workspace record holds", () => {
     const { workspace } = setup(N);
-    const resident = createResidentRows(workspace.config);
-    const recordResident = workspace.record.entities;
+    const resident = createResidentEntries(workspace.config);
+    const metadata = workspace.record.entries.filter((entry) => entry.model !== BODY_TYPE);
 
     expect(resident.length).toBe(workspace.counts.residentRows);
-    expect(resident.length).toBe(recordResident.length);
-    expect(idsOf(resident)).toEqual(idsOf(recordResident));
-    expect(new Set(resident.map((entity) => entity.id)).size).toBe(resident.length);
-    expect(resident.filter((entity) => entity.model === BODY_TYPE)).toEqual([]);
+    expect(resident.length).toBe(metadata.length);
+    expect(idsOf(resident)).toEqual(idsOf(metadata));
+    expect(new Set(resident.map((entry) => entry.id)).size).toBe(resident.length);
+    expect(resident.filter((entry) => entry.model === BODY_TYPE)).toEqual([]);
   });
 
-  it("loads only the metadata rows", () => {
+  // The record builder in `workspace.ts` mirrors the storage package's
+  // `entryOf`, which is not exported. Folding the same rows through `ingest`
+  // and reading `toRecord()` is the shipped answer, so this pins the fixture to
+  // it: a shape rule the fixture applies wrongly fails here rather than quietly
+  // measuring a record no client would write.
+  it("builds the entries a fold of the same rows produces", () => {
+    const { workspace } = setup(N);
+    const folded = createReplica();
+    for (const row of workspace.rows.values()) seedReplicaRow(folded, row);
+    const byId = new Map(folded.toRecord().entries.map((entry) => [entry.id, entry]));
+
+    const derived = (entry: RowEntry | undefined) =>
+      entry === undefined
+        ? null
+        : {
+            id: entry.id,
+            model: entry.model,
+            exists: entry.exists,
+            deleted: entry.deleted,
+            components: [...entry.components],
+            versions: entry.versions,
+            fields: entry.fields,
+            edges: [...entry.edges],
+            membership: entry.membership,
+          };
+
+    for (const entry of workspace.record.entries) {
+      expect(derived(entry)).toEqual(derived(byId.get(entry.id)));
+    }
+  });
+
+  it("loads the row list, with no body value resident", () => {
     const { replica, workspace } = setup(N);
     const stats = replica.stats();
 
     // The membership and group rows are the platform rows; a page's edges are
-    // keys of the page row, so they add none.
+    // keys of the page row, so they add none. Every row of the record is in the
+    // list, the body rows included (#977).
     expect(stats.byModel).toEqual({
       page: N,
       ebb: N + 1,
+      [BODY_TYPE]: workspace.counts.bodyRows,
     });
-    expect(stats.entities).toBe(workspace.counts.residentRows);
+    expect(stats.entities).toBe(workspace.counts.recordRows);
 
     // One reverse entry per live edge plus one per membership row; only a
     // membership keeps a forward entry, because a source's own edges are a
     // component read of its row. The `group` row indexes nothing.
-    const indexShape = summariseIndexKeys(workspace.record.entities);
+    const indexShape = summariseIndexKeys(workspace.record.entries);
     const edges = N - 1 + N * REFS_PER_PAGE;
     const indexable = edges + N;
     expect(indexShape.reverseRows).toBe(indexable);
@@ -171,7 +209,9 @@ describe("replica read-model workspace", () => {
 
   it("seeds the documented degrees", async () => {
     const { workspace, adjacency, reader } = setup(N);
-    const tally = tallyWorkspace(workspace.record.entities);
+    // Read off the store's whole rows, not the record's entries: a recount that
+    // shares no code with the fixture's entry builder.
+    const tally = tallyWorkspace([...workspace.rows.values()]);
 
     // Closed form, independent of the row recount: the root has BRANCH
     // children unless the tree is smaller than a branch.
@@ -225,7 +265,7 @@ describe("replica read-model workspace", () => {
   });
 
   it("measures a released result's held rows and bytes (#966)", () => {
-    const { replica } = setup(N);
+    const { replica, workspace } = setup(N);
 
     const measured = measureInactiveResult(replica, emptyQuery("page"), () =>
       replica.iterate("page"),
@@ -236,7 +276,7 @@ describe("replica read-model workspace", () => {
     expect(measured.bytes).toBeGreaterThan(0);
     // The released entry does not outlive the measurement: closing the registry
     // ends it, so a later read finds nothing.
-    expect(replica.stats().entities).toBe(N + N + 1);
+    expect(replica.stats().entities).toBe(workspace.counts.recordRows);
   });
 
   it("splits its retained bytes into row envelopes, values, and index (#966)", () => {
@@ -250,26 +290,47 @@ describe("replica read-model workspace", () => {
     expect(bytes.unconfirmedWrites).toBe(0);
     expect(bytes.total).toBe(bytes.rows + bytes.values + bytes.index);
 
-    // The two base categories partition the record's row JSON: `rows` is the
-    // envelope and `values` the bare field map, so the `,"data":{"fields":`
-    // wrapper shared between them is the 19 bytes neither counts.
-    const rowJson = workspace.record.entities.reduce(
-      (sum, row) => sum + Buffer.byteLength(JSON.stringify(row), "utf8"),
+    // The two base categories partition a loaded entry: `rows` is the envelope
+    // and `values` the entry's `fields`. A loaded record holds no value cache,
+    // so the two together are exactly what the row list carries; the entry's
+    // components, versions, edges and membership are index instead.
+    const envelopeJson = (entry: RowEntry): number =>
+      Buffer.byteLength(
+        JSON.stringify({
+          id: entry.id,
+          model: entry.model,
+          exists: entry.exists,
+          created_hlc: entry.createdHlc,
+          updated_hlc: entry.updatedHlc,
+          deleted_hlc: entry.deletedHlc,
+          last_gsn: entry.lastGsn,
+        }),
+        "utf8",
+      );
+    const expectedRows = workspace.record.entries.reduce(
+      (sum, entry) => sum + envelopeJson(entry),
       0,
     );
-    expect(bytes.rows + bytes.values).toBe(rowJson - 19 * workspace.record.entities.length);
+    const expectedValues = workspace.record.entries.reduce(
+      (sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry.fields), "utf8"),
+      0,
+    );
+    expect(bytes.rows).toBe(expectedRows);
+    expect(bytes.values).toBe(expectedValues);
   });
 
-  // #946/#957: bodies reach the replica folded whole in production, so this
-  // fixture's metadata-plus-store split measures the benchmark's shape rather
-  // than shipped residency. Do not read it as the memory a client keeps.
-  it("keeps bodies off the loaded set: one store read cold, none while warm", async () => {
+  // #977: a body row is in the record's row list, and its value is not. The
+  // value comes from the store, one cold read, then none while warm.
+  it("keeps body values off the loaded set: one store read cold, none while warm", async () => {
     const { workspace, store, replica } = setup(N);
     const stats = replica.stats();
-    expect(stats.byModel.page_content).toBeUndefined();
+    expect(stats.byModel[BODY_TYPE]).toBe(workspace.counts.bodyRows);
 
     const body = workspace.bodyIds[0];
-    expect(replica.get(body)).toBeUndefined();
+    if (body === undefined) throw new Error("fixture produced no body id");
+    // The row exists and carries the component; the value does not.
+    expect(replica.get(body)?.id).toBe(body);
+    expect(replica.isComponentResident(body, `${BODY_TYPE}/content`)).toBe(false);
 
     store.reset();
     const loaded = await replica.read(body, [`${BODY_TYPE}/content`]);
@@ -293,9 +354,8 @@ describe("replica read-model workspace", () => {
     });
   });
 
-  // #943: a synced body is resident whole, and #957 is where reclaiming it is
-  // decided. The fixture's store-backed split measures the read path, not the
-  // memory a real client keeps.
+  // #975/#977: the record does not retain a body, but a body folded from the
+  // log still is — #972/#976 are what free it.
   it("keeps a folded body resident with no lease to expire it", async () => {
     vi.useFakeTimers();
     try {

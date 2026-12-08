@@ -19,6 +19,7 @@ import {
   type Update,
 } from "@ebbjs/core";
 import { createMemoryAdapter } from "@ebbjs/storage/memory";
+import { REPLICA_RECORD_FORMAT } from "@ebbjs/storage/replica";
 import type { TSchema } from "@sinclair/typebox/type";
 
 import {
@@ -287,7 +288,7 @@ describe("a synced row is resident", () => {
     // The record is the fast path back to the view, so what memory holds it
     // holds; the durable rows are the store's own.
     const record = await storage.replica.load();
-    const types = (record?.entities ?? []).map((row) => row.model);
+    const types = (record?.entries ?? []).map((entry) => entry.model);
     expect(types).toContain(bodyDocModel);
     expect(types).toContain("page");
     expect(types.filter((type) => type === "ebb")).toHaveLength(2);
@@ -431,36 +432,51 @@ describe("the store-mirror rule", () => {
     last_gsn: 1,
   });
 
-  it("does not truncate the store row when a pre-#943 record carried only the held components", async () => {
+  it("does not truncate the store row when the record names a component it holds no value for", async () => {
     const storage = createMemoryAdapter();
-    await storage.entities.set(row({ title: "One", body: "300 KB body" }));
-    // A format-6 record from a client whose body was `loading: "lazy"`: it kept
-    // the title and named the body in `notResident`, so the row it carries has
-    // no body to adopt.
+    const stored = row({ title: "One", body: "300 KB body" });
+    await storage.entities.set(stored);
+    // A record's row list names every component a row carries and holds only the
+    // values ADR 0007 keeps resident (#977). This model's two components are
+    // leaves, so the state is written by hand rather than reached by a
+    // map-shaped declaration: `note/body` is named with no value beside it,
+    // which is what a record does for a removable component.
     await storage.replica.save({
-      format: 6,
-      // The record already folded the create, so the tail is empty and cannot
-      // supply the body the record left behind.
+      format: REPLICA_RECORD_FORMAT,
       position: 1,
       revision: 1,
-      entities: [row({ title: "One" })],
-      componentVersions: { [noteId]: { "note/title": 1, "note/body": 1 } },
-      notResident: { [noteId]: ["note/body"] },
-    } as unknown as Parameters<typeof storage.replica.save>[0]);
-    await storage.actions.append(put(1, noteId, "note", { title: "One", body: "300 KB body" }));
+      entries: [
+        {
+          id: noteId,
+          model: "note",
+          exists: true,
+          deleted: false,
+          deletedHlc: null,
+          createdHlc: makeHlc(10),
+          updatedHlc: makeHlc(10),
+          lastGsn: 1,
+          components: ["note/title", "note/body"],
+          versions: { "note/title": 1, "note/body": 1 },
+          edges: [],
+          membership: null,
+          fields: { title: field("One", "u_title") },
+        },
+      ],
+    });
 
     const { client } = harness(noteSchema, {}, storage);
     await client.hydrateReplica();
-    // The record is a different shape, so it is not adopted: replaying the log
-    // rebuilds the row whole, body included.
-    expect(client.replicaLoad?.recordEntities).toBe(0);
-    expect(client.replicaLoad?.tailEntries).toBe(1);
+    // The record is this build's shape, so it is adopted; the log tail is empty
+    // and cannot supply the body the record left to the store.
+    expect(client.replicaLoad?.recordEntities).toBe(1);
+    expect(client.replicaLoad?.tailEntries).toBe(0);
+    expect(client.replica.isComponentResident(noteId, "note/body")).toBe(false);
 
     await client.actions.run(({ note: notes }) => notes.update(noteId, { title: "Two" }));
 
-    const stored = await storage.entities.get(noteId);
-    expect(stored?.data.fields.title).toEqual(expect.objectContaining({ value: "Two" }));
-    expect(stored?.data.fields.body).toEqual(expect.objectContaining({ value: "300 KB body" }));
+    const after = await storage.entities.get(noteId);
+    expect(after?.data.fields.title).toEqual(expect.objectContaining({ value: "Two" }));
+    expect(after?.data.fields.body).toEqual(expect.objectContaining({ value: "300 KB body" }));
   });
 
   it("mirrors only when the replica covers every component the store row carries", async () => {
