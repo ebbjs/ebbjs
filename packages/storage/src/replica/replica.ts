@@ -211,14 +211,23 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   const orphans = new Map<string, OrphanUpdate[]>();
   const journalCapacity = journalCapacityOf(options?.journalCapacity);
   /**
+   * One lease table over the host's timer and clock seam, so the table `load`
+   * builds and the one this replica starts with cannot disagree about either.
+   */
+  const leaseTableFor = (): LeaseTable =>
+    createLeaseTable({
+      residencyTtlMs: options?.residencyTtlMs,
+      timers: options?.timers,
+      now: options?.now,
+      onExpire: (key) => dropResidentValue(key),
+    });
+
+  /**
    * A read claims the components it materializes, so a value is never dropped
    * while a caller is installing it, and a released value stays warm for one
    * grace period. Replaced wholesale by `load`, which drops every value.
    */
-  let leases: LeaseTable = createLeaseTable({
-    residencyTtlMs: options?.residencyTtlMs,
-    onExpire: (key) => dropResidentValue(key),
-  });
+  let leases: LeaseTable = leaseTableFor();
   /**
    * Cold reads in flight, per row then component, shared by concurrent readers.
    * An entry lives exactly as long as its read: `settleRead` is the only way
@@ -815,10 +824,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     // A load replaces the in-memory view, so every claim on the old values goes
     // with it. A timer armed by the replaced table can still fire; `dropResidentValue`
     // checks the live table before dropping anything.
-    leases = createLeaseTable({
-      residencyTtlMs: options?.residencyTtlMs,
-      onExpire: (key) => dropResidentValue(key),
-    });
+    leases = leaseTableFor();
     journal.length = 0;
     journalStart = 0;
     // A record crosses into the replica as plain data, so its large map fields

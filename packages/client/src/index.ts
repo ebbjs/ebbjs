@@ -294,6 +294,13 @@ export {
   type WakeOptions,
 } from "./sync/lifecycle";
 
+export { createSinglePeerCoordination, type StoreCoordination } from "./sync/coordination";
+
+export {
+  createWebStoreCoordination,
+  type WebStoreCoordinationOptions,
+} from "./sync/coordination-web";
+
 export {
   openSSEStream,
   parseSSEBlock,

@@ -354,6 +354,8 @@ concurrently.
 | `EbbServer.Storage.InFlightActions`                                          | In-flight action-id ETS (idempotent-retry concurrency guard)                            |
 | `EbbServer.Storage.{DirtyTracker,GrantCache,MembershipCache,GroupAppsCache}` | In-memory state children of `SystemCache`                                               |
 | `EbbServer.Storage.EntityModelCache`                                         | Committed model per entity id, maintained with the component index                      |
+| `EbbServer.Storage.AppliedRanges`                                            | Committed ranges the derived caches hold; a Writer start replays what they miss         |
+| `EbbServer.Storage.RangeLedger`                                              | The `{first, last}` range table and prefix walk both records are built on               |
 | `EbbServer.Storage.ComponentEntityIndex`                                     | Derived `(model, entity)` / `(component, entity)` existence index, rebuilt at boot      |
 | `EbbServer.Storage.GsnCounter`                                               | Lock-free GSN claiming + restart reconcile (`:atomics`)                                 |
 | `EbbServer.Telemetry.Sampler`                                                | Periodic watermark / dirty-set / in-flight / fan-out gauges                             |
@@ -422,6 +424,7 @@ EbbServer.Supervisor (one_for_one)
 │   ├── Storage.RocksDB                    — opens DB, creates column families
 │   ├── Storage.SQLite                     — opens DB, runs DDL
 │   ├── Storage.SystemCache                — creates ETS tables, populates from RocksDB
+│   │   ├── Storage.AppliedRanges          — committed ranges the caches hold
 │   │   ├── Storage.DirtyTracker
 │   │   ├── Storage.ComponentEntityIndex
 │   │   ├── Storage.GrantCache
@@ -459,9 +462,12 @@ rebuilds the caches, the watermark, and the in-flight action-id set and
 restarts the Writer, which reconciles against the fresh frontier on `init/1`;
 a Writer-only crash restarts the Writer and its linked Committer pool
 together, and the replacement Writer clears the stale in-flight ids and
-reconciles the orphaned tail on `init/1`. An individual Committer death is
-contained inside the pool: the Writer survives, that worker's range is
-abandoned and resolved, and the other in-flight ranges keep committing. A
+reconciles the orphaned tail on `init/1`. It also replays every committed
+range `Storage.AppliedRanges` does not cover, so a range the previous Writer
+never applied — or one whose write landed and was then abandoned — reaches the
+caches before the Writer serves a write. An individual Committer
+death is contained inside the pool: the Writer survives, that worker's range
+is abandoned and resolved, and the other in-flight ranges keep committing. A
 worker already inside `write_batch` may finish after the pool shuts down;
 GSNs are never reused, so that late write can only fill a range already
 reported as a hole. Any RocksDB crash still restarts the whole storage tree
@@ -1237,6 +1243,22 @@ reason}}` → `503 write_failed` instead of letting it surface as a `500`.
   abnormally terminates `SystemCache`; the `rest_for_one` supervisor
   rebuilds the caches, the watermark, and the Writer, which reconciles
   against the log. Committed Actions are never reported as lost.
+- **Post-commit Writer death**: the same window, with the Writer killed
+  instead of raising. A Writer-only restart rebuilds nothing before it, so
+  the caches would stay behind the log. `AppliedRanges` — owned by the
+  cache tree, so it survives that restart — records which committed ranges
+  the caches are known to hold, written only after every derived structure
+  has taken the range. A replacement Writer replays whatever that record
+  does not cover before it serves a write, which repairs a committed range
+  an abandoned commit left behind as well as one a crash did. The record
+  stores ranges rather than one high-water mark precisely because the log
+  has permanent holes and a single number would step over them. A range
+  whose apply raises is never recorded, so the next start retries it.
+  `SystemCache.Children` has no restart budget, so a single cache death
+  takes the escalation path rather than being restarted empty beside
+  survivors that hold committed state. Every structure applied after the
+  durable commit is covered by that one record without being listed
+  anywhere.
 - **Entity Store**: Materialization failures (corrupt RocksDB data,
   merge errors) return `{:error, reason}` to the HTTP handler, which
   responds with `500`. The dirty bit is **not** cleared on failure.

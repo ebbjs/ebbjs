@@ -299,9 +299,9 @@ export interface SyncClientOptions<
    * development-only diagnostics run. Defaults to the web/Node host, so a
    * client that passes nothing behaves exactly as one built before the seam.
    * A host that is neither — React Native, a worker, a test harness — supplies
-   * its own: the client's own modules all take this seam, and the replica's
-   * lease timers remain the storage package's global default until it accepts a
-   * `timers` option.
+   * its own. Every timer and clock on the client's path comes from here,
+   * the replica's residency timers included, so no module below reaches a
+   * global for one.
    */
   platform?: Platform;
   /**
@@ -315,6 +315,19 @@ export interface SyncClientOptions<
    * #986's.
    */
   stream?: import("./stream").LiveStreamFactory;
+  /**
+   * Who writes this local store (#985). Defaults to
+   * `createSinglePeerCoordination()` — this instance is the writer, always — so
+   * a client that passes nothing runs exactly the stream it always ran.
+   *
+   * A host that shares one local store across instances supplies an election.
+   * The client asks it for the store on `subscribe()` — the moment it declares
+   * it wants a live feed — and waits for the answer before its first connect, so
+   * the instance that wins owns the stream while every other instance reports
+   * the streamless path: no live subscription, connection state `connecting`
+   * (see `ConnectionState`), and its flush gate held until a promotion.
+   */
+  coordination?: import("./coordination").StoreCoordination;
   /**
    * The host's app lifecycle (#983). Absent means this host never suspends,
    * which is exactly the path a client took before the seam: no listener, no

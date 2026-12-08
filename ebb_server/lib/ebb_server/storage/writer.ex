@@ -14,7 +14,7 @@ defmodule EbbServer.Storage.Writer do
   The on-disk Action log is **not** gap-free. The watermark is a
   *resolution frontier* — committed ∪ deliberately abandoned — so a
   failed commit leaves a permanent hole in the log. Catch-up and fan-out
-  gate on that frontier, not on gap-free density: `FanOutRouter` pushes a
+  gate on that applied, not on gap-free density: `FanOutRouter` pushes a
   buffered range once the frontier has passed its end, and an abandoned
   GSN simply has no durable Action to read. Permanent holes are fine;
   liveness is the hard invariant.
@@ -43,6 +43,8 @@ defmodule EbbServer.Storage.Writer do
   alias EbbServer.Telemetry
 
   alias EbbServer.Storage.{
+    ActionLog,
+    AppliedRanges,
     CacheMutationPlanner,
     CacheTables,
     CommitPipeline,
@@ -128,7 +130,8 @@ defmodule EbbServer.Storage.Writer do
           flush_timer_ref: reference() | nil,
           fan_out_router: GenServer.name() | nil,
           watermark_tracker: GenServer.name() | nil,
-          in_flight_actions: GenServer.name() | nil
+          in_flight_actions: GenServer.name() | nil,
+          applied_ranges: GenServer.name() | nil
         }
   # The Writer holds the full group-cache table set so a cache write never
   # resolves a table globally (#424). #196's bundled table set will bring this
@@ -167,6 +170,7 @@ defmodule EbbServer.Storage.Writer do
     :fan_out_router,
     :watermark_tracker,
     :in_flight_actions,
+    :applied_ranges,
     timings: %{arrivals: %{}, ranges: %{}}
   ]
 
@@ -286,6 +290,137 @@ defmodule EbbServer.Storage.Writer do
   @impl true
   @spec init(keyword()) :: {:ok, t()}
   def init(opts) do
+    state = build_state(opts)
+
+    # After `build_state/1`: the replay writes through the tables the state
+    # resolved, and a successor may only start against a repaired cache set.
+    :ok = reconcile_applied(state)
+
+    {:ok, state}
+  end
+
+  # The derived caches are only as good as the last apply, and the Writer is
+  # the only thing that applies them. A replacement Writer therefore replays
+  # the log's tail into them before it starts serving: whatever a previous
+  # process committed and never applied, and whatever an abandoned range left
+  # behind, is repaired by the same pass.
+  #
+  # The alternative — comparing one high-water GSN with `get_max_gsn/1` and
+  # trusting equality — cannot see a hole, because the log is a resolution
+  # frontier rather than a gap-free sequence and one later apply walks the
+  # counter past a range the caches never took. Replaying and recording each
+  # range is what makes that state representable and repairable.
+  defp reconcile_applied(state) do
+    with applied when not is_nil(applied) <- state.applied_ranges,
+         applied when not is_nil(applied) <- AppliedRanges.open(applied) do
+      replay_tail(
+        applied,
+        RocksDB.get_max_gsn(state.rocks_name),
+        state_tables(state),
+        state.rocks_name
+      )
+    else
+      # No ledger for this tree: nothing describes the caches, so there is no
+      # gap to reason about.
+      _absent -> :ok
+    end
+  end
+
+  # Ranges above the applied set are replayed even when the log stored
+  # nothing at them, because the caches may still be missing a range whose
+  # write landed and was then abandoned.
+  defp replay_tail(applied, max_gsn, tables, rocks_name) do
+    Enum.each(action_ranges(rocks_name, max_gsn), fn {first, last} ->
+      unless AppliedRanges.applied?(last, applied) do
+        apply_replayed_range(first, last, tables, rocks_name)
+        # Recorded only now, so a replay that raises leaves the range
+        # unclaimed and the next start retries it rather than skipping it.
+        AppliedRanges.record(first, last, applied)
+      end
+    end)
+
+    :ok
+  end
+
+  defp action_ranges(rocks_name, max_gsn) do
+    ActionLog.read(0, max_gsn, rocks_name: rocks_name)
+    |> Enum.map(& &1["gsn"])
+    |> Enum.reduce([], fn gsn, acc ->
+      case acc do
+        [{first, previous} | rest] when gsn == previous + 1 -> [{first, gsn} | rest]
+        _ -> [{gsn, gsn} | acc]
+      end
+    end)
+    |> Enum.reverse()
+  end
+
+  # The same fold the live Writer runs. A replayed delete names only the row,
+  # so its model and its kind are resolved from the caches that already hold
+  # the earlier ranges rather than guessed from the Update.
+  defp apply_replayed_range(first, last, tables, rocks_name) do
+    fold_opts = [
+      grants_by_id: tables.grants_by_id,
+      memberships_by_id: tables.memberships_by_id,
+      group_apps: tables.group_apps,
+      model_resolver: fn subject_id ->
+        EntityModelCache.get_model(subject_id, tables.entity_models)
+      end
+    ]
+
+    mutations =
+      ActionLog.read(first, last, rocks_name: rocks_name)
+      |> Enum.flat_map(fn action ->
+        updates = action["updates"] || []
+        updates |> Enum.map(&RowMutations.from_stored/1) |> RowMutations.fold(fold_opts)
+      end)
+
+    {planned, _overlay} = CacheMutationPlanner.plan(mutations, plan_tables(tables))
+
+    apply_replayed_mutations(planned, tables)
+  end
+
+  defp apply_replayed_mutations(mutations, tables) do
+    Enum.each(mutations, fn
+      {:entity_model, id, model} ->
+        EntityModelCache.put_model(id, model, entity_models: tables.entity_models)
+
+      {:grant_put, row} ->
+        apply_cache_transition(GrantCache.put_grant(row, grant_opts(tables)))
+
+      {:grant_delete, id} ->
+        GrantCache.delete_grant(id, grant_opts(tables))
+
+      {:membership_put, row} ->
+        apply_cache_transition(MembershipCache.put_membership(row, membership_opts(tables)))
+
+      {:membership_delete, id} ->
+        MembershipCache.delete_membership(id, membership_opts(tables))
+
+      {:group_apps_put, id, field} ->
+        GroupAppsCache.put_group_apps(id, field, group_apps: tables.group_apps)
+
+      {:group_apps_delete, id} ->
+        GroupAppsCache.delete_group_apps(id, group_apps: tables.group_apps)
+    end)
+  end
+
+  defp grant_opts(tables) do
+    [
+      grants: tables.grants,
+      grants_by_id: tables.grants_by_id,
+      grants_by_group: tables.grants_by_group
+    ]
+  end
+
+  defp membership_opts(tables) do
+    [
+      memberships: tables.memberships,
+      memberships_by_id: tables.memberships_by_id,
+      memberships_by_group: tables.memberships_by_group
+    ]
+  end
+
+  defp build_state(opts) do
     name = Keyword.get(opts, :name, __MODULE__)
     rocks_name = Keyword.get(opts, :rocks_name, EbbServer.Storage.RocksDB)
 
@@ -373,6 +508,7 @@ defmodule EbbServer.Storage.Writer do
     fan_out_router = Keyword.get(opts, :fan_out_router, nil)
     watermark_tracker = Keyword.get(opts, :watermark_tracker, nil)
     in_flight_actions = Keyword.get(opts, :in_flight_actions, nil)
+    applied_ranges = Keyword.get(opts, :applied_ranges, nil)
 
     # A successor may be prepared ahead of its predecessor's durable commit,
     # so the chain is capped to keep the overlay bounded. The ordered release
@@ -533,7 +669,8 @@ defmodule EbbServer.Storage.Writer do
       flush_timer_ref: nil,
       fan_out_router: fan_out_router,
       watermark_tracker: watermark_tracker,
-      in_flight_actions: in_flight_actions
+      in_flight_actions: in_flight_actions,
+      applied_ranges: applied_ranges
     }
 
     # Every surviving id is orphaned: the old pool is gone, and a worker
@@ -543,7 +680,7 @@ defmodule EbbServer.Storage.Writer do
     DirtyTracker.settle_all_pending(state.dirty_set)
     reconcile_resolution_frontier(state)
 
-    {:ok, state}
+    state
   end
 
   @impl true
@@ -1414,7 +1551,7 @@ defmodule EbbServer.Storage.Writer do
       # The cache apply failed and the fan-out range was never pushed. Leave
       # the batch unreleased so a rebuilt Writer cannot let a later range
       # overtake it; the escalation restarts the storage tree and init/1
-      # reconciles the durable frontier.
+      # reconciles the durable applied.
       {:escalated, state} ->
         {:escalated, state}
     end
@@ -1444,6 +1581,7 @@ defmodule EbbServer.Storage.Writer do
       case apply_post_commit(batch, state) do
         {:ok, affected_actors} ->
           state = mark_apply_done(state, batch.ref)
+          record_ranges(batch, state)
 
           # The fan-out sample starts at the notify send boundary, after the
           # write-side apply, so `router_queue` can be subtracted from it.
@@ -1485,6 +1623,21 @@ defmodule EbbServer.Storage.Writer do
         log_post_commit_failure(batch, {kind, value})
         :erlang.raise(kind, value, __STACKTRACE__)
     end
+  end
+
+  # Written only after every structure the range feeds has taken it, so the
+  # applied never claims an apply a Writer-only restart would have to redo.
+  # A range whose apply raised returns `{:error, _}` and records nothing: the
+  # escalation rebuilds the caches, and a claim here would outlive that repair
+  # and hide the next gap.
+  defp record_ranges(_batch, %{applied_ranges: nil}), do: :ok
+
+  defp record_ranges(batch, state) do
+    AppliedRanges.record(
+      batch.gsn_start,
+      batch.gsn_end,
+      AppliedRanges.open(state.applied_ranges)
+    )
   end
 
   defp log_post_commit_failure(batch, reason) do
@@ -1858,10 +2011,20 @@ defmodule EbbServer.Storage.Writer do
     mutations
     |> Enum.flat_map(fn mutation ->
       actors = group_view_actors(mutation, state)
-      apply_cache_mutation(mutation, state)
+      apply_cache_transition(apply_cache_mutation(mutation, state))
       actors
     end)
     |> Enum.uniq()
+  end
+
+  # A cache write that returns an error instead of raising would otherwise be
+  # discarded, the range would record as applied, and the row would be missing
+  # from the cache while the record certified it. Raising hands the batch to
+  # the escalation path, which rebuilds the caches and records nothing.
+  defp apply_cache_transition(:ok), do: :ok
+
+  defp apply_cache_transition({:error, reason}) do
+    raise "derived cache rejected a committed row: #{inspect(reason)}"
   end
 
   # A membership row is visible to its actor, so putting, patching, or
@@ -1893,6 +2056,21 @@ defmodule EbbServer.Storage.Writer do
       grants_by_id: state.grants_by_id,
       memberships_by_id: state.memberships_by_id,
       group_apps: state.group_apps
+    }
+  end
+
+  # The full table set, for a replay that needs to read and write every derived
+  # structure rather than only the ones the planner consults.
+  defp state_tables(state) do
+    %{
+      grants: state.grants,
+      grants_by_id: state.grants_by_id,
+      grants_by_group: state.grants_by_group,
+      memberships: state.memberships,
+      memberships_by_id: state.memberships_by_id,
+      memberships_by_group: state.memberships_by_group,
+      group_apps: state.group_apps,
+      entity_models: state.entity_models
     }
   end
 
@@ -1974,7 +2152,7 @@ defmodule EbbServer.Storage.Writer do
         unless ablate?(:dirty, state), do: clear_pending(state, batch.pending_marks)
 
         # Resolve before nudging so the router can only observe the advanced
-        # frontier.
+        # applied.
         unless ablate?(:watermark, state),
           do: resolve_range(state, batch.gsn_start, batch.gsn_end)
 

@@ -21,11 +21,13 @@ defmodule EbbServer.Storage.ComponentEntityIndex do
   from `cf_actions` on every boot. The store is greenfield, so
   there is no column family to convert or migrate.
 
-  A process death between the durable commit and that apply leaves the index
-  missing the range until the storage tree rebuilds (the apply failure path
-  escalates, and a Writer-only restart does not re-apply). Boot is its only
-  reader today; #805 and #820 add readers and must preserve that invariant or
-  make the restart reconcile.
+  A process death between the durable commit and that apply would leave the
+  index missing the range, so the apply is covered by
+  `EbbServer.Storage.AppliedRanges`: the Writer records a range only once the
+  index has taken it, and a replacement Writer replays whatever that record
+  does not cover before it serves a write. Boot is its only reader today; #805
+  and #820 add readers and inherit that recovery instead of reconciling on
+  their own.
 
   ## Keys are encoded for the resident set
 

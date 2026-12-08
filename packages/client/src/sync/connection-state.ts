@@ -8,6 +8,10 @@
  *   is parked and waiting to be woken (#983)
  * - `offline` — unrecoverable error (e.g., handshake rejected permanently)
  *
+ * `connecting` also holds an instance that runs no stream at all: a client
+ * that lost the writer election keeps catching up and rests there (#985),
+ * because reporting a feed you do not have is a different question and #986's.
+ *
  * ## Transitions
  *
  *     connecting ─(handshake ok + subscribe ok)──▶ live
