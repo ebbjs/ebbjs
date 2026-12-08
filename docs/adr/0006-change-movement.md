@@ -126,14 +126,14 @@ Permitting it costs more than the type:
 
 ## Transitional, and what deletes it
 
-| Thing                                                        | Why it exists                                                       | Deleted by                       |
-| ------------------------------------------------------------ | ------------------------------------------------------------------- | -------------------------------- |
-| `storeRows`, `fullyResident`                                 | A row could have values the replica did not hold                    | #981                             |
-| `replica` and `storage.entities.queryBy*` both serve reads   | The per-component store and the row index are both live             | #980, #981                       |
-| `isAlwaysResident`'s `ebb/` check                            | No declared residency policy yet                                    | #975                             |
-| Optional delta parts, `IndexResolver`'s `null`, `byIndexAll` | This decision's starting point                                      | #1024, #1025                     |
-| Server derived caches                                        | Applied after durable commit; a Writer-only restart skips the apply | #1026                            |
-| `componentRowView`                                           | Platform components are atomic; the public read shape is the value  | stays — it is a view             |
-| `covered`, `relationCovers`                                  | The mechanism that makes index keys narrower than component keys    | stays — removing it reverts #961 |
+| Thing                                                        | Why it exists                                                      | Deleted by                       |
+| ------------------------------------------------------------ | ------------------------------------------------------------------ | -------------------------------- |
+| `storeRows`, `fullyResident`                                 | A row could have values the replica did not hold                   | #981                             |
+| `replica` and `storage.entities.queryBy*` both serve reads   | The per-component store and the row index are both live            | #980, #981                       |
+| `isAlwaysResident`'s `ebb/` check                            | No declared residency policy yet                                   | #975                             |
+| Optional delta parts, `IndexResolver`'s `null`, `byIndexAll` | This decision's starting point                                     | #1024, #1025                     |
+| Server derived caches                                        | Applied after the durable commit; a death there leaves them stale  | #1026                            |
+| `componentRowView`                                           | Platform components are atomic; the public read shape is the value | stays — it is a view             |
+| `covered`, `relationCovers`                                  | The mechanism that makes index keys narrower than component keys   | stays — removing it reverts #961 |
 
 References: #965, #1004, #1005, #1006, #1020, #961, #1003, ADR 0002, ADR 0004.

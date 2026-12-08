@@ -323,6 +323,16 @@ Action adds, a link it creates — is handed that prefix, so it neither waits on
 the commit it is deciding nor scopes by state that commit has yet to produce.
 _Avoid_: check, rule, hook
 
+**Applied ranges**:
+The committed ranges the Writer has applied to every derived structure — the
+caches and the component index. A range is recorded only once they all hold it,
+so a Writer start replays whatever the record does not cover instead of
+trusting a partial apply. They are kept as ranges, not as one high-water GSN,
+because the Action log has permanent holes: "applied through 1 and 3, but not
+2" is a state a single number cannot hold. Every structure applied after the
+commit is covered by the record, so a new one needs no reconcile of its own.
+_Avoid_: watermark, applied frontier, cursor, offset, applied cursor
+
 ### Leases and subscriptions
 
 **Lease**:

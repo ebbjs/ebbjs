@@ -15,6 +15,21 @@ defmodule EbbServer.Storage.Supervisor do
     replacement Writer clears the surviving in-flight ids and treats
     every unresolved claim as orphaned on `init/1`.
 
+  ## What a Writer-only restart cannot repair
+
+  A range is durable before the Writer applies it to the derived
+  structures: the grant, membership, group-apps and entity-model caches,
+  and the component existence index. A raise there escalates, but a
+  process death does not restart anything ordered before the Writer, and
+  those structures would stay behind the log. `EbbServer.Storage.AppliedRanges`
+  records which committed ranges they are known to hold; it is owned by
+  `SystemCache.Children`, so it survives a Writer-only restart and is
+  recreated by a cache rebuild. A replacement Writer replays every range the
+  record does not cover — including a range whose write landed and was then
+  abandoned — before it serves a write. Every structure applied after the
+  durable commit is covered by that one record, so a new one joins the same
+  window without needing its own reconcile.
+
   ## Restarting over a dying predecessor
 
   The parent supervisor restarts this tree as soon as it dies, while the
@@ -31,10 +46,15 @@ defmodule EbbServer.Storage.Supervisor do
 
   alias EbbServer.Config
 
+  # One name for the ledger, read by both ends: `SystemCache.Children` owns it
+  # and the Writer carries it forward.
+  @applied_ranges EbbServer.Storage.AppliedRanges
+
   @writer_defaults [
     watermark_tracker: EbbServer.Storage.WatermarkTracker,
     in_flight_actions: EbbServer.Storage.InFlightActions,
-    fan_out_router: EbbServer.Sync.FanOutRouter
+    fan_out_router: EbbServer.Sync.FanOutRouter,
+    applied_ranges: @applied_ranges
   ]
 
   # Long enough for a Writer to finish the commit it is in the middle of,
@@ -58,7 +78,7 @@ defmodule EbbServer.Storage.Supervisor do
     children = [
       {EbbServer.Storage.RocksDB, data_dir: data_dir},
       {EbbServer.Storage.SQLite, data_dir: data_dir},
-      {EbbServer.Storage.SystemCache, gsn_counter: gsn_counter},
+      {EbbServer.Storage.SystemCache, gsn_counter: gsn_counter, applied_ranges: @applied_ranges},
       {EbbServer.Storage.WatermarkTracker, []},
       {EbbServer.Storage.InFlightActions, []},
       {EbbServer.Storage.Writer, Keyword.put_new(writer_opts, :gsn_counter, gsn_counter)}
