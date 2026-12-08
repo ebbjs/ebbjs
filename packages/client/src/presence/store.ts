@@ -19,8 +19,8 @@ import {
   DEFAULT_PRESENCE_TTL_MS,
   type PresenceChannelConfig,
 } from "./define";
+import { defaultPlatform, type Timers } from "../sync/platform";
 import { entryKey, targetKey } from "./keys";
-import { unrefTimer } from "./timers";
 
 /** One observed peer on one channel of one entity. */
 export interface PeerPresence<T = unknown> {
@@ -51,6 +51,8 @@ export interface PresenceStoreOptions {
   readonly channels?: PresenceChannelConfigs;
   /** Injection point for the receive clock, so tests can advance it. */
   readonly now?: () => number;
+  /** Timer seam for the sweep. Defaults to the host timers. */
+  readonly timers?: Timers;
 }
 
 export interface PresenceStore {
@@ -80,9 +82,10 @@ export function createPresenceStore(opts: PresenceStoreOptions): PresenceStore {
   const localActorId = opts.localActorId;
   const channels = opts.channels;
   const now = opts.now ?? Date.now;
+  const timers = opts.timers ?? defaultPlatform().timers;
   const entries = new Map<string, PeerPresence>();
   const listeners = new Set<PresenceListener>();
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timer: unknown = null;
   let closed = false;
 
   const ttlOf = (channel: string): number => channels?.[channel]?.ttlMs ?? DEFAULT_PRESENCE_TTL_MS;
@@ -107,7 +110,7 @@ export function createPresenceStore(opts: PresenceStoreOptions): PresenceStore {
 
   const releaseTimer = (): void => {
     if (timer === null) return;
-    clearTimeout(timer);
+    timers.clearTimeout(timer);
     timer = null;
   };
 
@@ -121,8 +124,7 @@ export function createPresenceStore(opts: PresenceStoreOptions): PresenceStore {
       if (Number.isFinite(ttl)) earliest = Math.min(earliest, entry.updatedAt + ttl);
     }
     if (!Number.isFinite(earliest)) return;
-    timer = setTimeout(sweep, Math.max(0, earliest - now()));
-    unrefTimer(timer);
+    timer = timers.setTimeout(sweep, Math.max(0, earliest - now()));
   };
 
   /** Drop every entry past its channel's TTL at `cutoff`, by changed target. */

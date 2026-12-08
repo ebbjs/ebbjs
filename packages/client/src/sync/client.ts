@@ -96,6 +96,7 @@ import type { ReadonlyObservable } from "./observable";
 import { createFlushScheduler, type FlushScheduler } from "./flush-scheduler";
 import { createOutboxObserver, type OutboxObserver } from "./outbox-observer";
 import { createClientStatus, type ClientStatus, type ClientStatusController } from "./status";
+import { defaultPlatform, type Platform } from "./platform";
 import { createQueryResults, type QueryResults } from "./query-results";
 import {
   evictableRowIds,
@@ -356,13 +357,15 @@ export class SyncClient<
   private readonly fetchImpl: typeof fetch;
   private readonly reconnectInitialMs: number;
   private readonly reconnectMaxMs: number;
+  /** The host seam the client resolves once and threads to everything it owns. */
+  private readonly platform: Platform;
 
   private readonly stateMachine = new ConnectionStateMachine();
   /** Active live subscriptions keyed by group-list hash. We allow at most one. */
   private activeSub: ActiveSubscription | null = null;
   /** Reconnect bookkeeping. */
   private reconnectAttempt = 0;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectTimer: unknown = null;
   /** Resolver invoked when the reconnect timer fires or is cleared. */
   private reconnectTimerResolve: (() => void) | null = null;
   /** Latest per-group cursors, refreshed by `catchUp` and SSE receipt. */
@@ -451,7 +454,7 @@ export class SyncClient<
   /** Durable Actions folded since the last persisted-replica save. */
   private replicaActionsSinceSave = 0;
   /** Periodic save timer; armed by the first unsaved Action. */
-  private replicaSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private replicaSaveTimer: unknown = null;
   /** Serializes record writes so a slow IndexedDB save cannot interleave. */
   private replicaSaveChain: Promise<void> = Promise.resolve();
   /** True while a coalesced automatic save is running. */
@@ -472,6 +475,9 @@ export class SyncClient<
   private readonly replicaSaveIntervalMs: number;
 
   constructor(opts: SyncClientOptions<R>) {
+    // Resolved once, so one host answer covers the timers, the clocks and the
+    // dev flag every collaborator below is built with.
+    this.platform = opts.platform ?? defaultPlatform();
     this.serverUrl = normalizeBaseUrl(opts.serverUrl);
     this.actorId = opts.actorId;
     this.appId = opts.appId;
@@ -498,6 +504,9 @@ export class SyncClient<
           });
     this.subscriptions = createSubscriptionRegistry(this.replica, {
       residencyTtlMs: opts.residencyTtlMs,
+      timers: this.platform.timers,
+      now: this.platform.now,
+      dev: this.platform.dev,
     });
     this.results = createQueryResults(this.replica, this.subscriptions);
     const rawFetch = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
@@ -517,6 +526,8 @@ export class SyncClient<
       // unload handler's leave is the one presence request that outlives this.
       fetchImpl: this.fetchImpl,
       registry: opts.presence,
+      timers: this.platform.timers,
+      now: this.platform.now,
     });
     // The runtime's untyped methods are the same call shape the typed surface
     // exposes; the cast only restores the registry's channel typing.
@@ -564,6 +575,8 @@ export class SyncClient<
     // neither reset nor be reset by the SSE backoff.
     this.flushScheduler = createFlushScheduler({
       outbox: this.outbox,
+      timers: this.platform.timers,
+      now: this.platform.now,
       initialMs: this.reconnectInitialMs,
       maxMs: this.reconnectMaxMs,
     });
@@ -607,6 +620,7 @@ export class SyncClient<
       connection: this.stateMachine,
       outbox: this.sync.outbox,
       conflicts: this.sync.conflicts,
+      now: this.platform.now,
     });
     this.status = this.statusController.status;
   }
@@ -1520,22 +1534,21 @@ export class SyncClient<
     ) {
       return;
     }
-    this.replicaSaveTimer = setTimeout(() => {
+    this.replicaSaveTimer = this.platform.timers.setTimeout(() => {
       this.replicaSaveTimer = null;
       if (this.replicaActionsSinceSave === 0) return;
       this.requestReplicaSave();
     }, this.replicaSaveIntervalMs);
-    (this.replicaSaveTimer as { unref?: () => void }).unref?.();
   }
 
   private clearReplicaSaveTimer(): void {
     if (this.replicaSaveTimer === null) return;
-    clearTimeout(this.replicaSaveTimer);
+    this.platform.timers.clearTimeout(this.replicaSaveTimer);
     this.replicaSaveTimer = null;
   }
 
   private async loadReplica(): Promise<void> {
-    const started = performance.now();
+    const started = this.platform.monotonicNow();
     const record = await this.storage.replica.load();
     if (record !== null) this.replica.load(record);
     const tail = await this.storage.actions.readTail(record?.position ?? 0);
@@ -1561,7 +1574,7 @@ export class SyncClient<
     }
     const stats = this.replica.stats();
     this.replicaLoadReport = {
-      durationMs: performance.now() - started,
+      durationMs: this.platform.monotonicNow() - started,
       recordEntities: record?.entities.length ?? 0,
       tailEntries: tail.length,
       tailActions: tail.reduce((count, entry) => count + entry.added.length, 0),
@@ -1664,7 +1677,7 @@ export class SyncClient<
     this.clearReplicaSaveTimer();
     if (this.replicaHydrated && this.replicaActionsSinceSave > 0) this.requestReplicaSave();
     if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
+      this.platform.timers.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
       const resolve = this.reconnectTimerResolve;
       this.reconnectTimerResolve = null;
@@ -2077,15 +2090,22 @@ export class SyncClient<
     console.warn(
       `[SyncClient] SSE ${reason}; reconnecting in ${delay}ms (attempt ${this.reconnectAttempt})`,
     );
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      const resolve = this.reconnectTimerResolve;
-      this.reconnectTimerResolve = null;
-      if (resolve) resolve();
-      if (!sub.cancelled) {
-        this.stateMachine.transition("connecting");
-      }
-    }, delay);
+    this.reconnectTimer = this.platform.timers.setTimeout(
+      () => {
+        this.reconnectTimer = null;
+        const resolve = this.reconnectTimerResolve;
+        this.reconnectTimerResolve = null;
+        if (resolve) resolve();
+        if (!sub.cancelled) {
+          this.stateMachine.transition("connecting");
+        }
+      },
+      delay,
+      // The client is waiting to resume a live subscription and that wait is
+      // the only work it has, so this timer keeps the host alive: an idle Node
+      // process must stay up long enough to retry rather than exit.
+      { keepAlive: true },
+    );
     return "wait";
   }
 
@@ -2104,7 +2124,7 @@ export class SyncClient<
     if (sub !== this.activeSub) return;
     this.activeSub = null;
     if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
+      this.platform.timers.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
       // Wake up `runSubscriptionLoop` so it observes `sub.cancelled`
       // and exits, instead of waiting on a dead timer.

@@ -60,8 +60,6 @@
 import { componentModel } from "@ebbjs/core";
 import {
   residencyTtlOf,
-  unrefTimer,
-  type LeaseTimerHandle,
   type Replica,
   type ReplicaChange,
   type Release,
@@ -78,6 +76,7 @@ import {
   type SubscriptionDependencies,
 } from "./dependency-index";
 import { MEMBERSHIP_INDEX, createIndexResolvers } from "./index-resolvers";
+import { defaultPlatform, type Timers } from "./platform";
 import { compileReadComponents, type CompiledReadComponents } from "./query-plan";
 import type { PatchShape } from "./query-execute";
 
@@ -310,18 +309,18 @@ export interface SubscriptionStats {
  */
 export interface LeaseWatchdogOptions {
   /**
-   * Whether the watchdog runs. Defaults to on outside a production build —
-   * `process.env.NODE_ENV === "production"` makes it inert — so a shipped app
-   * pays neither the timer nor the messages and a development one is told. A
-   * bundle that carries no `process` at all counts as production: a diagnostic
-   * must never assume development from an absent flag.
+   * Whether the watchdog runs. Defaults to the injected `dev` flag — the
+   * platform's answer, `false` in a production build — so a shipped app pays
+   * neither the timer nor the messages and a development one is told. A host
+   * that carries no flag at all counts as production: a diagnostic must never
+   * assume development from an absent flag.
    */
   readonly enabled?: boolean;
   /** How long a claim set must sit unchanged before it is reported. Default 5m. */
   readonly staleAfterMs?: number;
   /** How often the registry looks for one. Default 1m, so a report is prompt. */
   readonly intervalMs?: number;
-  /** Milliseconds clock for the quiet period; defaults to `Date.now`. */
+  /** Milliseconds clock for the quiet period; defaults to the injected `now`. */
   readonly now?: () => number;
   /** Where a report goes; defaults to `console.warn`. */
   readonly warn?: (message: string) => void;
@@ -339,6 +338,12 @@ export interface SubscriptionRegistryOptions {
   readonly residencyTtlMs?: number;
   /** The dev-only leak watchdog; `false` turns it off outright. */
   readonly watchdog?: LeaseWatchdogOptions | false;
+  /** Timer seam. Defaults to the host timers. */
+  readonly timers?: Timers;
+  /** Milliseconds clock; the watchdog reads it unless told otherwise. Defaults to `Date.now`. */
+  readonly now?: () => number;
+  /** Whether development-only diagnostics run; defaults to the platform's answer. */
+  readonly dev?: boolean;
 }
 
 export interface SubscriptionRegistry {
@@ -670,7 +675,7 @@ interface Entry<TResult, TConsumer = unknown> {
    * live or reopened entry holds no second timer; `null` when retention is
    * disabled or the entry is not inactive.
    */
-  retentionTimer: LeaseTimerHandle | null;
+  retentionTimer: unknown;
   /**
    * Guards the retention callback the same way the lease table guards expiry:
    * a timer dispatched for one inactive period cannot end an entry that has
@@ -728,25 +733,6 @@ const DEFAULT_WATCHDOG_STALE_MS = 5 * 60_000;
 /** How often the watchdog looks, so a report lands within a minute of the horizon. */
 const DEFAULT_WATCHDOG_INTERVAL_MS = 60_000;
 
-/**
- * A dev-only diagnostic must not run in a production build, and the gate has to
- * be provably inert there. A bundler folds the whole expression when it defines
- * `process.env.NODE_ENV`, so this shape — absent `process` first, the flag
- * second — folds to `false` outright and leaves no `typeof process` behind. The
- * order is what makes the un-folded form safe too: a browser bundle carries no
- * `process` at all, so it reads as production rather than as "no flag, so
- * development".
- *
- * `env` is optional because a probe that exists is not a probe that is whole:
- * some bundlers and test harnesses define a bare `process = {}`, and reading
- * `env.NODE_ENV` off it would throw a `TypeError` while the client is being
- * constructed. With the chain a bare shim answers "no flag" and runs the
- * watchdog as it would in any other development host. The chain is free in a
- * production build: the bundler still matches the defined member expression.
- */
-const devWatchdog = (): boolean =>
-  typeof process === "undefined" ? false : process.env?.NODE_ENV !== "production";
-
 /** The watchdog settings an entry's lifecycle is measured against. */
 interface LeaseWatchdog {
   readonly enabled: boolean;
@@ -776,23 +762,30 @@ export const createSubscriptionRegistry = (
 ): SubscriptionRegistry => {
   const entries = new Map<string, Entry<unknown>>();
   const residencyTtlMs = residencyTtlOf(options.residencyTtlMs);
+  // One host answer for the timers, the clock and the dev flag, so a module
+  // built without one cannot mix two hosts. The client always injects all
+  // three, and a production build folds the probe away.
+  const host = defaultPlatform();
+  const timers = options.timers ?? host.timers;
+  const now = options.now ?? host.now;
+  const dev = options.dev ?? host.dev;
   // `false` is the off switch, not an empty config: falling through to the
   // defaults would let the dev gate turn the watchdog back on.
   const configured = options.watchdog === false ? { enabled: false } : (options.watchdog ?? {});
   const watchdog: LeaseWatchdog = {
-    enabled: configured.enabled ?? devWatchdog(),
+    enabled: configured.enabled ?? dev,
     staleAfterMs: configured.staleAfterMs ?? DEFAULT_WATCHDOG_STALE_MS,
     intervalMs: configured.intervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS,
-    now: configured.now ?? (() => Date.now()),
+    now: configured.now ?? now,
     warn: configured.warn ?? ((message: string) => console.warn(message)),
   };
   let nextId = 0;
   let closed = false;
-  let watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  let watchdogTimer: unknown = null;
 
   const disarmWatchdog = (): void => {
     if (watchdogTimer === null) return;
-    clearInterval(watchdogTimer);
+    timers.clearInterval(watchdogTimer);
     watchdogTimer = null;
   };
 
@@ -827,15 +820,13 @@ export const createSubscriptionRegistry = (
   /** Lazily armed: a registry with no entries runs no timer. */
   const armWatchdog = (): void => {
     if (!watchdog.enabled || watchdogTimer !== null || closed) return;
-    const timer = setInterval(scanWatchdog, watchdog.intervalMs);
-    unrefTimer(timer);
-    watchdogTimer = timer;
+    watchdogTimer = timers.setInterval(scanWatchdog, watchdog.intervalMs);
   };
 
   const clearRetention = <TResult, TConsumer>(entry: Entry<TResult, TConsumer>): void => {
     entry.retentionGeneration += 1;
     if (entry.retentionTimer === null) return;
-    clearTimeout(entry.retentionTimer);
+    timers.clearTimeout(entry.retentionTimer);
     entry.retentionTimer = null;
   };
 
@@ -875,14 +866,12 @@ export const createSubscriptionRegistry = (
     // remount takes it back.
     if (!Number.isFinite(residencyTtlMs)) return;
     const generation = entry.retentionGeneration;
-    const timer = setTimeout(() => {
+    entry.retentionTimer = timers.setTimeout(() => {
       entry.retentionTimer = null;
       if (entry.state !== "inactive" || entry.refs > 0) return;
       if (entry.retentionGeneration !== generation) return;
       endEntry(entry);
     }, residencyTtlMs);
-    unrefTimer(timer);
-    entry.retentionTimer = timer;
   };
 
   /**

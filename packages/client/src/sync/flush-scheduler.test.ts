@@ -6,12 +6,8 @@
 
 import { describe, it, expect, vi } from "vitest";
 import type { FlushOutcome } from "./outbox";
-import {
-  createFlushScheduler,
-  type FlushScheduler,
-  type FlushTimerHandle,
-  type FlushTimers,
-} from "./flush-scheduler";
+import { createFlushScheduler, type FlushScheduler } from "./flush-scheduler";
+import type { Timers } from "./platform";
 
 const DEBOUNCE = 10;
 const INITIAL = 100;
@@ -66,15 +62,19 @@ const mkHarness = () => {
   let clock = 0;
   let nextId = 1;
   const tasks = new Map<number, { at: number; fn: () => void }>();
-  const timers: FlushTimers = {
+  const timers: Timers = {
     setTimeout: (fn, delayMs) => {
       const id = nextId++;
       tasks.set(id, { at: clock + delayMs, fn });
-      return id as unknown as FlushTimerHandle;
+      return id;
     },
     clearTimeout: (handle) => {
-      tasks.delete(handle as unknown as number);
+      tasks.delete(handle as number);
     },
+    // The scheduler arms no interval; the seam carries the host's whole timer
+    // surface so a platform hands over one object.
+    setInterval: () => 0,
+    clearInterval: () => {},
   };
   const drain = async (): Promise<void> => {
     for (let i = 0; i < 8; i += 1) await Promise.resolve();

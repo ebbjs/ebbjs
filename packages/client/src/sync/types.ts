@@ -6,6 +6,7 @@ import type { ModelDef } from "@ebbjs/schema";
 import type { RelationshipDef } from "@ebbjs/schema";
 import type { Schema } from "@ebbjs/schema";
 import { EntityResponseSchema, type EntityResponse } from "@ebbjs/write";
+import type { Platform } from "./platform";
 import type { AnyActionDef } from "../schema/action";
 import type { TSchema } from "@sinclair/typebox/type";
 
@@ -293,4 +294,14 @@ export interface SyncClientOptions<
    * one, presence channels are dynamic strings and values are unvalidated.
    */
   presence?: R;
+  /**
+   * The host the client runs on (#984): its timers, its clocks, and whether
+   * development-only diagnostics run. Defaults to the web/Node host, so a
+   * client that passes nothing behaves exactly as one built before the seam.
+   * A host that is neither — React Native, a worker, a test harness — supplies
+   * its own: the client's own modules all take this seam, and the replica's
+   * lease timers remain the storage package's global default until it accepts a
+   * `timers` option.
+   */
+  platform?: Platform;
 }

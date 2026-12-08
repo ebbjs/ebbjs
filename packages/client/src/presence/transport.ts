@@ -18,8 +18,8 @@ import {
   PresencePayloadTooLargeError,
   type PresenceChannelConfig,
 } from "./define";
+import { defaultPlatform, type Timers } from "../sync/platform";
 import { targetKey } from "./keys";
-import { unrefTimer } from "./timers";
 
 export interface PresenceTransportOptions {
   readonly serverUrl: string;
@@ -27,6 +27,8 @@ export interface PresenceTransportOptions {
   readonly fetchImpl: typeof fetch;
   /** Undeclared channels (an untyped client's dynamic ones) use the defaults. */
   readonly channels?: Readonly<Record<string, PresenceChannelConfig>>;
+  /** Timer seam for the per-channel debounce. Defaults to the host timers. */
+  readonly timers?: Timers;
 }
 
 export interface PresenceSendOptions {
@@ -58,10 +60,11 @@ export interface PresenceTransport {
 interface PendingSend {
   readonly body: string;
   readonly keepalive: boolean;
-  timer: ReturnType<typeof setTimeout>;
+  timer: unknown;
 }
 
 export function createPresenceTransport(opts: PresenceTransportOptions): PresenceTransport {
+  const timers = opts.timers ?? defaultPlatform().timers;
   const pending = new Map<string, PendingSend>();
   const inFlight = new Set<Promise<void>>();
 
@@ -96,7 +99,7 @@ export function createPresenceTransport(opts: PresenceTransportOptions): Presenc
   const takePending = (): PendingSend[] => {
     const taken = [...pending.values()];
     pending.clear();
-    for (const entry of taken) clearTimeout(entry.timer);
+    for (const entry of taken) timers.clearTimeout(entry.timer);
     return taken;
   };
 
@@ -115,13 +118,12 @@ export function createPresenceTransport(opts: PresenceTransportOptions): Presenc
       }
       const key = targetKey(entityId, channel);
       const previous = pending.get(key);
-      if (previous !== undefined) clearTimeout(previous.timer);
+      if (previous !== undefined) timers.clearTimeout(previous.timer);
       const debounceMs = opts.channels?.[channel]?.debounceMs ?? DEFAULT_PRESENCE_DEBOUNCE_MS;
-      const timer = setTimeout(() => {
+      const timer = timers.setTimeout(() => {
         pending.delete(key);
         void post({ body, keepalive });
       }, debounceMs);
-      unrefTimer(timer);
       pending.set(key, { body, keepalive, timer });
     },
 
