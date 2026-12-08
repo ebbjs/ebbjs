@@ -2,7 +2,8 @@ defmodule EbbServer.Storage.SystemCache do
   @moduledoc """
   Supervisor that owns the in-memory state used on the hot paths:
   permission checks, dirty entity tracking, entity membership, the derived
-  component and incoming-edge indexes, and the GSN counter. The watermark's
+  component and incoming-edge indexes, the applied ranges, and the GSN
+  counter. The watermark's
   resolution frontier lives in the sibling `WatermarkTracker`; the in-flight
   action-id guard that makes retries idempotent lives in the sibling
   `InFlightActions`.
@@ -31,6 +32,12 @@ defmodule EbbServer.Storage.SystemCache do
   supervision tree blocks accepting connections until this returns. If
   population raises, `init/1` tears down the cache children and fails the
   start rather than reporting health over a half-populated cache.
+
+  `AppliedRanges` is one of those children, and the rebuild seeds it to the
+  log position it replayed from: the cache set is complete at that position,
+  and everything the Writer applies later carries it forward.
+
+  A death among the caches is never repaired locally — see `Children`.
   """
 
   use GenServer
@@ -39,6 +46,7 @@ defmodule EbbServer.Storage.SystemCache do
 
   alias EbbServer.Storage.{
     ActionFormat,
+    AppliedRanges,
     CacheTables,
     ComponentEntityIndex,
     DirtyTracker,
@@ -168,7 +176,10 @@ defmodule EbbServer.Storage.SystemCache do
     entity_model_cache_opts = Keyword.take(opts, [:entity_models])
     component_index_opts = Keyword.take(opts, [:component_index, :component_entity_labels])
 
+    applied = applied_ranges(opts)
+
     children = [
+      {AppliedRanges, name: applied},
       {DirtyTracker, dirty_set_opts},
       {ComponentEntityIndex, component_index_opts},
       {GrantCache, group_cache_opts},
@@ -181,7 +192,19 @@ defmodule EbbServer.Storage.SystemCache do
       {:ok, sup_pid} ->
         try do
           gsn_counter = setup_gsn_counter(opts)
+
+          # Read before the walk: a range committed while the log is being
+          # replayed can be missing from the caches, and seeding it would
+          # hide exactly the gap the record exists to detect.
+          populated_through_gsn = RocksDB.get_max_gsn(Keyword.get(opts, :rocks_name, RocksDB))
+
           :ok = populate_system_caches(Keyword.take(opts, @populate_opt_keys))
+
+          # The replay is the caches' constructor, so the range it covered is
+          # the only claim this tree can make. The position is read before the
+          # walk: a range committed mid-replay may be missing from the caches,
+          # so claiming it would hide the gap the record exists to detect.
+          AppliedRanges.record(0, populated_through_gsn, AppliedRanges.open(applied))
 
           {:ok, %{sup_pid: sup_pid, gsn_counter: gsn_counter}}
         catch
@@ -202,7 +225,9 @@ defmodule EbbServer.Storage.SystemCache do
   # The Writer escalates a post-commit cache failure with
   # `Process.exit(SystemCache, :cache_update_failed)`, and a `Children`
   # crash arrives the same way. Either way the caches are gone, so the
-  # tree must rebuild.
+  # tree must rebuild. `Children` has no restart budget of its own, so a
+  # single cache death also arrives here rather than being restarted beside
+  # survivors that still hold committed state.
   @impl true
   def handle_info({:EXIT, _pid, reason}, state) do
     {:stop, reason, state}
@@ -235,13 +260,30 @@ defmodule EbbServer.Storage.SystemCache do
   end
 
   defmodule Children do
-    @moduledoc false
+    @moduledoc """
+    Owns the cache processes and makes every death among them an escalation.
+
+    A cache is not restarted here. Nothing under this supervisor re-reads
+    `cf_actions`, so a replacement process would start with an empty table
+    beside survivors holding every range they had applied — and the position
+    they share would still read as caught up. That includes `AppliedRanges`
+    itself: restarting it alone leaves it empty while the caches it describes
+    keep their contents.
+
+    So the restart limit is zero. A child's death fails this supervisor's
+    start, `terminate/2` on the owning `SystemCache` stops the rest, and
+    `rest_for_one` rebuilds the storage tree from the log. Escalating is
+    cheap next to serving a cache set that is partly empty and says it is not.
+    """
+
     use Supervisor
 
     def init({:start_children, children}) do
-      Supervisor.init(children, strategy: :one_for_all)
+      Supervisor.init(children, strategy: :one_for_all, max_restarts: 0)
     end
   end
+
+  defp applied_ranges(opts), do: Keyword.get(opts, :applied_ranges, AppliedRanges)
 
   defp setup_gsn_counter(opts) do
     counter =

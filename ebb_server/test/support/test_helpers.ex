@@ -426,6 +426,7 @@ defmodule EbbServer.TestHelpers do
         watermark_tracker: opts[:watermark_tracker],
         in_flight_actions: opts[:in_flight_actions],
         fan_out_router: opts[:fan_out_router],
+        applied_ranges: opts[:applied_ranges],
         commit_fn: opts[:commit_fn],
         after_commit: opts[:after_commit]
       ]
