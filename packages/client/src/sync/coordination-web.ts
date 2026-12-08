@@ -25,11 +25,15 @@
  * single-peer constant, because it has no way to see a peer to elect against.
  *
  * Every browser API is read inside the factory rather than at module scope, so
- * this module still imports — and tree-shakes — from `@ebbjs/client` in a host
- * that has none of them.
+ * this module imports and runs in a host that has none of them — a Node process,
+ * a mobile app, a test.
  */
 
-import { createCoordinationState, type StoreCoordination } from "./coordination";
+import {
+  createCoordinationState,
+  createSinglePeerCoordination,
+  type StoreCoordination,
+} from "./coordination";
 import type { Platform } from "./platform";
 
 /** The store the election is held for, and the host's clock and timers. */
@@ -60,11 +64,12 @@ const CHANNEL_RENEW_MS = 700;
  */
 const CHANNEL_SETTLE_MS = 50;
 
-/** The lock's name inside the origin. One per store, never one per origin. */
-const lockNameFor = (storeKey: string): string => `ebbjs/writer/${storeKey}`;
-
-/** The channel's name, which the fallback instances share per store. */
-const channelNameFor = (storeKey: string): string => `ebbjs/writer/${storeKey}`;
+/**
+ * The name the election is held under, for both mechanisms: the lock the
+ * browser grants and the channel the fallback broadcasts on are the same
+ * store-scoped name, so neither can be mistaken for another store's.
+ */
+const coordinationNameFor = (storeKey: string): string => `ebbjs/writer/${storeKey}`;
 
 /** A promise and the resolver that settles it. */
 interface Deferred<T> {
@@ -120,7 +125,7 @@ interface Election {
 /** The Web Locks election: exact, and free of clocks and timers. */
 const createLockElection = (locks: LockRequestor, storeKey: string): Election => {
   const state = createCoordinationState(false);
-  const name = lockNameFor(storeKey);
+  const name = coordinationNameFor(storeKey);
   /** Settling this promise is how the held lock is given back. */
   let giveBack: (() => void) | null = null;
   /** Aborts the claim in flight, if any. */
@@ -434,25 +439,17 @@ export const createWebStoreCoordination = (
   options: WebStoreCoordinationOptions,
 ): StoreCoordination => {
   const locks = hostLocks();
-  const channel = locks === null ? hostChannel(channelNameFor(options.storeKey)) : null;
+  const channel = locks === null ? hostChannel(coordinationNameFor(options.storeKey)) : null;
   const election =
     locks !== null
       ? createLockElection(locks, options.storeKey)
       : channel !== null
         ? createChannelElection(channel, options.platform)
         : null;
-  if (election === null) {
-    // No mechanism at all: a host that cannot see its peers is a host with one
-    // instance as far as this seam can tell, and ADR 0003 point 3 says that one
-    // is the writer.
-    const state = createCoordinationState(true);
-    return {
-      claim: () => Promise.resolve(true),
-      release: () => {},
-      active: state.active,
-      onChange: state.onChange,
-    };
-  }
+  // No mechanism at all: a host that cannot see its peers is a host with one
+  // instance as far as this seam can tell, and ADR 0003 point 3 says that one
+  // is the writer.
+  if (election === null) return createSinglePeerCoordination();
   return {
     claim: election.ask,
     release: election.release,

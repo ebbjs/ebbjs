@@ -19,10 +19,8 @@
  */
 
 /**
- * Who writes this local store (ADR 0003).
- *
- * One instance per local store owns the stream and applies Actions; every other
- * instance reads through it. This is the seam that decides which one that is.
+ * The surface the client asks about the store it syncs (#985): the claim, its
+ * release, and the notification that moves the store to another instance.
  */
 export interface StoreCoordination {
   /**

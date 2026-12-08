@@ -20,9 +20,6 @@ import {
   type StoreCoordination,
 } from "./coordination";
 
-/** Awaiting a claim the platform already answered, without the noise. */
-const settled = async <T>(promise: Promise<T>): Promise<T> => promise;
-
 describe("the single-peer default", () => {
   /**
    * ADR 0003 point 3: a host with one instance is always the writer, and that
@@ -34,14 +31,14 @@ describe("the single-peer default", () => {
     const one: StoreCoordination = createSinglePeerCoordination();
     const two: StoreCoordination = createSinglePeerCoordination();
 
-    await expect(settled(one.claim())).resolves.toBe(true);
-    await expect(settled(two.claim())).resolves.toBe(true);
+    await expect(one.claim()).resolves.toBe(true);
+    await expect(two.claim()).resolves.toBe(true);
     expect(one.active()).toBe(true);
     expect(two.active()).toBe(true);
 
     one.release();
     expect(one.active()).toBe(true);
-    await expect(settled(one.claim())).resolves.toBe(true);
+    await expect(one.claim()).resolves.toBe(true);
   });
 
   it("fires once with `true` on subscribe and never again", async () => {
