@@ -257,8 +257,7 @@ describe("subscription registry: entries", () => {
       format: REPLICA_RECORD_FORMAT,
       position: 0,
       revision: gap,
-      entities: [],
-      componentVersions: {},
+      entries: [],
     });
     expect(seen).toEqual([gap]);
     expect(entry.revision).toBe(gap);
@@ -573,8 +572,7 @@ describe("subscription registry: indexed dispatch (#938)", () => {
     format: REPLICA_RECORD_FORMAT,
     position: 0,
     revision,
-    entities: [],
-    componentVersions: {},
+    entries: [],
   });
 
   it("notifies exactly the entries the batch touches", () => {

@@ -212,7 +212,7 @@ const NO_STREAM: DrainOutcome = { kind: "no-stream" };
 export interface ReplicaLoadReport {
   /** Wall-clock time from store load through the outbox overlay, in ms. */
   readonly durationMs: number;
-  /** Rows restored from the persisted replica record. */
+  /** Row entries restored from the persisted replica record. */
   readonly recordEntities: number;
   /** Log entries replayed after the record's position. */
   readonly tailEntries: number;
@@ -967,7 +967,7 @@ export class SyncClient<
   private async resetSyncState(): Promise<void> {
     await this.hydrateReplica();
     await this.storage.reset();
-    this.replica.load({ ...this.replica.toRecord(), position: 0, revision: 0, entities: [] });
+    this.replica.load({ ...this.replica.toRecord(), position: 0, revision: 0, entries: [] });
     this.groupCursors.clear();
     this.seededThrough.clear();
     this.seededEntityThrough.clear();
@@ -1596,7 +1596,7 @@ export class SyncClient<
     const stats = this.replica.stats();
     this.replicaLoadReport = {
       durationMs: this.platform.monotonicNow() - started,
-      recordEntities: record?.entities.length ?? 0,
+      recordEntities: record?.entries.length ?? 0,
       tailEntries: tail.length,
       tailActions: tail.reduce((count, entry) => count + entry.added.length, 0),
       outboxEntries,
@@ -1619,7 +1619,7 @@ export class SyncClient<
         this.replica.ingest(entry.action, entry.added, entry.position);
       }
     } else {
-      this.replica.load({ ...this.replica.toRecord(), position: 0, revision: 0, entities: [] });
+      this.replica.load({ ...this.replica.toRecord(), position: 0, revision: 0, entries: [] });
       for (const entry of await this.storage.actions.readTail(0)) {
         this.replica.ingest(entry.action, entry.added, entry.position);
       }

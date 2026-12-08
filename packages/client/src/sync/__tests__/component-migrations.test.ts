@@ -4,15 +4,15 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { makeHlc, type Action, type FieldValue } from "@ebbjs/core";
+import { makeHlc, type Action, type FieldValue, type Entity } from "@ebbjs/core";
 import { createMemoryAdapter } from "@ebbjs/storage/memory";
 import type { ReplicaRecord } from "@ebbjs/storage/types";
-import { REPLICA_RECORD_FORMAT } from "@ebbjs/storage/replica";
+import { createReplica } from "@ebbjs/storage/replica";
 import { defineComponent, defineMigration, defineModel, defineSchema, e } from "@ebbjs/schema";
 
 import { createClient } from "../client";
 import { ComponentVersionAheadError } from "../migrations";
-import { callApplyAction } from "../test-utils";
+import { callApplyAction, seedReplicaRow } from "../test-utils";
 
 const SERVER_URL = "http://localhost:4000";
 const ACTOR_ID = "actor_1";
@@ -48,31 +48,50 @@ const leaf = (value: unknown, updateId: string, ms: number): FieldValue => ({
   hlc: makeHlc(ms),
 });
 
-const recordWith = (labelValue: FieldValue, storedVersion: number): ReplicaRecord => ({
-  format: REPLICA_RECORD_FORMAT,
-  position: 1,
-  revision: 1,
-  entities: [
-    {
-      id: "note_1",
-      model: "note",
-      data: {
-        fields: {
-          label: labelValue,
-          status: leaf("open", "u_status", 1),
-        },
-      },
-      exists: true,
-      created_hlc: makeHlc(1),
-      updated_hlc: makeHlc(1),
-      deleted_hlc: null,
-      last_gsn: 1,
+/** The one row these tests read, with its label value as the stored shape. */
+const noteRow = (labelValue: FieldValue): Entity => ({
+  id: "note_1",
+  model: "note",
+  data: {
+    fields: {
+      label: labelValue,
+      status: leaf("open", "u_status", 1),
     },
-  ],
-  componentVersions: {
-    note_1: { "note/label": storedVersion, "note/status": 1 },
   },
+  exists: true,
+  created_hlc: makeHlc(1),
+  updated_hlc: makeHlc(1),
+  deleted_hlc: null,
+  last_gsn: 1,
 });
+
+/**
+ * Seed the three durable facts a cold start reads: the store's row, the replica
+ * record's row list, and nothing in the log tail.
+ *
+ * The record is a row list (#977), so its entry — the carried components, their
+ * versions and the always-resident fields — is built by folding the row through
+ * `ingest` rather than written in the old full-row shape. The store holds the
+ * row whole, which is where a map-shaped component's value comes from: the
+ * entry names `note/label` and carries no value, because ADR 0007 makes a
+ * map-shaped value removable.
+ */
+const seedNote = async (
+  storage: ReturnType<typeof createMemoryAdapter>,
+  labelValue: FieldValue,
+  storedVersion: number,
+): Promise<void> => {
+  const row = noteRow(labelValue);
+  await storage.entities.set(row);
+  const seeded = createReplica({
+    versions: {
+      declared: (component) => (component === "note/label" ? storedVersion : 1),
+    },
+  });
+  seedReplicaRow(seeded, row);
+  const record: ReplicaRecord = { ...seeded.toRecord(), position: 1, revision: 1 };
+  await storage.replica.save(record);
+};
 
 const mkClient = (storage: ReturnType<typeof createMemoryAdapter>, schema: TestSchema) =>
   createClient({
@@ -103,7 +122,7 @@ const writeLabel = (value: FieldValue): Action => ({
 describe("component read migrations (#804)", () => {
   it("migrates one component without touching its sibling", async () => {
     const storage = createMemoryAdapter();
-    await storage.replica.save(recordWith({ map: { name: leaf("Old", "u_label", 1) } }, 1));
+    await seedNote(storage, { map: { name: leaf("Old", "u_label", 1) } }, 1);
     const client = mkClient(storage, noteSchema(2));
 
     const [row] = await client.note.query();
@@ -113,7 +132,7 @@ describe("component read migrations (#804)", () => {
 
   it("leaves a component already at the declared version untouched", async () => {
     const storage = createMemoryAdapter();
-    await storage.replica.save(recordWith({ map: { title: leaf("Current", "u_label", 1) } }, 2));
+    await seedNote(storage, { map: { title: leaf("Current", "u_label", 1) } }, 2);
     const client = mkClient(storage, noteSchema(2));
 
     const [row] = await client.note.query();
@@ -122,7 +141,7 @@ describe("component read migrations (#804)", () => {
 
   it("runs a multi-step chain in order", async () => {
     const storage = createMemoryAdapter();
-    await storage.replica.save(recordWith({ map: { name: leaf("Old", "u_label", 1) } }, 1));
+    await seedNote(storage, { map: { name: leaf("Old", "u_label", 1) } }, 1);
     const schema = noteSchema(3, [
       renameLabel(),
       defineMigration("note/label", 2, 3, (value) => ({
@@ -138,9 +157,15 @@ describe("component read migrations (#804)", () => {
 
   it("projects migrated values into a collection subscribe snapshot", async () => {
     const storage = createMemoryAdapter();
-    await storage.replica.save(recordWith({ map: { name: leaf("Old", "u_label", 1) } }, 1));
+    await seedNote(storage, { map: { name: leaf("Old", "u_label", 1) } }, 1);
     const client = mkClient(storage, noteSchema(2));
     await client.hydrateReplica();
+    // A subscribe snapshot projects synchronously from `replica.get`, so a
+    // value has to be in memory to be projected. The record no longer carries
+    // `note/label` — it is map-shaped, so ADR 0007 keeps it out of the entry —
+    // which makes the store read the step that installs it, as it already was
+    // for any value a grace period had released.
+    await client.note.get("note_1");
 
     const seen: { id: string; label: unknown }[][] = [];
     const unsubscribe = client.note.subscribe({}, (snapshot) => {
@@ -193,7 +218,7 @@ describe("component read migrations (#804)", () => {
 
   it("fails loudly when a stored component is newer than the declaration", async () => {
     const storage = createMemoryAdapter();
-    await storage.replica.save(recordWith({ map: { title: leaf("Future", "u_label", 1) } }, 3));
+    await seedNote(storage, { map: { title: leaf("Future", "u_label", 1) } }, 3);
     const client = mkClient(storage, noteSchema(2));
     await client.hydrateReplica();
 

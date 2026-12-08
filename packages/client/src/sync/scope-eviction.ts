@@ -89,36 +89,28 @@ export const scopeEvictedGroupIds = (
   return [...present].filter((groupId) => !subscribed.has(groupId)).sort();
 };
 
-/** Fold `extra`'s rows into `base` by id, `base` winning an overlap. */
+/**
+ * Fold `extra`'s row list into `base` by id, `base` winning an overlap.
+ *
+ * A record is its entries (ADR 0007 decision 6): each one carries its own
+ * component set and versions, so rows merge by id and nothing else needs
+ * merging with them.
+ */
 export const mergeReplicaRecords = (
   extra: ReplicaRecord | null,
   base: ReplicaRecord,
 ): ReplicaRecord => {
   if (extra === null) return base;
-  const rows = new Map(base.entities.map((entity) => [entity.id, entity]));
-  for (const entity of extra.entities) {
-    if (!rows.has(entity.id)) rows.set(entity.id, entity);
+  const entries = new Map(base.entries.map((entry) => [entry.id, entry]));
+  for (const entry of extra.entries) {
+    if (!entries.has(entry.id)) entries.set(entry.id, entry);
   }
-  const merged = { ...base, entities: [...rows.values()] } as {
-    -readonly [K in keyof ReplicaRecord]: ReplicaRecord[K];
-  };
-  const componentVersions = { ...extra.componentVersions, ...base.componentVersions };
-  if (Object.keys(componentVersions).length > 0) merged.componentVersions = componentVersions;
-  return merged;
+  return { ...base, entries: [...entries.values()] };
 };
 
 /** Keep the rows the resident record no longer carries, preferring its current row. */
 export const withRetainedRows = (record: ReplicaRecord, durable: ReplicaRecord): ReplicaRecord => {
-  const current = new Set(record.entities.map((entity) => entity.id));
-  const retained = durable.entities.filter((entity) => !current.has(entity.id));
-  const componentVersions: Record<string, Readonly<Record<string, number>>> = {};
-  for (const [id, stamps] of Object.entries(durable.componentVersions)) {
-    if (!current.has(id)) componentVersions[id] = stamps;
-  }
-  Object.assign(componentVersions, record.componentVersions);
-  const merged = { ...record, entities: [...record.entities, ...retained] } as {
-    -readonly [K in keyof ReplicaRecord]: ReplicaRecord[K];
-  };
-  if (Object.keys(componentVersions).length > 0) merged.componentVersions = componentVersions;
-  return merged;
+  const current = new Set(record.entries.map((entry) => entry.id));
+  const retained = durable.entries.filter((entry) => !current.has(entry.id));
+  return { ...record, entries: [...record.entries, ...retained] };
 };

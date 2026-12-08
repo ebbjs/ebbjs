@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { makeHlc, type Entity, type FieldValue } from "@ebbjs/core";
 
-import { createRowIndex, entryOf } from "./row-index";
+import { carriedAfterWrite, createRowIndex, entryOf, isRemovable } from "./row-index";
 
 const leaf = (value: unknown, updateId = "u_1", ms = 1): FieldValue => ({
   value,
@@ -36,6 +36,55 @@ const membership = (groupId: string, entityId: string): FieldValue => ({
   value: { group_id: groupId, entity_id: entityId },
   update_id: "u_membership",
   hlc: makeHlc(1),
+});
+
+describe("row index: removability follows from shape", () => {
+  it("lets a map-shaped user component leave memory", () => {
+    expect(isRemovable("doc/content", map({ run_1: leaf("body") }))).toBe(true);
+  });
+
+  it("keeps an atomic leaf resident while the row is held", () => {
+    expect(isRemovable("doc/title", leaf("Hello"))).toBe(false);
+  });
+
+  it("keeps ebb/link resident although its value is a map", () => {
+    expect(isRemovable("ebb/link", link("author", "wrote", "user_1"))).toBe(false);
+  });
+
+  it("keeps any other map-shaped ebb component resident", () => {
+    expect(isRemovable("ebb/something", map({ key: leaf(true) }))).toBe(false);
+  });
+
+  it("lets a map nested under a user component leave with its component", () => {
+    expect(isRemovable("doc/structure", map({ outer: map({ inner: leaf(1) }) }))).toBe(true);
+  });
+
+  it("decides per row: one component name follows the value in hand", () => {
+    expect(isRemovable("doc/body", map({ run_1: leaf("body") }))).toBe(true);
+    expect(isRemovable("doc/body", leaf("body"))).toBe(false);
+  });
+
+  it("consults the ebb/ prefix before the shape: a map-shaped ebb value is not removable", () => {
+    // The order is the proof: this value passes the shape test, so only the
+    // prefix running first answers "not removable".
+    expect(isRemovable("ebb/map_shaped", map({ key: leaf(true) }))).toBe(false);
+  });
+
+  it("has entryOf keep exactly the non-removable values and still name every component", () => {
+    const fields = {
+      title: leaf("Hello"),
+      content: map({ run_1: leaf("body") }),
+      link: link("author", "wrote", "user_1"),
+    };
+    const entry = entryOf(row("e_1", "doc", fields));
+
+    expect(entry.fields).toEqual({ title: leaf("Hello"), link: link("author", "wrote", "user_1") });
+    expect(entry.components).toEqual(["doc/title", "doc/content", "ebb/link"]);
+    // The carried set names what the row bears; only the removable member's
+    // value is left to the value cache.
+    expect(isRemovable("doc/content", fields.content)).toBe(true);
+    expect(isRemovable("doc/title", fields.title)).toBe(false);
+  });
 });
 
 describe("row index: entryOf", () => {
@@ -85,6 +134,46 @@ describe("row index: entryOf", () => {
     expect(Object.keys(entry.fields)).toEqual(["title", "link", "membership"]);
     expect(entry.edges).toEqual([]);
     expect(entry.membership).toBeNull();
+  });
+});
+
+describe("row index: the carried set a write leaves", () => {
+  it("keeps a component the row cannot state for itself", () => {
+    // `body`'s value is out of memory, so the row has no field to derive it
+    // from and only the previous set can name it (ADR 0007 decision 7).
+    const written = row("doc_1", "doc", { title: leaf("Edited") });
+
+    expect(carriedAfterWrite(["doc/title", "doc/body"], written, [])).toEqual([
+      "doc/title",
+      "doc/body",
+    ]);
+  });
+
+  it("lets a drop clear a member, and appends a component the write states", () => {
+    const written = row("doc_1", "doc", { title: leaf("Edited"), notes: leaf("One") });
+
+    expect(carriedAfterWrite(["doc/title", "doc/body"], written, ["doc/body"])).toEqual([
+      "doc/title",
+      "doc/notes",
+    ]);
+  });
+
+  it("names a carried component against the row's model", () => {
+    // A component is `<model>/<field>`, so a renamed row renames its members
+    // rather than losing them.
+    const adopted = row("e_1", "page", { title: leaf("One") });
+
+    expect(carriedAfterWrite(["doc/title", "doc/body"], adopted, [])).toEqual([
+      "page/title",
+      "page/body",
+    ]);
+  });
+
+  it("names one member once when the row states what it already carried", () => {
+    const written = row("doc_1", "doc", { title: leaf("Edited") });
+
+    expect(carriedAfterWrite(["doc/title"], written, [])).toEqual(["doc/title"]);
+    expect(carriedAfterWrite([], written, [])).toEqual(["doc/title"]);
   });
 });
 

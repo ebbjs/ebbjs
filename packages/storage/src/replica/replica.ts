@@ -7,21 +7,28 @@ import {
   type Update,
 } from "@ebbjs/core";
 
-import {
-  applyUpdate,
-  RESIDENT_MAP_FIELDS,
-  withAdoptedMapFields,
-  withWireMapFields,
-} from "../internal/materialize";
+import { applyUpdate, RESIDENT_MAP_FIELDS, withAdoptedMapFields } from "../internal/materialize";
 import { componentsOf, touchedComponentSet } from "../internal/component-index";
-import { REPLICA_RECORD_FORMAT, isValidReplicaRecord } from "../internal/replica-record";
+import {
+  adoptReplicaRecord,
+  isValidReplicaRecord,
+  REPLICA_RECORD_FORMAT,
+  toWireReplicaRecord,
+} from "../internal/replica-record";
 import type { MembershipLink } from "../types/entity-store";
 import type { ReplicaRecord } from "../types/replica-store";
 
 import { changeDeltaOf } from "./change-delta";
 import { contentChanged } from "./content-changed";
 import { createLeaseTable, type LeaseKey, type LeaseTable, type Release } from "./leases";
-import { createRowIndex, entryOf, sourceRow, type RowEntry } from "./row-index";
+import {
+  carriedAfterWrite,
+  createRowIndex,
+  entryOf,
+  isRemovable,
+  sourceRow,
+  type RowEntry,
+} from "./row-index";
 import { jsonBytes } from "./size";
 import type {
   ChangeDelta,
@@ -83,12 +90,21 @@ interface PendingRead {
 /**
  * A durable base the overlay is composed over. It exists only while a row has
  * optimistic writes; every other row's base is its index entry plus the value
- * cache.
+ * cache. `components` is the base's carried set, which its row cannot state: a
+ * value out of memory is carried but absent (ADR 0007 decision 7).
  */
-interface BaseState {
+interface BaseState extends CarriedSet {
   readonly row: Entity | null;
-  readonly versions: Readonly<Record<string, number>>;
 }
+
+/** A row's carried set and the stamp each member was materialized at. */
+type CarriedSet = Pick<RowEntry, "components" | "versions">;
+
+/** A row that carries nothing: a fresh placeholder, or a base that emptied. */
+const NO_CARRIED: CarriedSet = { components: [], versions: {} };
+
+/** A write that stamps nothing. */
+const NO_WRITTEN: ReadonlySet<string> = new Set();
 
 const sameFields = (
   a: Readonly<Record<string, FieldValue>>,
@@ -338,11 +354,18 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     return row;
   };
 
-  /** Write the index entry for a settled base row, and replace its cached views. */
+  /**
+   * Write the index entry for a settled row, and replace its cached views.
+   * `carried` is the set the row carried before the write, which its own fields
+   * cannot state once a removable value is out of memory; `written` and
+   * `dropped` are how the write edited that set.
+   */
   const setIndexedRow = (
     id: string,
     row: Entity | null,
-    versions: Readonly<Record<string, number>>,
+    carried: CarriedSet,
+    written: ReadonlySet<string> = NO_WRITTEN,
+    dropped: readonly string[] = [],
   ): void => {
     if (row === null) {
       index.remove(id);
@@ -351,7 +374,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       values.delete(id);
       return;
     }
-    const entry = entryOf(row, versions);
+    const entry = { ...entryOf(row), ...carriedAfter(carried, row, written, dropped) };
     index.set(entry);
     const previous = entryRows.get(id);
     const data =
@@ -362,6 +385,33 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     const extra = extraFieldsOf(row, entry);
     if (Object.keys(extra).length === 0) values.delete(id);
     else values.set(id, extra);
+  };
+
+  /**
+   * Install one row list entry as it stands. A loaded entry is not recomputed
+   * from a row: it already states its carried components, so a removable value
+   * that is not resident stays carried with no value beside it (ADR 0007
+   * decision 7).
+   */
+  const installEntry = (entry: RowEntry): void => {
+    index.set(entry);
+    entryRows.set(entry.id, entityOfEntry(entry, { fields: entry.fields }));
+    composedRows.delete(entry.id);
+  };
+
+  /**
+   * A loaded entry keeps the stamps it persisted. A component the entry names
+   * without a stamp falls back to its declared version, exactly as a write
+   * that had never been stamped would.
+   */
+  const withDeclaredVersions = (entry: RowEntry): RowEntry => {
+    const unstamped = entry.components.filter(
+      (component) => entry.versions[component] === undefined,
+    );
+    if (unstamped.length === 0) return entry;
+    const versions: Record<string, number> = { ...entry.versions };
+    for (const component of unstamped) versions[component] = declaredVersion(component);
+    return { ...entry, versions };
   };
 
   /** Remove a row's base, overlay, and index traces without journaling. */
@@ -383,45 +433,75 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     if (base !== undefined) return base;
     const entry = index.get(id);
     if (entry === undefined) return null;
-    return { row: rowFromEntry(entry, values.get(id)), versions: entry.versions };
+    return {
+      row: rowFromEntry(entry, values.get(id)),
+      components: entry.components,
+      versions: entry.versions,
+    };
   };
 
-  const versionsForRow = (
-    previous: Readonly<Record<string, number>>,
-    row: Entity | null,
-    written?: ReadonlySet<string>,
-  ): Readonly<Record<string, number>> => {
-    if (row === null) return {};
-    const versions: Record<string, number> = {};
-    for (const component of componentsOf(row)) {
-      versions[component] =
-        written?.has(component) === true
-          ? declaredVersion(component)
-          : (previous[component] ?? declaredVersion(component));
+  /**
+   * The carried set and stamps a write leaves. The set comes from `carried`
+   * rather than from `row`, because a row states only the components whose
+   * value it holds (ADR 0007 decision 7). A written component is stamped at its
+   * declaration; every other member keeps the stamp it was materialized at,
+   * which is looked up by field since a model change renames a component.
+   */
+  const carriedAfter = (
+    carried: CarriedSet,
+    row: Entity,
+    written: ReadonlySet<string>,
+    dropped: readonly string[],
+  ): CarriedSet => {
+    const components = carriedAfterWrite(carried.components, row, dropped);
+    const stamps = new Map<string, number>();
+    for (const [component, version] of Object.entries(carried.versions)) {
+      stamps.set(componentField(component), version);
     }
-    return versions;
+    const versions: Record<string, number> = {};
+    for (const component of components) {
+      versions[component] = written.has(component)
+        ? declaredVersion(component)
+        : (stamps.get(componentField(component)) ?? declaredVersion(component));
+    }
+    return { components, versions };
   };
 
-  const updateComponent = (update: Update): string | null =>
-    isComponentUpdate(update) && update.method !== "drop" ? update.component : null;
-
-  const versionsForUpdate = (
-    previous: Readonly<Record<string, number>>,
+  /**
+   * A base after a write: its carried set follows the row, and empties with it.
+   */
+  const baseAfter = (
+    carried: CarriedSet,
     row: Entity | null,
-    update: Update,
-  ): Readonly<Record<string, number>> => {
-    const component = updateComponent(update);
-    return versionsForRow(previous, row, component === null ? undefined : new Set([component]));
-  };
+    written: ReadonlySet<string>,
+    dropped: readonly string[],
+  ): BaseState =>
+    row === null
+      ? { row: null, ...NO_CARRIED }
+      : { row, ...carriedAfter(carried, row, written, dropped) };
 
-  /** The component an update stamps at its declaration, if it writes a value. */
+  /** The components an update sequence stamps at their declaration. */
   const writtenComponents = (updates: readonly Update[]): ReadonlySet<string> => {
     const written = new Set<string>();
     for (const update of updates) {
-      const component = updateComponent(update);
-      if (component !== null) written.add(component);
+      if (isComponentUpdate(update) && update.method !== "drop") written.add(update.component);
     }
     return written;
+  };
+
+  /**
+   * The components a write sequence drops: a `drop` no later write in the same
+   * sequence restores. Only a drop takes a member out of the carried set, so
+   * this is what a write may remove.
+   */
+  const droppedComponents = (updates: readonly Update[]): readonly string[] => {
+    const dropped = new Set<string>();
+    for (const update of updates) {
+      if (!isComponentUpdate(update)) continue;
+      if (update.method === "drop") dropped.add(update.component);
+      else dropped.delete(update.component);
+    }
+    return [...dropped];
   };
 
   /** Fold the value cache into a base row that holds only durable values. */
@@ -445,15 +525,11 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     const overlaid = overlaidBase.get(id);
     if (overlaid === undefined) return;
     const writes = overlay.get(id) ?? [];
+    const updates = writes.map((write) => write.update);
     const row = composeRow(id, overlaid.row);
-    const versions = versionsForRow(
-      overlaid.versions,
-      row,
-      writes.length === 0 ? undefined : writtenComponents(writes.map((write) => write.update)),
-    );
     if (writes.length === 0) overlaidBase.delete(id);
     if (row === null) removeRow(id);
-    else setIndexedRow(id, row, versions);
+    else setIndexedRow(id, row, overlaid, writtenComponents(updates), droppedComponents(updates));
   };
 
   const capture = (id: string): Snapshot => ({
@@ -496,8 +572,10 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     const overlaid = overlaidBase.get(id);
     if (overlaid !== undefined) {
       const next = applyUpdate(overlaid.row, update, gsn, hlc, RESIDENT_MAP_FIELDS);
-      const versions = versionsForUpdate(overlaid.versions, next, update);
-      overlaidBase.set(id, { row: next, versions });
+      overlaidBase.set(
+        id,
+        baseAfter(overlaid, next, writtenComponents([update]), droppedComponents([update])),
+      );
       storeOwned.delete(id);
       return;
     }
@@ -520,7 +598,13 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     // A write moves the row into the log's own materialized base: its values
     // are the replica's data now, so no lease expiry may take them away.
     storeOwned.delete(id);
-    setIndexedRow(id, next, versionsForUpdate(entry?.versions ?? {}, next, update));
+    setIndexedRow(
+      id,
+      next,
+      entry ?? NO_CARRIED,
+      writtenComponents([update]),
+      droppedComponents([update]),
+    );
   };
 
   /**
@@ -669,7 +753,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       rememberView(before, id);
       touched.add(id);
       if (!overlaidBase.has(id)) {
-        overlaidBase.set(id, baseStateOf(id) ?? { row: null, versions: {} });
+        overlaidBase.set(id, baseStateOf(id) ?? { row: null, ...NO_CARRIED });
       }
       const write: OptimisticWrite = { actionId: action.id, update, hlc: action.hlc };
       const writes = overlay.get(id);
@@ -737,16 +821,14 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     });
     journal.length = 0;
     journalStart = 0;
-    for (const entity of record.entities) {
-      // The record is a snapshot of the materialized view, so its rows are
-      // adopted whole and become the replica's own data again.
-      const row = withAdoptedMapFields(entity);
-      const versions: Record<string, number> = {};
-      for (const component of componentsOf(row)) {
-        versions[component] =
-          record.componentVersions[row.id]?.[component] ?? declaredVersion(component);
-      }
-      setIndexedRow(row.id, row, versions);
+    // A record crosses into the replica as plain data, so its large map fields
+    // are adopted back into the resident containers the merge path expects.
+    // The stores adopt at their own boundary; adopting twice is idempotent
+    // (`adoptMapFields` returns an unchanged field), and doing it here too
+    // keeps `load` safe for a record that arrives with no store in between:
+    // the feed baseline of #986, or a `JSON.parse`d saved record.
+    for (const entry of adoptReplicaRecord(record).entries) {
+      installEntry(withDeclaredVersions(entry));
     }
     // A load replaces the journal wholesale. When it advances the revision,
     // that jump is the signal; when it does not (a restore of the same
@@ -767,27 +849,31 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     // not advance past it or hydrate would replay the tail only after the base.
     const position =
       oldest === Number.POSITIVE_INFINITY ? lastPosition : Math.min(lastPosition, oldest - 1);
-    const persisted: Entity[] = [];
-    const versions: Record<string, Record<string, number>> = {};
+    const entries: RowEntry[] = [];
     for (const entry of index.entries()) {
       const base = overlaidBase.get(entry.id);
-      const row = base === undefined ? viewOf(entry.id) : base.row;
-      if (row === null) continue;
-      persisted.push(withWireMapFields(row));
-      const stamped = base === undefined ? entry.versions : base.versions;
-      const shape: Record<string, number> = {};
-      for (const component of componentsOf(row)) {
-        shape[component] = stamped[component] ?? declaredVersion(component);
+      if (base === undefined) {
+        entries.push(entry);
+        continue;
       }
-      if (Object.keys(shape).length > 0) versions[row.id] = shape;
+      // A row with pending optimistic writes is persisted from its durable
+      // base and that base's versions, never from the composed view: an
+      // unconfirmed write must not come back as confirmed after a reload. Its
+      // carried set comes from the base too, since a base row cannot state a
+      // component whose value is out of memory.
+      if (base.row === null) continue;
+      entries.push({
+        ...entryOf(base.row, base.versions),
+        components: base.components,
+        versions: base.versions,
+      });
     }
-    return {
-      format: REPLICA_RECORD_FORMAT,
-      position,
-      revision,
-      entities: persisted,
-      componentVersions: versions,
-    };
+    // The row list is the whole record. A value the entry does not hold — a
+    // body, or any other component ADR 0007 makes removable — is not persisted:
+    // the row store has it, and the log replays what it does not (#977).
+    // Flattening at the record boundary is what keeps the payload plain data
+    // when an entry holds an `ebb/*` map container past the flip point.
+    return toWireReplicaRecord({ format: REPLICA_RECORD_FORMAT, position, revision, entries });
   };
 
   const stats = (): ReplicaStats => {
@@ -894,13 +980,17 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     if (!storeOwned.get(id)?.has(key.component)) return;
     // An overlaid row's base is held apart from the value cache; expiring it
     // would need a base edit that the next derive turns back into an index
-    // change. Leave it resident until the overlay clears (#975 owns the rule).
+    // change. Leave it resident until the overlay clears.
     if (overlaidBase.has(id)) return;
     const field = componentField(key.component);
-    // A leaf is always resident in its entry, so no claim can take it away.
-    if (entry.fields[field] !== undefined) return;
     const extra = values.get(id);
-    if (extra === undefined || extra[field] === undefined) return;
+    if (extra === undefined) return;
+    const value = extra[field];
+    if (value === undefined) return;
+    // ADR 0007: a value only leaves memory when its shape is one no filter or
+    // sort reads. A leaf is what both read, and an `ebb/*` value carries the
+    // index's adjacency, so neither can be dropped from under the entry.
+    if (!isRemovable(key.component, value)) return;
 
     const { [field]: _dropped, ...remaining } = extra;
     if (Object.keys(remaining).length === 0) values.delete(id);
@@ -963,12 +1053,13 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       deleted_hlc: adopted.deleted_hlc,
       last_gsn: Math.max(previous?.last_gsn ?? 0, adopted.last_gsn),
     };
-    const versions = versionsForRow(base?.versions ?? {}, row);
+    // The adopted row fills in what it brings; it does not drop a component the
+    // row already carried, whose value may simply not be in memory.
     if (overlaidBase.has(id)) {
-      overlaidBase.set(id, { row, versions });
+      overlaidBase.set(id, baseAfter(base ?? NO_CARRIED, row, NO_WRITTEN, []));
       deriveIndex(id);
     } else {
-      setIndexedRow(id, row, versions);
+      setIndexedRow(id, row, base ?? NO_CARRIED);
     }
     ownFromStore(id, componentsOf(row));
     replayBufferedWrites(id);

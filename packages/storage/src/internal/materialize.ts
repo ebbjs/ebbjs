@@ -9,7 +9,7 @@ import {
   updateModel as baseUpdateModel,
 } from "@ebbjs/core";
 
-import { adoptMapFields, mergeResidentFieldValue, toWireMapFields } from "./map-field";
+import { adoptMapFields, mergeResidentFieldValue } from "./map-field";
 
 /**
  * Shared materialization helpers used by every EntityStore implementation.
@@ -99,13 +99,6 @@ const withTransformedFields = (
  */
 export const withAdoptedMapFields = (entity: Entity): Entity =>
   withTransformedFields(entity, adoptMapFields);
-
-/**
- * Flatten a row's resident map fields to the wire shape before it crosses the
- * record boundary. Returns the same row when it holds no containers.
- */
-export const withWireMapFields = (entity: Entity): Entity =>
-  withTransformedFields(entity, toWireMapFields);
 
 /**
  * The model a component write supplies a row it reaches before the row's
