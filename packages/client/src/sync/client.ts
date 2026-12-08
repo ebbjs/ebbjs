@@ -97,6 +97,12 @@ import { createFlushScheduler, type FlushScheduler } from "./flush-scheduler";
 import { createOutboxObserver, type OutboxObserver } from "./outbox-observer";
 import { createClientStatus, type ClientStatus, type ClientStatusController } from "./status";
 import { defaultPlatform, type Platform } from "./platform";
+import {
+  applyLifecycleEvent,
+  type AppLifecycle,
+  type LifecycleActions,
+  type WakeOptions,
+} from "./lifecycle";
 import { createQueryResults, type QueryResults } from "./query-results";
 import {
   evictableRowIds,
@@ -203,10 +209,18 @@ const DEFAULT_REPLICA_SAVE_INTERVAL_MS = 5_000;
 type DrainOutcome =
   | { readonly kind: "no-stream" }
   | { readonly kind: "cancelled" }
+  | { readonly kind: "parked" }
   | { readonly kind: "ended"; readonly reason: string }
   | { readonly kind: "error"; readonly reason: string };
 
 const NO_STREAM: DrainOutcome = { kind: "no-stream" };
+
+/**
+ * The lifecycle closed the stream under a running drain (#983). Not a failure:
+ * no attempt is counted and no timer armed, because the host told us its timers
+ * may not run — the wake is what re-enters the loop.
+ */
+const PARKED: DrainOutcome = { kind: "parked" };
 
 /** What the last replica hydration read and how long it took (#499). */
 export interface ReplicaLoadReport {
@@ -389,6 +403,27 @@ export class SyncClient<
   /** Latest per-group cursors, refreshed by `catchUp` and SSE receipt. */
   private groupCursors: Map<string, number> = new Map();
   /**
+   * The app lifecycle source the host supplied (#983), and its unsubscribe.
+   * Absent means a host that never suspends, which is the path every client
+   * took before the seam: no listener, no timers, no transitions.
+   */
+  private readonly lifecycle: AppLifecycle | undefined;
+  private unsubscribeLifecycle: (() => void) | null = null;
+  /**
+   * Whether a lifecycle event parked the connection: set when the event
+   * arrives, cleared when a wake arrives, and read after a park's awaits to
+   * decide whether the park still applies.
+   */
+  private lifecycleSuspended = false;
+  /**
+   * Set while a wake re-runs the reconnect path. The loop's stream is already
+   * gone, so the wake returns it to the top of its loop instead of the client
+   * opening a second one alongside it.
+   */
+  private lifecycleWaking = false;
+  /** Resolver a parked subscription loop waits on until a wake arrives. */
+  private lifecycleWakeResolve: (() => void) | null = null;
+  /**
    * Deterministic content hash of the composed schema. Computed
    * once at construction and advertised as `schema_hash` on every
    * handshake. `undefined` when no schema was configured.
@@ -532,6 +567,7 @@ export class SyncClient<
     this.streamFactory =
       opts.stream ??
       createSseStreamFactory({ serverUrl: this.serverUrl, fetchImpl: this.fetchImpl });
+    this.lifecycle = opts.lifecycle;
     this.reconnectInitialMs = opts.reconnectInitialMs ?? DEFAULT_RECONNECT_INITIAL_MS;
     this.reconnectMaxMs = opts.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
     this.replicaSaveEvery = opts.replicaSaveEvery ?? DEFAULT_REPLICA_SAVE_EVERY;
@@ -644,6 +680,11 @@ export class SyncClient<
       now: this.platform.now,
     });
     this.status = this.statusController.status;
+    if (this.lifecycle !== undefined) {
+      this.unsubscribeLifecycle = this.lifecycle.subscribe((event) => {
+        void applyLifecycleEvent(event, this.lifecycleActions()).catch(logLifecycleError);
+      });
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -775,6 +816,7 @@ export class SyncClient<
       onEvent: callback,
       cancelled: false,
       stream: null,
+      looping: false,
       fromGsn,
     };
     this.activeSub = sub;
@@ -1692,21 +1734,20 @@ export class SyncClient<
    * request this method leaves on the wire.
    */
   close(): void {
+    // The host's source outlives the client only if it keeps the listener.
+    this.unsubscribeLifecycle?.();
+    this.unsubscribeLifecycle = null;
     // Stop timers and in-flight retries first: no flush should start while
     // the rest of the client is tearing down.
     this.flushScheduler.stop();
     this.clearReplicaSaveTimer();
     if (this.replicaHydrated && this.replicaActionsSinceSave > 0) this.requestReplicaSave();
-    if (this.reconnectTimer) {
-      this.platform.timers.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-      const resolve = this.reconnectTimerResolve;
-      this.reconnectTimerResolve = null;
-      if (resolve) resolve();
-    }
+    this.clearReconnectTimer();
     if (this.activeSub) {
       this.cancelSubscription(this.activeSub);
     }
+    // A parked loop is waiting on a wake that is never coming.
+    this.resolveLifecycleWake();
     // Abort last, so `sub.cancelled` is already set: the reconnect loop's catch
     // then returns instead of arming a reconnect against a torn-down client.
     this.abortController.abort();
@@ -1792,6 +1833,20 @@ export class SyncClient<
   // -------------------------------------------------------------------------
 
   private async runSubscriptionLoop(sub: ActiveSubscription): Promise<void> {
+    // One loop per subscription, ever. A park and a wake only ever release
+    // the wait an existing loop is on (`parkForLifecycle`, `wakeFromLifecycle`),
+    // so this makes the count a fact rather than an argument about which
+    // interleavings a wake can land in.
+    if (sub.looping) return;
+    sub.looping = true;
+    try {
+      await this.drainUntilCancelled(sub);
+    } finally {
+      sub.looping = false;
+    }
+  }
+
+  private async drainUntilCancelled(sub: ActiveSubscription): Promise<void> {
     // The first connect follows the caller's handshake (or none); every
     // iteration after it is a reconnect, where the membership may have moved
     // while the stream was gone.
@@ -1801,6 +1856,23 @@ export class SyncClient<
       reconnect = true;
       if (sub.cancelled || outcome.kind === "cancelled") return;
       if (outcome.kind === "no-stream") return;
+      // A lifecycle park (or the offline event that precedes a wake) spends no
+      // attempt and arms no timer: the host has told us its timers may not
+      // run, so the wait is the wake's, not the backoff's. The second half of
+      // the condition is a park that landed while this drain was returning:
+      // its `finally` already closed the stream, so nothing else would stop
+      // the loop from arming a backoff under the suspension.
+      if (outcome.kind === "parked" || this.lifecycleSuspended) {
+        await this.waitForLifecycleWake();
+        continue;
+      }
+      // A wake that found the drain already gone runs the reconnect path in
+      // place rather than opening a second stream beside this loop.
+      if (this.lifecycleWaking) {
+        this.lifecycleWaking = false;
+        reconnect = true;
+        continue;
+      }
       // Hand off to the backoff state machine. The loop only re-enters
       // after `scheduleReconnect`'s timer fires (or never, if we've
       // exceeded the attempt cap). This prevents the previous bug where
@@ -1815,8 +1887,17 @@ export class SyncClient<
         return;
       }
       // Wait for the timer (resolved by the setTimeout callback, or
-      // rejected by `cancelSubscription` clearing the timer).
+      // woken by `cancelSubscription` clearing the timer).
       await this.waitForReconnectTimer();
+      // A lifecycle event clears the timer instead of firing it, so the wait
+      // above can end with the app parked: the suspension is the wait now.
+      if (this.lifecycleSuspended) await this.waitForLifecycleWake();
+      // A park that landed between the drain and the arm above would otherwise
+      // leave this timer armed under it. Clearing it unconditionally keeps the
+      // invariant local to the wait: whoever armed the timer ends it here, on
+      // every path out, so a suspended process is never holding the host's
+      // keep-alive.
+      this.clearReconnectTimer();
     }
   }
 
@@ -1832,6 +1913,11 @@ export class SyncClient<
     sub: ActiveSubscription,
     reconnect: boolean,
   ): Promise<DrainOutcome> {
+    // A wake that arrived while nothing was draining runs the rebase phase
+    // with the membership refresh, even if no stream had been up before: the
+    // app may have been suspended for long enough that its groups moved.
+    const refreshMembership = reconnect || (this.lifecycleWaking && this.handshakeRan);
+    this.lifecycleWaking = false;
     try {
       // The rebase phase gates the wire so a pending Action cannot post
       // before it has been swept against the missed window (#309). The
@@ -1848,7 +1934,7 @@ export class SyncClient<
         // reconciled here: the handshake is the authoritative group set, and
         // a gained group has to be in `sub.groupIds` before the rebase phase
         // seeds and drains it.
-        if (reconnect && this.handshakeRan) {
+        if (refreshMembership && this.handshakeRan) {
           await this.refreshMembership();
           if (sub.cancelled) return { kind: "cancelled" };
         }
@@ -1860,6 +1946,9 @@ export class SyncClient<
         this.preSyncCaptures.delete(catchUpId);
       }
       if (sub.cancelled) return { kind: "cancelled" };
+      // Mid-catch-up park: keep the wire closed; the wake re-runs this
+      // checkpoint from the top rather than posting into a lost network.
+      if (this.lifecycleSuspended) return PARKED;
       // A missed window can carry a membership row whose entity content
       // lives in another group's history, so reconcile before going live.
       void this.backfill();
@@ -1878,6 +1967,8 @@ export class SyncClient<
       if (stream === null) return NO_STREAM;
       sub.stream = stream;
       this.stateMachine.transition("live");
+      // The wake this connect was serving has now done its work.
+      this.lifecycleWaking = false;
 
       // Reset backoff only after we've successfully received at least
       // one event from the server — opening the stream object is not
@@ -1889,17 +1980,21 @@ export class SyncClient<
       let sawEvent = false;
       for await (const event of stream.events()) {
         if (sub.cancelled) break;
+        // A park closed the stream from outside the iterator; nothing that is
+        // still arriving belongs to this connection.
+        if (this.lifecycleSuspended) break;
         if (!sawEvent) {
           this.reconnectAttempt = 0;
           sawEvent = true;
         }
         await this.handleSSEEvent(event, sub);
       }
+      if (this.lifecycleSuspended) return PARKED;
       return sub.cancelled
         ? { kind: "cancelled" }
         : { kind: "ended", reason: "stream closed by server" };
     } catch (err) {
-      return { kind: "error", reason: errorMessage(err) };
+      return this.lifecycleSuspended ? PARKED : { kind: "error", reason: errorMessage(err) };
     } finally {
       this.closeStream(sub);
     }
@@ -1909,11 +2004,152 @@ export class SyncClient<
    * Wait for the pending reconnect timer (if any) to fire or be cleared.
    * Resolves immediately if no timer is pending.
    */
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer === null) return;
+    this.platform.timers.clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+  }
+
+  /** Release a loop parked in the backoff wait, so it re-reads its inputs. */
+  private resolveReconnectWait(): boolean {
+    const resolve = this.reconnectTimerResolve;
+    if (resolve === null) return false;
+    this.reconnectTimerResolve = null;
+    resolve();
+    return true;
+  }
+
   private waitForReconnectTimer(): Promise<void> {
     if (!this.reconnectTimer) return Promise.resolve();
     return new Promise<void>((resolve) => {
       this.reconnectTimerResolve = resolve;
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // App lifecycle (#983)
+  // -------------------------------------------------------------------------
+
+  /**
+   * The client behind {@link applyLifecycleEvent}: the scheduler's immediate
+   * flush, the awaited replica save, the park, and the wake. Nothing here
+   * reads the host, so the mapping stays a pure function of the event.
+   */
+  private lifecycleActions(): LifecycleActions {
+    return {
+      park: () => this.recordLifecyclePark(),
+      // Through the scheduler, not the outbox: `flushNow` bypasses the
+      // debounce but still settles the `write()` callers already queued on it.
+      flush: () => this.flushScheduler.flushNow(),
+      persist: () => this.persistReplica(),
+      stillParked: () => this.lifecycleSuspended,
+      sleep: () => this.parkForLifecycle(),
+      wake: (options) => this.wakeFromLifecycle(options),
+    };
+  }
+
+  /**
+   * Record that the host reports the app as away, as the event arrives.
+   *
+   * Only the intent: the gate is held and the loop parked once the flush and
+   * the save have run, so a host that freezes the process the moment its
+   * listener returns still gets its writes. A wake clears the intent without
+   * an await in between, which is why it can never be lost behind them.
+   */
+  private recordLifecyclePark(): void {
+    this.lifecycleSuspended = true;
+  }
+
+  /**
+   * Stop the live stream and hold the wire until the app runs again.
+   *
+   * Closing the stream is not a failure, so nothing here counts an attempt or
+   * arms a timer: a suspended process may never run one. The flush gate stays
+   * closed for `offline` as well as `suspend`, because a process with no
+   * network has nowhere to post to and a retry it cannot run would only make
+   * the outbox look stuck.
+   */
+  private parkForLifecycle(): void {
+    this.lifecycleSuspended = true;
+    this.flushScheduler.hold();
+    const sub = this.activeSub;
+    // No subscription, nothing to park: a client that never subscribed still
+    // saves its replica on suspend, which the caller has already done.
+    if (sub === null || sub.cancelled) return;
+    this.stateMachine.transition("reconnecting");
+    // Unconditional: this park only runs while the intent it was recorded
+    // with is still set (`stillParked`), so there is no wake's stream to
+    // spare — a client that came back and went away again closes what the
+    // wake opened.
+    this.closeStream(sub);
+    // Unconditional, because a park can land while the loop waits on its
+    // reconnect timer — the stream is already closed then, and leaving the
+    // timer armed would keep the suspension spending the host's keep-alive and
+    // the timer firing into a loop nobody is waiting for.
+    this.clearReconnectTimer();
+    this.resolveReconnectWait();
+    this.resolveLifecycleWake();
+  }
+
+  /**
+   * Run the reconnect path again, from the computed resume cursor.
+   *
+   * The loop is re-entered rather than re-implemented: the wake only chooses
+   * which door it comes back through — a parked loop, a drain that was already
+   * gone, or a subscription that has never run — and the rebase phase, its
+   * handshake refresh, its catch-up and its conflict sweep are the same code
+   * a transport failure runs. Choosing the loop that already exists is what
+   * keeps it to one: a drain returns to the top of the loop it is inside, a
+   * parked or backing-off loop is released from the wait it is on, and only a
+   * subscription with no loop at all gets one started here.
+   *
+   * That is also why a suspension spends none of the attempt budget:
+   * `reconnectAttempt` is reset by a received event, so a client that was live
+   * before the suspension keeps its full budget after it.
+   */
+  private wakeFromLifecycle(options: WakeOptions): void {
+    const sub = this.activeSub;
+    if (sub === null || sub.cancelled) {
+      // Nothing to wake: the caller unsubscribed while the app was away, or a
+      // host that never subscribed reported a transition the client never
+      // acted on. Neither is a reason to run a catch-up.
+      if (this.lifecycleSuspended) {
+        this.lifecycleSuspended = false;
+        this.flushScheduler.release();
+      }
+      return;
+    }
+    // Recorded before anything below can return, so a park that is still
+    // waiting on its flush and save re-reads it and stands down.
+    this.lifecycleSuspended = false;
+    if (this.stateMachine.state !== "live") this.stateMachine.transition("connecting");
+    this.lifecycleWaking = options.handshake;
+    // A wake owns the loop's next wait: a backoff timer left armed would fire
+    // into the connection this wake is about to reopen.
+    this.clearReconnectTimer();
+    // The wake releases the loop that already exists rather than starting one
+    // beside it: a parked loop and a loop waiting out the backoff each have a
+    // wait to resolve, and the released loop re-reads `lifecycleWaking` and
+    // reconnects in place. Only a subscription with no loop at all — a wake
+    // after a `null` stream, or after the attempt cap — starts one here.
+    if (this.resolveLifecycleWake()) return;
+    if (this.resolveReconnectWait()) return;
+    if (sub.looping) return;
+    void this.runSubscriptionLoop(sub);
+  }
+
+  private waitForLifecycleWake(): Promise<void> {
+    return new Promise<void>((resolve) => {
+      this.lifecycleWakeResolve = resolve;
+    });
+  }
+
+  private resolveLifecycleWake(): boolean {
+    const resolve = this.lifecycleWakeResolve;
+    if (resolve === null) return false;
+    this.lifecycleWakeResolve = null;
+    resolve();
+    return true;
   }
 
   /**
@@ -2150,15 +2386,10 @@ export class SyncClient<
     this.closeStream(sub);
     if (sub !== this.activeSub) return;
     this.activeSub = null;
-    if (this.reconnectTimer) {
-      this.platform.timers.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-      // Wake up `runSubscriptionLoop` so it observes `sub.cancelled`
-      // and exits, instead of waiting on a dead timer.
-      const resolve = this.reconnectTimerResolve;
-      this.reconnectTimerResolve = null;
-      if (resolve) resolve();
-    }
+    this.clearReconnectTimer();
+    this.resolveReconnectWait();
+    // Wake a parked loop so it observes `sub.cancelled` and exits.
+    this.resolveLifecycleWake();
     if (preserveSession) return;
     // A plain unsubscribe ends the connection lifecycle: no catch-up is
     // coming, so pending writes may flush again.
@@ -2554,8 +2785,22 @@ interface ActiveSubscription {
   onEvent: (event: SSEEvent) => void;
   cancelled: boolean;
   stream: LiveStream | null;
+  /**
+   * Whether {@link SyncClient.runSubscriptionLoop} is running for this
+   * subscription. A lifecycle park closes the stream from outside, and the
+   * loop only returns to the top of its while on a drain outcome — so a park
+   * that leaves no drain running waits on the wake, and a wake may only start
+   * a loop when this is false.
+   */
+  looping: boolean;
   fromGsn: number;
 }
+
+/** A lifecycle listener's failure is the host's to see, not the client's to throw. */
+const logLifecycleError = (err: unknown): void => {
+  // eslint-disable-next-line no-console
+  console.error("[SyncClient] lifecycle listener threw:", err);
+};
 
 const toGroupInfo = (raw: HandshakeResponse["groups"][number]): GroupInfo => ({
   id: raw.id,
