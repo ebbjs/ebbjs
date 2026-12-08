@@ -1,4 +1,4 @@
-import type { FieldValue } from "@ebbjs/core";
+import { fieldComponent, type FieldValue } from "@ebbjs/core";
 import type { RowEntry } from "../replica/row-index";
 import type { ReplicaRecord } from "../types/replica-store";
 import { adoptMapFields, toWireMapFields } from "./map-field";
@@ -61,6 +61,15 @@ const isFieldRecord = (value: unknown): value is Readonly<Record<string, FieldVa
  * carried component names and their versions, edges, membership, and the
  * always-resident field values. A key the entry does not need is ignored; a
  * key it needs in the wrong shape rejects the whole record.
+ *
+ * The cross-field rules `entryOf` keeps are checked too, because a record can
+ * arrive from outside this build (#986 mirrors one across an instance
+ * boundary): `deleted` and `deletedHlc` are the same fact, a tombstoned row
+ * names no edges and no membership, and every value in `fields` is a component
+ * the entry carries — otherwise a row would report holding a value it does not
+ * bear, and `toRecord` would silently drop it. A component with no stamp is not
+ * rejected: `load` stamps it at its declared version, which is what a record
+ * written before that component was declared means.
  */
 const isEntryShape = (value: unknown): value is RowEntry => {
   if (!isPlainObject(value)) return false;
@@ -73,7 +82,17 @@ const isEntryShape = (value: unknown): value is RowEntry => {
   if (!isVersionRecord(value.versions)) return false;
   if (!Array.isArray(value.edges) || !value.edges.every(isEdge)) return false;
   if (!isMembership(value.membership)) return false;
-  return isFieldRecord(value.fields);
+  if (!isFieldRecord(value.fields)) return false;
+
+  // `deleted` and `deletedHlc` are the same fact, and `entryOf` derives the
+  // latter from the row; a record that disagrees with itself is not readable.
+  if (value.deleted !== (value.deletedHlc !== null)) return false;
+  const components = new Set(value.components);
+  if (components.size !== value.components.length) return false;
+  if (value.deleted && (value.edges.length > 0 || value.membership !== null)) return false;
+  // A field key is a component's own field, named against the row's model.
+  const model: string = value.model;
+  return Object.keys(value.fields).every((field) => components.has(fieldComponent(model, field)));
 };
 
 /**

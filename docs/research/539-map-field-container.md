@@ -40,12 +40,12 @@ boundaries call explicit helpers.
 
 ## Boundaries
 
-| boundary              | call                                                       | frequency           |
-| --------------------- | ---------------------------------------------------------- | ------------------- |
-| patch merge           | `mergeResidentFieldValue` copies the touched shard(s) only | per keystroke       |
-| put / `load` / `open` | `adoptMapFields` adopts a plain map at or above 500 keys   | per install         |
-| `toRecord`            | `withWireMapFields` flattens containers to the wire shape  | per snapshot        |
-| consumer read         | the lazy `map` getter materializes the flat record once    | per changed version |
+| boundary              | call                                                        | frequency           |
+| --------------------- | ----------------------------------------------------------- | ------------------- |
+| patch merge           | `mergeResidentFieldValue` copies the touched shard(s) only  | per keystroke       |
+| put / `load` / `open` | `adoptMapFields` adopts a plain map at or above 500 keys    | per install         |
+| `toRecord`            | `toWireReplicaRecord` flattens containers to the wire shape | per snapshot        |
+| consumer read         | the lazy `map` getter materializes the flat record once     | per changed version |
 
 Adoption is opt-in: `applyUpdate` / `mergeFields` keep the plain wire shape by
 default, and the replica passes `RESIDENT_MAP_FIELDS`. The legacy in-memory and

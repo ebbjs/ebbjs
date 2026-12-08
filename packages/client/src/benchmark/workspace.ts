@@ -30,10 +30,10 @@ import {
   type FieldValue,
 } from "@ebbjs/core";
 import { REPLICA_RECORD_FORMAT } from "@ebbjs/storage/replica";
+import type { RowEntry } from "@ebbjs/storage/replica";
 import type { ReplicaRecord } from "@ebbjs/storage/types";
 
-/** One element of a record's row list. */
-export type RowEntry = ReplicaRecord["entries"][number];
+export type { RowEntry };
 
 /** The model whose rows only the store carries: a read installs them under a lease. */
 export const BODY_TYPE = "page_content";

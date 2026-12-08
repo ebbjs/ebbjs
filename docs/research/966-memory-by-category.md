@@ -28,12 +28,14 @@ and `933-*`/`957` history for residency.
 - **[measured] The full-row snapshot `toRecord()` writes is 9.1 MB**, 1.2 MB more than the rows
   and values it persists, because it also writes a version stamp per component. #977 replaces it
   with a row list.
-  **[outcome, #977]** The row list writes 12.6 MB for the same 20,101 rows: written in this
-  note's full-row shape those rows cost 9.1 MB, and the extra 3.5 MB is the edges (1.6 MB),
-  component names (0.7 MB), version stamps (0.8 MB) and membership pairs (0.4 MB) the row list
-  states instead of rebuilding on load. The gain is elsewhere: #966's record omitted the body
-  rows entirely, so it could not restore them, and a body value is now absent from the record by
-  shape. On the benchmark fixture the 100 body entries cost 25 KB against 3.1 MB held whole.
+  **[outcome, #977]** The row list writes 12.6 MB for the same 20,101 rows. Written in this
+  note's full-row shape those rows cost 9.1 MB, so the delta is +3.5 MB, and it decomposes
+  exactly: +1.6 MB of edges, +0.7 MB of component names, +0.4 MB of membership pairs, and the
+  record-level version map this note wrote (1.0 MB) replaced by per-entry stamps (0.8 MB), so
+  −0.2 MB there. Those are the facts the row list states instead of rebuilding from rows on
+  load. The gain is elsewhere: #966's record omitted the body rows entirely, so it could not
+  restore them, and a body value is now absent from the record by shape. On the benchmark
+  fixture the 100 body entries cost 25 KB against 3.1 MB held whole.
 - **[measured] The same run's heap account is 31.9 MB** (17.4 MB rows, 14.5 MB replica
   structures of which 13.6 MB is indices). JSON bytes are not heap bytes: the retained heap is
   ~2.7× the JSON account, and the account is a comparator, not an allowance.
@@ -141,9 +143,12 @@ this one (ADR [`0003`](../adr/0003-one-writer-per-local-store.md)).
   values, because `toRecord()` writes a version stamp for every component of every row. #977
   replaces the full-row snapshot with a row list.
   **[outcome, #977]** The row list is 12.6 MB rather than 9.1 MB, for the reason above: it
-  writes what this note's record rebuilt on load. Its bytes are the row envelopes (2.2 MB), the
-  entry fields (5.5 MB, unchanged), and 3.5 MB of edges, component names, versions and
-  membership. The figure is not the slice's target; "a body is not in the snapshot" is.
+  writes what this note's record rebuilt on load. Its serialized bytes are row envelopes
+  2.2 MB, entry fields 5.8 MB, version stamps 0.8 MB, and 2.9 MB of edges (1.6 MB), component
+  names (0.7 MB) and membership pairs (0.4 MB). The envelopes are the same rows this note
+  counted, but not the same number: this note's 2.2 MB is its row-envelope figure, and the
+  entries that now carry edges and component names serialize a little larger. The figure is not
+  the slice's target; "a body is not in the snapshot" is.
 - **The journal and overlay are small at their working sizes.** A 1,024-entry journal is 0.1 MB
   and 100 unconfirmed writes are 0.1 MB, so neither is a reason to change the default journal
   capacity or to trim optimistic writes early. A larger optimistic burst scales linearly at

@@ -20,18 +20,18 @@
  * store read hands over a whole row, so a component's name and its value arrive
  * together, and the state this file drives it into — named in the carried set,
  * value not in memory — is reached from below, by letting the grace period drop
- * the value. #977's row-list load is what would name a component from the
- * record alone; nothing here needs it to hold.
+ * the value. #977's row-list load is also able to name a component from the
+ * record alone (a `components` member with no `fields` entry), which is the
+ * shape a non-writer mirrors (#986); nothing here needs it to hold.
  *
  * The body is declared `e.map(...)`, so it is map-shaped and therefore a value
  * ADR 0007 says may leave memory. The title is an atomic leaf, the value a
  * filter or sort reads, so it stays in the entry for as long as the row does.
  *
- * One case here fails today and is left failing on purpose: a write to another
- * component after the map value has left memory drops that map component from
- * the carried set, because the write path rebuilds the entry from the resident
- * row (`foldIntoBase` → `rowFromEntry(entry, values.get(id))` → `setIndexedRow`
- * → `entryOf`). #973 calls exactly that a `RowEntry` regression.
+ * `a write to a sibling component does not shrink the set` was written against
+ * the bug it fixes: the write path used to rebuild the entry from the resident
+ * row, so a write to another component dropped a map value that had left
+ * memory. `carriedAfterWrite` closed that, and the test now pins the fix.
  */
 
 import { describe, expect, it } from "vitest";

@@ -1619,6 +1619,8 @@ interface MemoryCategories {
     readonly bodyEntriesCount: number;
     /** The same rows written in the pre-#977 shape: `entities` + `componentVersions`. */
     readonly previousShape: number;
+    /** The old shape's record-level `componentVersions`, which per-entry stamps replace. */
+    readonly previousVersions: number;
   };
 }
 
@@ -1664,6 +1666,9 @@ const measureMemoryCategories = (): MemoryCategories => {
           last_gsn: entry.lastGsn,
         })),
       ) + jsonBytes(Object.fromEntries(record.entries.map((entry) => [entry.id, entry.versions]))),
+    previousVersions: jsonBytes(
+      Object.fromEntries(record.entries.map((entry) => [entry.id, entry.versions])),
+    ),
   };
 
   // Fill the default journal window with real changes: one title edit per
@@ -2506,17 +2511,17 @@ push(
   "The snapshot is the row list written out for persistence (#977): one entry per row, and no",
   "values beyond the ones an entry's `fields` already holds. It is the one line that must not be",
   "added to a resident total. It is larger than #966's 9.1 MB full-row record, and the difference",
-  "is not the row list's price — it is what the old record left out and rebuilt on load. Measured",
-  `on this record: entries' \`fields\` ${mb(memory.snapshotParts.entryFields)}, edges ${mb(
-    memory.snapshotParts.edges,
-  )}, component names ${mb(memory.snapshotParts.components)}, version stamps ${mb(
-    memory.snapshotParts.versions,
-  )}, membership pairs ${mb(memory.snapshotParts.membership)}.`,
+  "is not the row list's price — it is what the old record left out and rebuilt on load, less",
+  "the record-level version map the row list folds into its entries. The row list adds component",
+  `names ${mb(memory.snapshotParts.components)}, edges ${mb(memory.snapshotParts.edges)} and`,
+  `membership pairs ${mb(memory.snapshotParts.membership)}, and replaces the old`,
+  `${mb(memory.snapshotParts.previousVersions)} version map with per-entry stamps at`,
+  `${mb(memory.snapshotParts.versions)}.`,
   "The old record wrote the rows and a separate `componentVersions` map and rebuilt the component,",
   "edge and membership indices from those rows on every load; the row list states them, which is",
   "what makes it the feed's unit (ADR 0004) and what lets a load skip the derivation.",
   `Written in the pre-#977 shape the same rows cost ${mb(memory.snapshotParts.previousShape)}, so the`,
-  "added bytes are the derived facts, not the values.",
+  `added bytes are the stated derived facts net of the folded version map, not values.`,
   "What the row list buys is the row that is *not* in it: a body value is a map-shaped component,",
   `so the ${grouped(memory.snapshotParts.bodyEntriesCount)} body entries cost ${bytes(
     memory.snapshotParts.bodyEntries,

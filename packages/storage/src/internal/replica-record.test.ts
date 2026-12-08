@@ -138,6 +138,51 @@ describe("isValidReplicaRecord", () => {
     expect(isValidReplicaRecord(withEntry({ fields: [] }))).toBe(false);
     expect(isValidReplicaRecord(withEntry({ fields: { title: "Hello" } }))).toBe(false);
   });
+
+  it("rejects a row whose tombstone facts disagree", () => {
+    // `deleted` and `deletedHlc` are one fact. A record that states both and
+    // contradicts itself would load a row that is and is not tombstoned.
+    expect(isValidReplicaRecord(withEntry({ deleted: false, deletedHlc: null }))).toBe(true);
+    expect(isValidReplicaRecord(withEntry({ deleted: true, deletedHlc: makeHlc(HLC_BASE) }))).toBe(
+      true,
+    );
+    expect(isValidReplicaRecord(withEntry({ deleted: true, deletedHlc: null }))).toBe(false);
+    expect(isValidReplicaRecord(withEntry({ deleted: false, deletedHlc: makeHlc(HLC_BASE) }))).toBe(
+      false,
+    );
+  });
+
+  it("rejects repeat component names", () => {
+    expect(isValidReplicaRecord(withEntry({ components: ["todo/title", "todo/title"] }))).toBe(
+      false,
+    );
+  });
+
+  it("rejects a tombstoned row that still names edges or membership", () => {
+    const dead = { deleted: true, deletedHlc: makeHlc(HLC_BASE) };
+    expect(isValidReplicaRecord(withEntry({ ...dead, edges: [], membership: null }))).toBe(true);
+    expect(
+      isValidReplicaRecord(
+        withEntry({ ...dead, edges: [{ as: "todo", type: "x", targetId: "user_1" }] }),
+      ),
+    ).toBe(false);
+    expect(
+      isValidReplicaRecord(withEntry({ ...dead, membership: { groupId: "g_1", entityId: "t_1" } })),
+    ).toBe(false);
+  });
+
+  it("rejects a value the entry does not carry as a component", () => {
+    // A row holding a value it does not bear would report it resident while
+    // `components()` denies it, and `toRecord` would drop it on the next save.
+    expect(isValidReplicaRecord(withEntry({ components: [], fields: { title: leaf("Hi") } }))).toBe(
+      false,
+    );
+    expect(
+      isValidReplicaRecord(
+        withEntry({ components: ["todo/title"], fields: { title: leaf("Hi") } }),
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("record boundary", () => {

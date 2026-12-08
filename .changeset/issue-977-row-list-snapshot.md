@@ -23,10 +23,11 @@ store has it.
   10,000-page fixture its 100 body entries cost 25 KB, against 3.1 MB if the
   bodies were held.
 - The snapshot is **larger** than the 9.1 MB full-row record for the same
-  20,001 rows: written in the old shape those rows cost 9.1 MB, and the row list
-  costs 12.6 MB because it states the edges, component names, version stamps and
-  membership pair the old record rebuilt on load. It is also what makes the
-  entry the feed's unit (ADR 0004).
+  20,001 rows: written in the old shape those rows cost 9.1 MB and the row list
+  costs 12.6 MB, because it states the edges (+1.6 MB), component names
+  (+0.7 MB) and membership pairs (+0.4 MB) the old record rebuilt on load, and
+  folds the old 1.0 MB record-level version map into per-entry stamps
+  (0.8 MB). It is also what makes the entry the feed's unit (ADR 0004).
 - **Plain data at the boundary.** `toWireReplicaRecord` / `adoptReplicaRecord`
   flatten a resident sharded map container to its wire record on save and adopt
   it back on load, so a record is a structured-clone payload on both sides.
