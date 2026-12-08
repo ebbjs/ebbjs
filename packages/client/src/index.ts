@@ -143,6 +143,8 @@ export {
 } from "./sync/query-results";
 
 export { UnknownIndexError, type IndexDependency } from "./sync/dependency-index";
+
+export { defaultPlatform, type Platform, type Timers } from "./sync/platform";
 export {
   createSubscriptionRegistry,
   touchesReadSet,
@@ -275,6 +277,22 @@ export type {
   ConflictSlot,
   ConflictRemoteAction,
 } from "@ebbjs/storage/types";
+
+export {
+  createSseStreamFactory,
+  type LiveStream,
+  type LiveStreamFactory,
+  type SseStreamFactoryOptions,
+  type StreamOpenOptions,
+} from "./sync/stream";
+
+export {
+  applyLifecycleEvent,
+  type AppLifecycle,
+  type AppLifecycleEvent,
+  type LifecycleActions,
+  type WakeOptions,
+} from "./sync/lifecycle";
 
 export {
   openSSEStream,

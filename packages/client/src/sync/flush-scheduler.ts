@@ -34,25 +34,17 @@
 import type { FlushOutcome, Outbox } from "./outbox";
 import { backoffDelayMs } from "./backoff";
 import { createObservable } from "./observable";
-
-/** Handle returned by {@link FlushTimers.setTimeout}. Opaque to callers. */
-export type FlushTimerHandle = ReturnType<typeof setTimeout>;
+import { defaultPlatform, type Timers } from "./platform";
 
 /** Fired with the wall time of a resolved `flush()`. */
 export type FlushLatencyListener = (latency: number) => void;
-
-/** Timer seam. The default uses the host's `setTimeout` / `clearTimeout`. */
-export interface FlushTimers {
-  setTimeout(callback: () => void, delayMs: number): FlushTimerHandle;
-  clearTimeout(handle: FlushTimerHandle): void;
-}
 
 /** Collaborators and policy knobs for {@link createFlushScheduler}. */
 export interface FlushSchedulerDependencies {
   /** The flush this scheduler gates. `size` reports pending depth. */
   outbox: Pick<Outbox, "flush" | "size">;
-  /** Timer seam. Defaults to the host `setTimeout` / `clearTimeout`. */
-  timers?: FlushTimers;
+  /** Timer seam. Defaults to the host timers. */
+  timers?: Timers;
   /** Monotonic-ish millisecond clock. Defaults to `Date.now`. */
   now?: () => number;
   /** Window that coalesces a burst of triggers. Defaults to 10ms. */
@@ -99,6 +91,9 @@ export interface FlushScheduler {
    * `unreachable` immediately — naming the checkpoint — instead of
    * parking, so a `write()` cannot read an unsubmitted Action as success.
    * No timer is armed; the Outbox keeps the entry pending.
+   *
+   * The client also holds the gate for the whole of a lifecycle park (#983),
+   * where the checkpoint is a wake rather than a catch-up.
    */
   hold(): void;
   /**
@@ -126,19 +121,6 @@ export const DEFAULT_FLUSH_DEBOUNCE_MS = 10;
 const DEFAULT_INITIAL_MS = 1_000;
 const DEFAULT_MAX_MS = 60_000;
 
-const defaultTimers: FlushTimers = {
-  setTimeout: (callback, delayMs) => {
-    const handle = globalThis.setTimeout(callback, delayMs);
-    // A background retry must never be the reason a Node process stays
-    // alive; browsers return a number and have nothing to unref.
-    (handle as { unref?: () => void }).unref?.();
-    return handle;
-  },
-  clearTimeout: (handle) => {
-    globalThis.clearTimeout(handle);
-  },
-};
-
 /** One caller waiting on the outcome of a flush. */
 interface FlushWaiter {
   resolve(outcome: FlushOutcome): void;
@@ -156,7 +138,7 @@ interface FlushWaiter {
  */
 export function createFlushScheduler(deps: FlushSchedulerDependencies): FlushScheduler {
   const outbox = deps.outbox;
-  const timers = deps.timers ?? defaultTimers;
+  const timers = deps.timers ?? defaultPlatform().timers;
   const now = deps.now ?? Date.now;
   const debounceMs = deps.debounceMs ?? DEFAULT_FLUSH_DEBOUNCE_MS;
   const initialMs = deps.initialMs ?? DEFAULT_INITIAL_MS;
@@ -166,7 +148,7 @@ export function createFlushScheduler(deps: FlushSchedulerDependencies): FlushSch
   /** Gate state. Closed by `hold`, reopened by `release`. */
   let ready = true;
   /** Armed debounce or retry timer, or null when idle. */
-  let timer: FlushTimerHandle | null = null;
+  let timer: unknown = null;
   /** The one in-flight outbox flush, or null. */
   let inFlight: Promise<FlushOutcome> | null = null;
   /** Callers waiting for the next flush to settle. */

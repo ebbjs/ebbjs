@@ -7,6 +7,7 @@ import {
   ACTION_POSITION_SEQUENCE_ID,
   createEbbStores,
   EBB_SCHEMA_VERSION,
+  REPLICA_CURSOR_ID,
   type EbbDBSchema,
 } from "./schema";
 
@@ -21,6 +22,7 @@ const PRE_RESET_SCHEMA_VERSION = 8;
 const PRE_COMPONENT_INDEX_SCHEMA_VERSION = 10;
 const PRE_COMPONENT_HOLD_SCHEMA_VERSION = 11;
 const PRE_SYSTEM_COMPONENT_SCHEMA_VERSION = 12;
+const PRE_ROW_LIST_SCHEMA_VERSION = 17;
 
 interface LegacyStoredAction extends Action {
   subject_ids: readonly string[];
@@ -241,6 +243,48 @@ describe("IndexedDB v12 → v13 system-component reset", () => {
     await expectEmptyCurrentSchema(upgraded);
     expect(await upgraded.count("relationships")).toBe(0);
     expect(await upgraded.count("entities")).toBe(0);
+  });
+});
+
+describe("IndexedDB v17 → v18 row-list snapshot reset", () => {
+  it("discards a v17 database rather than reading a full-row snapshot as a row list", async () => {
+    const dbName = legacyDbName();
+    const action = buildPutAction();
+
+    const v17 = await openDB<LegacyDBSchema>(dbName, PRE_ROW_LIST_SCHEMA_VERSION, {
+      upgrade: createLegacyStores,
+    });
+    // The shape this version wrote: whole entity rows plus a record-level
+    // component-version map on the cursor. Neither is the row-list entry the
+    // current version reads.
+    await v17.put("replica", {
+      type: "todo",
+      id: "todo_1",
+      model: "todo",
+      data: { fields: {} },
+      exists: true,
+      created_hlc: null,
+      updated_hlc: action.hlc,
+      deleted_hlc: null,
+      last_gsn: 1,
+    });
+    await v17.put("replicaCursor", {
+      id: "replica",
+      format: 7,
+      position: 1,
+      revision: 1,
+      componentVersions: { todo_1: { "todo/title": 1 } },
+    } as unknown as LegacyDBSchema["replicaCursor"]["value"]);
+    expect(await v17.count("replica")).toBe(1);
+    v17.close();
+
+    const upgraded = await openDB<EbbDBSchema>(dbName, EBB_SCHEMA_VERSION, {
+      upgrade: createEbbStores,
+    });
+
+    await expectEmptyCurrentSchema(upgraded);
+    expect(await upgraded.count("replica")).toBe(0);
+    expect(await upgraded.get("replicaCursor", REPLICA_CURSOR_ID)).toBeUndefined();
   });
 });
 

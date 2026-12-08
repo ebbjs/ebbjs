@@ -4,7 +4,8 @@
  * ## States
  * - `connecting` — handshake in progress, no live subscription yet
  * - `live` — at least one SSE subscription is open and receiving
- * - `reconnecting` — subscription dropped; backoff timer running
+ * - `reconnecting` — subscription dropped; backoff timer running, or the app
+ *   is parked and waiting to be woken (#983)
  * - `offline` — unrecoverable error (e.g., handshake rejected permanently)
  *
  * ## Transitions
@@ -12,8 +13,11 @@
  *     connecting ─(handshake ok + subscribe ok)──▶ live
  *     connecting ─(handshake rejected)────────────▶ offline
  *     live ─(subscription error)──────────────────▶ reconnecting
+ *     live ─(app suspended / backgrounded / offline)─▶ reconnecting
  *     reconnecting ─(backoff fires)───────────────▶ connecting
  *     reconnecting ─(max retries exceeded)───────▶ offline
+ *     reconnecting ─(app resumes / foregrounds)───▶ connecting
+ *     reconnecting ─(host reports network back)───▶ connecting
  *     offline ─(manual reset)─────────────────────▶ connecting
  *
  * The state is exposed as a simple pub/sub. Consumers subscribe via

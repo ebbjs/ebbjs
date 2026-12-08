@@ -22,7 +22,7 @@ import {
   type FieldValue,
   type Update,
 } from "@ebbjs/core";
-import { createReplica, REPLICA_RECORD_FORMAT, type Replica } from "@ebbjs/storage/replica";
+import { createReplica, type Replica } from "@ebbjs/storage/replica";
 
 import { componentRowView } from "../system-row";
 import { createReplicaExecutor, executePlan } from "../query-execute";
@@ -32,6 +32,7 @@ import { createSubscriptionRegistry } from "../subscriptions";
 import type { Query } from "../query";
 import type { Join } from "../query";
 import type { QuerySelection } from "../selection";
+import { seedReplicaRow } from "../test-utils";
 
 const BASE_HLC = 1_700_000_000_000;
 const STEP_MS = 1;
@@ -189,13 +190,9 @@ const fixture = (): Replica => {
     entity("eg_3", "ebb", { membership: membershipField("page_1", "g_2") }),
     entity("eg_4", "ebb", { membership: membershipField("page_2", "g_1") }),
   ];
-  replica.load({
-    format: REPLICA_RECORD_FORMAT,
-    position: 0,
-    revision: 0,
-    entities,
-    componentVersions: {},
-  });
+  const record = createReplica();
+  for (const row of entities) seedReplicaRow(record, row);
+  replica.load(record.toRecord());
   return replica;
 };
 

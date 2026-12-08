@@ -8,12 +8,11 @@ export type {
   LeaseStats,
   LeaseTable,
   LeaseTableOptions,
-  LeaseTimerHandle,
   LeaseTimers,
   Release,
 } from "./leases";
 export { DEFAULT_JOURNAL_CAPACITY, createReplica } from "./replica";
-export type { MembershipRow } from "./row-index";
+export type { MembershipRow, RowEntry } from "./row-index";
 export { jsonBytes, utf8Bytes } from "./size";
 export type {
   ChangeDelta,

@@ -6,6 +6,7 @@ import type { ModelDef } from "@ebbjs/schema";
 import type { RelationshipDef } from "@ebbjs/schema";
 import type { Schema } from "@ebbjs/schema";
 import { EntityResponseSchema, type EntityResponse } from "@ebbjs/write";
+import type { Platform } from "./platform";
 import type { AnyActionDef } from "../schema/action";
 import type { TSchema } from "@sinclair/typebox/type";
 
@@ -293,4 +294,36 @@ export interface SyncClientOptions<
    * one, presence channels are dynamic strings and values are unvalidated.
    */
   presence?: R;
+  /**
+   * The host the client runs on (#984): its timers, its clocks, and whether
+   * development-only diagnostics run. Defaults to the web/Node host, so a
+   * client that passes nothing behaves exactly as one built before the seam.
+   * A host that is neither — React Native, a worker, a test harness — supplies
+   * its own. Every timer and clock on the client's path comes from here,
+   * the replica's residency timers included, so no module below reaches a
+   * global for one.
+   */
+  platform?: Platform;
+  /**
+   * Where the live feed comes from, and whether this instance runs one at all
+   * (#982). Defaults to the SSE factory over this client's `serverUrl` and
+   * `fetchImpl`, so a client that passes nothing drains exactly the stream it
+   * always did.
+   *
+   * A factory that answers `null` leaves the client on its catch-up with the
+   * connection state at `connecting`; reporting a feed it does not have is
+   * #986's.
+   */
+  stream?: import("./stream").LiveStreamFactory;
+  /**
+   * The host's app lifecycle (#983). Absent means this host never suspends,
+   * which is exactly the path a client took before the seam: no listener, no
+   * timers, no transitions.
+   *
+   * A host that supplies one gets the mapping `AppLifecycleEvent` documents: a
+   * suspend flushes pending writes, saves the replica and parks the stream
+   * without spending a reconnect attempt, and a resume runs the reconnect path
+   * again from the computed resume cursor.
+   */
+  lifecycle?: import("./lifecycle").AppLifecycle;
 }

@@ -9,6 +9,7 @@ import { describe, it, expect, vi } from "vitest";
 import { componentName, makeHlc, type Action } from "@ebbjs/core";
 
 import { createClient } from "./client";
+import { defaultPlatform, type Timers } from "./platform";
 import type { SSEEvent } from "./types";
 import {
   closingSseResponse,
@@ -140,6 +141,54 @@ describe("SyncClient rebase phase (#309)", () => {
     expect(groupOffsets.some((url) => url.includes("offset=9"))).toBe(false);
 
     unsubscribe();
+  });
+
+  /**
+   * The reconnect wait is the one timer that keeps a Node host alive. Every
+   * other armed handle is unref'd so a diagnostic or a pending replica save
+   * cannot hold an idle process open, but this one is the only work the client
+   * has while it waits to resume a live subscription: unref'ing it lets the
+   * process exit instead of retrying.
+   */
+  it("arms the reconnect wait as a `keepAlive` timer", async () => {
+    const armed: { delayMs: number; keepAlive: boolean }[] = [];
+    const host = defaultPlatform();
+    const timers: Timers = {
+      ...host.timers,
+      setTimeout: (callback, delayMs, options) => {
+        armed.push({ delayMs, keepAlive: options?.keepAlive === true });
+        return host.timers.setTimeout(callback, delayMs, options);
+      },
+    };
+
+    let liveOpens = 0;
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.includes("/sync/groups/")) return emptyCatchUpResponse();
+      if (url.includes("/sync/live")) {
+        liveOpens += 1;
+        return liveOpens === 1 ? closingSseResponse([controlReconnect(5)]) : openSseResponse();
+      }
+      return jsonResponse({});
+    }) as unknown as typeof fetch;
+
+    const client = createClient({
+      serverUrl: "http://localhost:4000",
+      actorId: "a_self",
+      fetchImpl,
+      reconnectInitialMs: 1,
+      reconnectMaxMs: 5,
+      platform: { ...host, timers },
+    });
+
+    const unsubscribe = client.subscribe(["grp_1"], 0, () => {});
+
+    await waitFor(() => liveOpens === 2);
+    expect(armed).not.toHaveLength(0);
+    expect(armed.every((entry) => entry.delayMs === 1)).toBe(true);
+    expect(armed.every((entry) => entry.keepAlive)).toBe(true);
+
+    unsubscribe();
+    client.close();
   });
 
   it("detects a mid-pagination write with the single end-of-window pass", async () => {

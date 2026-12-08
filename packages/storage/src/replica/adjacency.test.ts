@@ -14,6 +14,7 @@ import {
 import { REPLICA_RECORD_FORMAT } from "../internal/replica-record";
 import type { ReplicaRecord } from "../types/replica-store";
 import { createReplica } from "./replica";
+import { entryOf } from "./row-index";
 import type { Replica } from "./types";
 
 /**
@@ -386,12 +387,11 @@ const membershipRow = (id: string, groupId: string, entityId: string): Entity =>
   last_gsn: 1,
 });
 
-const record = (entities: readonly Entity[]): ReplicaRecord => ({
+const record = (rows: readonly Entity[]): ReplicaRecord => ({
   format: REPLICA_RECORD_FORMAT,
-  componentVersions: {},
   position: 0,
   revision: 1,
-  entities,
+  entries: rows.map((row) => entryOf(row)),
 });
 
 describe("replica adjacency: load rebuilds", () => {

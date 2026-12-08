@@ -9,6 +9,7 @@ import type { Action, Entity } from "@ebbjs/core";
 import type { OutboxEntry } from "../types/outbox-store";
 import type { SeedMarker } from "../types/cursor-store";
 import type { IndexRows } from "../internal/reverse-index";
+import type { RowEntry } from "../replica/row-index";
 
 /**
  * Schema version for the IndexedDB adapter. The production adapter and
@@ -65,12 +66,16 @@ import type { IndexRows } from "../internal/reverse-index";
  * only component writes, so the pair cannot be read as the new shape. Version
  * 17 makes a link a keyed component of its source row (issue #820): a database
  * below it carries `rel_*` link rows and reverse entries keyed on them, which
- * is not the shape a reader derives from a row count. None of
- * these shapes can be read out of the previous one, so a database below any of
- * them is discarded at open. Bump this when adding or changing object stores,
- * or when a persisted row shape changes.
+ * is not the shape a reader derives from a row count. Version 18 makes the
+ * persisted replica a row list (issue #977): the `replica` store holds one row
+ * index entry per row and the cursor drops `componentVersions`, because a
+ * row's components carry their own versions now. A full-row snapshot cannot be
+ * read as a row list, so a database below 18 is discarded rather than read.
+ * None of these shapes can be read out of the previous one, so a database
+ * below any of them is discarded at open. Bump this when adding or changing
+ * object stores, or when a persisted row shape changes.
  */
-export const EBB_SCHEMA_VERSION = 17;
+export const EBB_SCHEMA_VERSION = 18;
 
 /**
  * The IndexedDB database name an adapter opens when the caller passes none.
@@ -139,6 +144,13 @@ export const RESET_VERSIONS: readonly ResetGate[] = Object.freeze([
       "a link became a keyed component of its source row, so a stored `ebb/link` row and the " +
       "reverse entries keyed on it are not the shape this version reads (issue #820)",
   },
+  {
+    version: 18,
+    reason:
+      "the saved replica became a row list rather than a set of full row bodies, with each " +
+      "entry carrying its own component versions, so a full-row snapshot cannot be read out " +
+      "of it and is replayed from the log instead (issue #977)",
+  },
 ]);
 
 /**
@@ -149,7 +161,7 @@ export const ACTION_POSITION_SEQUENCE_ID = "actionPosition";
 
 /**
  * The `replicaCursor` row that holds the replica's `position` / `revision`
- * watermark. The replica's rows live in the `replica` store; the cursor is
+ * watermark. The replica's entries live in the `replica` store; the cursor is
  * single-slot and shares the `id` key with the sequence rows' shape.
  */
 export const REPLICA_CURSOR_ID = "replica";
@@ -249,17 +261,18 @@ export interface EbbDBSchema extends DBSchema {
     value: { id: string; value: number };
   };
   /**
-   * The persisted materialized replica: one row per entity, keyed by
-   * `[model, id]` so entity rows keep their natural shape and a full
-   * `getAll` read is append-order independent.
+   * The persisted materialized replica: one row index entry per row, keyed by
+   * `[model, id]` so entries keep the key pair that identifies a row and a full
+   * `getAll` read is append-order independent. The entry already carries both
+   * key fields, so the key path is the entry's own.
    */
   replica: {
     key: [string, string];
-    value: Entity;
+    value: RowEntry;
   };
   /**
    * The replica's single watermark row — the log position and revision
-   * the `replica` rows were taken at. An absent or corrupt row makes
+   * the `replica` entries were taken at. An absent or corrupt row makes
    * `load()` return null so the caller replays the full log.
    */
   replicaCursor: {
@@ -269,7 +282,6 @@ export interface EbbDBSchema extends DBSchema {
       format: number;
       position: number;
       revision: number;
-      componentVersions: Readonly<Record<string, Readonly<Record<string, number>>>>;
     };
   };
 }

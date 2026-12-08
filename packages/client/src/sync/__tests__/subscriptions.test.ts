@@ -8,7 +8,6 @@
  * the residency grace period — when the subscription ends.
  */
 
-import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   componentName,
@@ -39,6 +38,7 @@ import {
   type HeldIndices,
   type SubscriptionRegistryOptions,
 } from "../subscriptions";
+import type { Timers } from "../platform";
 import { callApplyAction, flushTasks, platformUpdate, rowComponents, waitFor } from "../test-utils";
 
 /** The heavy component: every other component of the row stays held. */
@@ -76,6 +76,9 @@ const harness = (
   const subscriptions = createSubscriptionRegistry(replica, {
     residencyTtlMs: options.residencyTtlMs,
     watchdog: options.watchdog,
+    // The dev flag is a value here, never read: the gate itself is the platform's
+    // business (platform.test.ts), this suite proves the behaviour behind it.
+    dev: true,
   });
   return { replica, subscriptions, rows };
 };
@@ -254,8 +257,7 @@ describe("subscription registry: entries", () => {
       format: REPLICA_RECORD_FORMAT,
       position: 0,
       revision: gap,
-      entities: [],
-      componentVersions: {},
+      entries: [],
     });
     expect(seen).toEqual([gap]);
     expect(entry.revision).toBe(gap);
@@ -570,8 +572,7 @@ describe("subscription registry: indexed dispatch (#938)", () => {
     format: REPLICA_RECORD_FORMAT,
     position: 0,
     revision,
-    entities: [],
-    componentVersions: {},
+    entries: [],
   });
 
   it("notifies exactly the entries the batch touches", () => {
@@ -1338,8 +1339,8 @@ describe("subscription registry: the lease watchdog (#944)", () => {
 
   /**
    * `false` is the off switch, not an empty config. An empty one falls through
-   * to the dev gate, which is on in a test run, so `false` has to mean
-   * `{ enabled: false }` rather than "leave the default to answer".
+   * to the injected dev flag, so `false` has to mean `{ enabled: false }`
+   * rather than "leave the default to answer".
    */
   it("turns the watchdog off for `false` instead of leaving it on", async () => {
     vi.useFakeTimers();
@@ -1348,15 +1349,16 @@ describe("subscription registry: the lease watchdog (#944)", () => {
       const { replica } = harness();
       await replica.read("doc_1", [LAZY]);
 
-      // The default is the dev gate, and in a test that is on: one interval.
-      const byDefault = createSubscriptionRegistry(replica);
+      // The `dev` flag the platform hands over is the default: on here, so one
+      // interval, and the diagnostics it drives are the ones being turned off.
+      const byDefault = createSubscriptionRegistry(replica, { dev: true });
       const live = byDefault.open({ kind: "row", row: "doc_1" });
       expect(vi.getTimerCount()).toBe(1);
       live.release();
       byDefault.close();
 
       for (const off of [false, { enabled: false }] as const) {
-        const subscriptions = createSubscriptionRegistry(replica, { watchdog: off });
+        const subscriptions = createSubscriptionRegistry(replica, { watchdog: off, dev: true });
         subscriptions.open({ kind: "row", row: "doc_1" });
         expect(vi.getTimerCount()).toBe(0);
 
@@ -1369,6 +1371,70 @@ describe("subscription registry: the lease watchdog (#944)", () => {
     } finally {
       consoleWarn.mockRestore();
     }
+  });
+
+  /**
+   * The dev flag is a value, so a production host turns the watchdog off
+   * without any `process` in sight — and an explicit `enabled` still wins, which
+   * is how a host that knows better overrides its own platform.
+   */
+  it("follows the injected dev flag, and an explicit `enabled` over it", async () => {
+    vi.useFakeTimers();
+    const { replica } = harness();
+    await replica.read("doc_1", [LAZY]);
+
+    const production = createSubscriptionRegistry(replica, { dev: false });
+    production.open({ kind: "row", row: "doc_1" });
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(HORIZON_MS * 2);
+    production.close();
+
+    const forced = createSubscriptionRegistry(replica, {
+      dev: false,
+      watchdog: { enabled: true, warn: vi.fn() },
+    });
+    forced.open({ kind: "row", row: "doc_1" });
+    expect(vi.getTimerCount()).toBe(1);
+    forced.close();
+  });
+
+  /**
+   * Every timer the registry arms comes from the seam: one interval while an
+   * entry is live, and one retention timeout per released query result. A host
+   * that supplies its own timers sees exactly those, and no global is touched.
+   */
+  it("arms its interval and retention timers through the injected seam", async () => {
+    vi.useFakeTimers();
+    const { replica } = harness();
+    await replica.read("doc_1", [LAZY]);
+    const delays: number[] = [];
+    // The fake host's own timers, wrapped so the seam's calls are countable
+    // while the clock is still the one the test advances. The seam's handle is
+    // opaque, so this host — the real one — names what it hands back.
+    const timers: Timers = {
+      setTimeout: (callback, delayMs) => {
+        delays.push(delayMs);
+        return globalThis.setTimeout(callback, delayMs);
+      },
+      clearTimeout: (handle) => globalThis.clearTimeout(handle as NodeJS.Timeout),
+      setInterval: (callback, intervalMs) => {
+        delays.push(intervalMs);
+        return globalThis.setInterval(callback, intervalMs);
+      },
+      clearInterval: (handle) => globalThis.clearInterval(handle as NodeJS.Timeout),
+    };
+    const subscriptions = createSubscriptionRegistry(replica, { dev: true, timers });
+    const live = subscriptions.open({ kind: "query", key: "rows:document", reads: ["document/*"] });
+    const row = subscriptions.open({ kind: "row", row: "doc_1" });
+
+    // The watchdog interval is the platform's, and a released query result's
+    // retention is the residency TTL — both stated to the seam, not the host.
+    expect(delays).toContain(60_000);
+    row.release();
+    live.release();
+    expect(delays).toContain(DEFAULT_RESIDENCY_TTL_MS);
+
+    subscriptions.close();
   });
 
   it("warns once when it closes with live subscriptions still holding claims", async () => {
@@ -1425,138 +1491,6 @@ describe("subscription registry: the lease watchdog (#944)", () => {
 
     // Closed, so a second teardown neither reports nor throws again.
     expect(() => subscriptions.close()).not.toThrow();
-  });
-
-  it("is inert in a production build", async () => {
-    vi.useFakeTimers();
-    const previous = process.env.NODE_ENV;
-    process.env.NODE_ENV = "production";
-    try {
-      const { replica } = harness();
-      await replica.read("doc_1", [LAZY]);
-      const warn = vi.fn();
-      const subscriptions = createSubscriptionRegistry(replica, { watchdog: { warn } });
-      subscriptions.open({ kind: "row", row: "doc_1" });
-      expect(vi.getTimerCount()).toBe(0);
-
-      vi.advanceTimersByTime(HORIZON_MS * 2);
-      expect(warn).not.toHaveBeenCalled();
-
-      subscriptions.close();
-      expect(warn).not.toHaveBeenCalled();
-    } finally {
-      process.env.NODE_ENV = previous;
-    }
-  });
-
-  /**
-   * The `NODE_ENV` test above only covers the Node path, which already worked.
-   * A shipped browser bundle has no `process` global at all — the define
-   * replaces the flag wholesale — so the gate has to answer off when it cannot
-   * read it. The previous `typeof process === "undefined" || ...` form read that
-   * absence as "development" and so enabled the watchdog in production.
-   */
-  it("is inert where there is no `process` to read, as in a browser bundle", async () => {
-    vi.useFakeTimers();
-    const { replica } = harness();
-    await replica.read("doc_1", [LAZY]);
-    const warn = vi.fn();
-
-    // What a consumer's production build leaves behind: the flag folded out,
-    // no `process` in the bundle's scope.
-    vi.stubGlobal("process", undefined);
-    try {
-      const subscriptions = createSubscriptionRegistry(replica, { watchdog: { warn } });
-      subscriptions.open({ kind: "row", row: "doc_1" });
-      expect(vi.getTimerCount()).toBe(0);
-
-      vi.advanceTimersByTime(HORIZON_MS * 2);
-      subscriptions.close();
-      expect(warn).not.toHaveBeenCalled();
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  /**
-   * A host can also have a `process` that is not whole: some bundlers and test
-   * harnesses define a bare `process = {}`. The gate runs inside
-   * `createSubscriptionRegistry`, so a diagnostics flag that throws would crash
-   * the client at construction. No `env` reads as no flag, and no flag reads as
-   * development, so the watchdog stays armed exactly as it does in a test run.
-   *
-   * The expression is evaluated from its own source because a test run cannot
-   * exercise the module's copy: Vitest defines `process.env.NODE_ENV` to
-   * itself, and esbuild's define pass rewrites that member inside the optional
-   * chain — the very read the chain exists to avoid. Outside an identity define
-   * — a production build, Vite's dev server, plain ESM — the chain stays, which
-   * the bundler check below measures.
-   */
-  it("reads a bare `process` shim with no `env` as a development host", () => {
-    const gate = new Function("process", `return ${gateSource()};`) as (proc: unknown) => boolean;
-
-    expect(() => gate({})).not.toThrow();
-    expect(gate({})).toBe(true);
-    expect(gate(undefined)).toBe(false);
-    expect(gate({ env: {} })).toBe(true);
-    expect(gate({ env: { NODE_ENV: "production" } })).toBe(false);
-  });
-
-  /**
-   * The same partial shim, through the registry: a `process` whose `env` exists
-   * but carries no flag must not throw at construction, and must leave the
-   * watchdog armed. A test run's define rewrites only the optional chain, so
-   * this shape does reach the gate as written.
-   */
-  it("stays armed for a `process` whose `env` has no flag", async () => {
-    vi.useFakeTimers();
-    const { replica } = harness();
-    await replica.read("doc_1", [LAZY]);
-    const warn = vi.fn();
-
-    vi.stubGlobal("process", { env: {} });
-    try {
-      const subscriptions = createSubscriptionRegistry(replica, { watchdog: { warn } });
-      const live = subscriptions.open({ kind: "row", row: "doc_1" });
-      expect(vi.getTimerCount()).toBe(1);
-
-      vi.advanceTimersByTime(HORIZON_MS + 1);
-      expect(warn).toHaveBeenCalledTimes(1);
-
-      live.release();
-      subscriptions.close();
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  /**
-   * Foldability is a property of the source form, so it is pinned at the source.
-   * A bundler substitutes `process.env.NODE_ENV` only as that exact member
-   * expression and never folds `typeof process`, so the absent-`process` case
-   * has to come first and answer `false`: the whole expression then folds to
-   * `false` (esbuild emits `!1`). Written as an `||` alternative it keeps
-   * `typeof process > "u"` in the bundle, which resolves to `true` there.
-   *
-   * The optional chain on `env` does not survive the fold either: the defined
-   * member expression is still matched inside it, so the bundled gate is the
-   * same `() => !1` while a bare `process` shim reads without throwing.
-   *
-   * Proved with esbuild over the built client for `platform: "browser"` and
-   * `define: { "process.env.NODE_ENV": '"production"' }`, evaluated in a `vm`
-   * with no `process`: this form emits no timer and no message, the previous
-   * one warned past the horizon.
-   */
-  /** The gate's body exactly as the source writes it, for the shape and shim tests. */
-  const gateSource = (): string => {
-    const source = readFileSync(new URL("../subscriptions.ts", import.meta.url), "utf8");
-    return (/const devWatchdog = \(\): boolean =>([^;]*);/.exec(source)?.[1] ?? "").trim();
-  };
-
-  it("writes the gate in the shape a production bundle folds away", () => {
-    expect(gateSource().replace(/\s+/g, " ")).toBe(
-      'typeof process === "undefined" ? false : process.env?.NODE_ENV !== "production"',
-    );
   });
 });
 
