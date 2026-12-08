@@ -315,4 +315,15 @@ export interface SyncClientOptions<
    * #986's.
    */
   stream?: import("./stream").LiveStreamFactory;
+  /**
+   * The host's app lifecycle (#983). Absent means this host never suspends,
+   * which is exactly the path a client took before the seam: no listener, no
+   * timers, no transitions.
+   *
+   * A host that supplies one gets the mapping `AppLifecycleEvent` documents: a
+   * suspend flushes pending writes, saves the replica and parks the stream
+   * without spending a reconnect attempt, and a resume runs the reconnect path
+   * again from the computed resume cursor.
+   */
+  lifecycle?: import("./lifecycle").AppLifecycle;
 }

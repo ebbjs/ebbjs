@@ -91,6 +91,9 @@ export interface FlushScheduler {
    * `unreachable` immediately — naming the checkpoint — instead of
    * parking, so a `write()` cannot read an unsubmitted Action as success.
    * No timer is armed; the Outbox keeps the entry pending.
+   *
+   * The client also holds the gate for the whole of a lifecycle park (#983),
+   * where the checkpoint is a wake rather than a catch-up.
    */
   hold(): void;
   /**

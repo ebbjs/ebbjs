@@ -287,6 +287,14 @@ export {
 } from "./sync/stream";
 
 export {
+  applyLifecycleEvent,
+  type AppLifecycle,
+  type AppLifecycleEvent,
+  type LifecycleActions,
+  type WakeOptions,
+} from "./sync/lifecycle";
+
+export {
   openSSEStream,
   parseSSEBlock,
   type SSESubscription,
