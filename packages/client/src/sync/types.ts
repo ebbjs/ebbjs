@@ -320,10 +320,12 @@ export interface SyncClientOptions<
    * `createSinglePeerCoordination()` — this instance is the writer, always — so
    * a client that passes nothing runs exactly the stream it always ran.
    *
-   * A host that shares one local store across instances supplies an election,
-   * and the one that wins owns the stream while every other instance reports
+   * A host that shares one local store across instances supplies an election.
+   * The client asks it for the store on `subscribe()` — the moment it declares
+   * it wants a live feed — and waits for the answer before its first connect, so
+   * the instance that wins owns the stream while every other instance reports
    * the streamless path: no live subscription, connection state `connecting`
-   * (see `ConnectionState`).
+   * (see `ConnectionState`), and its flush gate held until a promotion.
    */
   coordination?: import("./coordination").StoreCoordination;
   /**
