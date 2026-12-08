@@ -2228,7 +2228,9 @@ export class SyncClient<
       // acted on. Neither is a reason to run a catch-up.
       const wasSuspended = this.parkReason === "host";
       this.parkReason = null;
-      if (wasSuspended) this.flushScheduler.release();
+      // Only the writer gets its wire back: a reader has the streamless path
+      // instead, and an open gate there is a post to `/sync/actions`.
+      if (wasSuspended && this.writingStore()) this.flushScheduler.release();
       return;
     }
     // Recorded before anything below can return, so a park that is still
@@ -2313,10 +2315,13 @@ export class SyncClient<
     if (this.parkReason === "host") return;
     this.parkReason = null;
     const sub = this.activeSub;
-    // Nothing to reopen. The demotion's gate was let go by whoever ended the
-    // subscription — `cancelSubscription` releases it, and `close()` stops the
-    // scheduler — so this is not the place to release it a second time.
-    if (sub === null || sub.cancelled) return;
+    // Nothing to reopen. A promotion has made this instance the writer, so its
+    // outbox may flush even with no stream to run; the gate a park left closed is
+    // this instance's to open again.
+    if (sub === null || sub.cancelled) {
+      this.flushScheduler.release();
+      return;
+    }
     if (this.stateMachine.state !== "live") this.stateMachine.transition("connecting");
     // The wake flag, not a second one: a promotion re-runs the same reconnect,
     // so it wants the same membership refresh a wake asks for.
@@ -2618,9 +2623,10 @@ export class SyncClient<
     // Wake a parked loop so it observes `sub.cancelled` and exits.
     this.resolveParkWake();
     if (preserveSession) return;
-    // A plain unsubscribe ends the connection lifecycle: no catch-up is
-    // coming, so pending writes may flush again.
-    this.flushScheduler.release();
+    // A plain unsubscribe ends the connection lifecycle: for the writer, no
+    // catch-up is coming, so pending writes may flush again. A reader keeps its
+    // wire closed — the store is the writer's — and a promotion is what opens it.
+    if (this.writingStore()) this.flushScheduler.release();
     this.stateMachine.transition("offline");
   }
 

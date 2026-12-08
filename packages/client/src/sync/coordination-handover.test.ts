@@ -617,6 +617,51 @@ describe("A reader holds its wire until a promotion", () => {
   });
 
   /**
+   * A reader that unsubscribes is still not the writer: ending the session must
+   * not hand it an open gate to post through. The entry it writes stays durable
+   * and pending, and a promotion is what flushes it — #986 is what routes a
+   * reader's writes to the writer.
+   */
+  it("does not open the gate for a reader that unsubscribes", async () => {
+    const server = stubServer();
+    const locks = stubLocks();
+    vi.stubGlobal("navigator", { locks: { request: locks.request } });
+    const platform = realTimePlatform();
+    const peer = createWebStoreCoordination({ storeKey: STORE, platform });
+    const coordination = createWebStoreCoordination({ storeKey: STORE, platform });
+    vi.unstubAllGlobals();
+    await expect(peer.claim()).resolves.toBe(true);
+
+    const client = createClient({
+      serverUrl: SERVER_URL,
+      actorId: ACTOR_ID,
+      storage: createMemoryAdapter(),
+      fetchImpl: server.fetchImpl,
+      stream: server.factory,
+      platform,
+      coordination,
+      reconnectInitialMs: 1,
+      reconnectMaxMs: 5,
+      replicaSaveIntervalMs: 0,
+    });
+    const unsubscribe = client.subscribe(["grp_1"], 0, () => {});
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(client.flushScheduler.ready).toBe(false);
+
+    unsubscribe();
+    expect(client.flushScheduler.ready).toBe(false);
+
+    // The write is accepted locally and left pending; it does not reach the
+    // writer's wire.
+    await expect(client.write([localPut("act_reader", ACTOR_ID)])).rejects.toThrow(
+      /held until the catch-up checkpoint/,
+    );
+    expect(server.state.posted).toHaveLength(0);
+
+    client.close();
+  });
+
+  /**
    * A writer demoted while its catch-up is in flight is a reader before it
    * reaches the readiness checkpoint: it must not run the reader-less backfill
    * and must not release the gate it no longer has a loop to flush from.
