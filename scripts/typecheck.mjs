@@ -7,10 +7,10 @@
  * and `tsc --noEmit` does not imply build mode. Without `-b` the references are
  * ignored, the program is empty, and tsc exits 0 whatever the packages contain.
  * Build mode is not the answer either: it resolves sibling packages through the
- * built `dist`, so it needs `pnpm build` first, and `www` is not in the graph at
- * all. So this runs the packages by name, through the per-package
- * `tsconfig.typecheck.json` that maps siblings to their sources, which means it
- * works on a fresh checkout.
+ * built `dist`, so it needs `pnpm build` first, and `tsc -b` cannot run the
+ * `astro sync` that gives `www` its types. So this runs the packages by name,
+ * through the per-package `tsconfig.typecheck.json`, and works on a fresh
+ * checkout.
  *
  * Naming the packages is only better than the empty program if a shrinking list
  * is loud: a filter that selects nothing prints nothing and exits 0, which is
@@ -38,6 +38,7 @@ const CHECKED = [
   "storage",
   "testing",
   "write",
+  "www",
 ];
 
 /**
@@ -48,13 +49,11 @@ const CHECKED = [
 const CHECKED_BY_CI = ["functions-protocol", "functions-runtime", "runner", "server"];
 
 /**
- * Checked nowhere, for now. `www` is an Astro site: it has no `typecheck`
- * script, its `tsconfig.json` extends `astro/tsconfigs/strict` and needs the
- * `.astro/types.d.ts` only `astro sync` writes, and `src/lib/og.ts` carries two
- * pre-existing errors. Until those are fixed its build — `vite build`, whose
- * `vite-plugin-checker` typechecks — is its only type coverage.
+ * Packages with no type check at all. Empty: every package in the workspace is
+ * covered. It stays so that excluding one is a visible edit with a reason
+ * attached, rather than a package quietly dropping out of `CHECKED`.
  */
-const UNCHECKED = ["www"];
+const UNCHECKED = [];
 
 const packageDirs = readdirSync(join(ROOT, "packages"), { withFileTypes: true })
   .filter((entry) => entry.isDirectory())
@@ -116,6 +115,7 @@ const FLOOR = {
   storage: 70,
   testing: 5,
   write: 20,
+  www: 12,
 };
 
 /** Source files under `dir`, as a rough size for the package's `src`. */

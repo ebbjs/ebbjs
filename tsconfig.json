@@ -1,10 +1,9 @@
 {
   "files": [],
   // `www` is deliberately absent. It is an Astro site whose tsconfig needs the
-  // `.astro/types.d.ts` that only `astro sync` writes, and it has two
-  // pre-existing errors in `src/lib/og.ts`, so including it keeps `tsc -b` red
-  // for reasons unrelated to the packages. See scripts/typecheck.mjs, which
-  // names the packages it checks instead.
+  // `.astro/types.d.ts` that only `astro sync` writes, which build mode cannot
+  // run; `pnpm typecheck` covers it by running www's own script. See
+  // scripts/typecheck.mjs.
   "references": [
     {
       "path": "./packages/client"

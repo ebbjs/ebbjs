@@ -84,8 +84,9 @@ Tests import sibling workspaces through their built `dist/` entry points, so
 `pnpm build` is a prerequisite for `pnpm test`. The root `pretest` hook checks
 for missing build output and points back here if you skipped it.
 
-`pnpm typecheck` is the exception: each package's `tsconfig.typecheck.json` maps
-its siblings to their sources, so it runs on a fresh checkout without a build.
+`pnpm typecheck` is the exception: the `tsconfig.typecheck.json` files map
+sibling packages to their sources, so it runs on a fresh checkout without a
+build. It covers every package, `www` included (`astro sync` runs first).
 
 See `ebb_server/README.md` for the Elixir server's own setup notes.
 
