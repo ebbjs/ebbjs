@@ -87,7 +87,11 @@ const stubLocks = () => {
     return Promise.resolve(take(name, callback));
   };
 
-  return { request };
+  return {
+    request,
+    /** The names currently held, as `navigator.locks.query()` would answer. */
+    held: () => [...held.keys()],
+  };
 };
 
 /** A real-time `Platform`, so a test's `waitFor` and the client share a clock. */
@@ -317,8 +321,12 @@ describe("A promotion is a reconnect with a different reason", () => {
     const published = 7;
 
     // The reader subscribes while it is not the writer: no stream of its own.
-    // It already reads the row, because one store is the premise — the writer
-    // published it there, and resuming is all a promotion has left to do.
+    // What it reads is the **local store** — `readLocalEntity` is
+    // `storage.entities`, the durable thing both instances point at — where the
+    // writer published the row. Its own *replica* was never fed: the writer's
+    // live Action reached the store and the reader's replica only through the
+    // shared log its hydration folds, and the promotion does not replay one into
+    // the other. Feeding the replica from the writer is #986.
     reader.subscribe(["grp_1"], 0, () => {});
     await waitFor(() => reader.state === "connecting");
     expect(server.opens).toHaveLength(1);
@@ -338,8 +346,13 @@ describe("A promotion is a reconnect with a different reason", () => {
     const duringPromotion = server.catchUpUrls.slice(catchUpsBeforePromotion);
     expect(duringPromotion.filter((url) => url.includes("offset=0"))).toEqual([]);
     expect(duringPromotion.at(-1)).toContain(`offset=${published}`);
-    // The replica it had is the base it promoted on: nothing was replaced.
-    expect(reader.replica.revision).toBeGreaterThanOrEqual(revisionBefore);
+    // The replica it had is the base it promoted on: nothing replaced it. A
+    // replay would show up here — `replica.load` advances the revision by one
+    // even for an identical record, and a tail re-ingest advances it per entry,
+    // so either would move `revision` off the value it had before the promotion
+    // and leave a journal entry behind.
+    expect(reader.replica.revision).toBe(revisionBefore);
+    expect(reader.replica.changesSince(revisionBefore)).toEqual([]);
     expect(await titleOf(reader, "todo_1")).toBe("Seen");
     expect(readerRole.active()).toBe(true);
 
@@ -468,5 +481,202 @@ describe("A client with the default coordination", () => {
     expect(server.state.posted.map((action) => action.id)).toEqual(["act_default"]);
 
     client.close();
+  });
+});
+
+describe("A client claims the store for itself", () => {
+  /**
+   * The acceptance line for a real host: an app hands the client the web
+   * election and nothing else. Claiming is `subscribe()`'s work, because that is
+   * where a client declares it wants a live feed — so nothing in the app has to
+   * know the election exists, and the tab that wins is the tab that syncs.
+   */
+  it("opens a stream over a free lock without the app claiming by hand", async () => {
+    const server = stubServer();
+    const locks = stubLocks();
+    vi.stubGlobal("navigator", { locks: { request: locks.request } });
+    const platform = realTimePlatform();
+    const coordination = createWebStoreCoordination({ storeKey: STORE, platform });
+    vi.unstubAllGlobals();
+    const client = createClient({
+      serverUrl: SERVER_URL,
+      actorId: ACTOR_ID,
+      storage: createMemoryAdapter(),
+      fetchImpl: server.fetchImpl,
+      stream: server.factory,
+      platform,
+      coordination,
+      reconnectInitialMs: 1,
+      reconnectMaxMs: 5,
+      replicaSaveIntervalMs: 0,
+    });
+
+    // Nothing has asked for the store yet: the election starts inactive.
+    expect(coordination.active()).toBe(false);
+
+    client.subscribe(["grp_1"], 0, () => {});
+    await waitFor(() => client.state === "live");
+
+    expect(coordination.active()).toBe(true);
+    expect(server.opens).toHaveLength(1);
+    expect(locks.held()).toEqual([`ebbjs/writer/${STORE}`]);
+
+    client.close();
+  });
+
+  /**
+   * Two tabs of one origin, one local store. Both ask on `subscribe()`; exactly
+   * one is granted, so exactly one opens a stream and the other waits as a
+   * reader — no hand-claiming anywhere in the test, because none is in an app.
+   */
+  it("elects one of two clients so only one runs a stream", async () => {
+    const server = stubServer();
+    const locks = stubLocks();
+    vi.stubGlobal("navigator", { locks: { request: locks.request } });
+    const platform = realTimePlatform();
+    const coordinationFor = () => createWebStoreCoordination({ storeKey: STORE, platform });
+    const first = coordinationFor();
+    const second = coordinationFor();
+    vi.unstubAllGlobals();
+    const storage = createMemoryAdapter();
+    const clientFor = (coordination: ReturnType<typeof coordinationFor>) =>
+      createClient({
+        serverUrl: SERVER_URL,
+        actorId: ACTOR_ID,
+        storage,
+        fetchImpl: server.fetchImpl,
+        stream: server.factory,
+        platform,
+        coordination,
+        reconnectInitialMs: 1,
+        reconnectMaxMs: 5,
+        replicaSaveIntervalMs: 0,
+      });
+    const one = clientFor(first);
+    const two = clientFor(second);
+
+    one.subscribe(["grp_1"], 0, () => {});
+    two.subscribe(["grp_1"], 0, () => {});
+    await waitFor(() => server.opens.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const states = [one.state, two.state];
+    expect(states.filter((state) => state === "live")).toHaveLength(1);
+    expect(states.filter((state) => state === "connecting")).toHaveLength(1);
+    expect(server.opens).toHaveLength(1);
+    expect([first.active(), second.active()].filter(Boolean)).toHaveLength(1);
+
+    one.close();
+    two.close();
+  });
+});
+
+describe("A reader holds its wire until a promotion", () => {
+  /**
+   * A born reader — never the writer, so never told it was demoted — reaches the
+   * same checkpoint a demoted one does. It stays `connecting`, opens nothing,
+   * runs no rebase (the store it would sweep and seed is the writer's), and
+   * leaves the flush gate closed: an open gate with no loop is a reader that
+   * would post to `/sync/actions` on its next write.
+   */
+  it("never goes live, and keeps its flush gate closed", async () => {
+    const server = stubServer();
+    const locks = stubLocks();
+    vi.stubGlobal("navigator", { locks: { request: locks.request } });
+    const platform = realTimePlatform();
+    const peer = createWebStoreCoordination({ storeKey: STORE, platform });
+    const coordination = createWebStoreCoordination({ storeKey: STORE, platform });
+    vi.unstubAllGlobals();
+    await expect(peer.claim()).resolves.toBe(true);
+
+    const client = createClient({
+      serverUrl: SERVER_URL,
+      actorId: ACTOR_ID,
+      storage: createMemoryAdapter(),
+      fetchImpl: server.fetchImpl,
+      stream: server.factory,
+      platform,
+      coordination,
+      reconnectInitialMs: 1,
+      reconnectMaxMs: 5,
+      replicaSaveIntervalMs: 0,
+    });
+    const backfill = vi.spyOn(client, "backfill");
+
+    client.subscribe(["grp_1"], 0, () => {});
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(client.state).toBe("connecting");
+    expect(server.opens).toHaveLength(0);
+    expect(client.flushScheduler.ready).toBe(false);
+    expect(server.catchUpUrls).toHaveLength(0);
+    expect(backfill).not.toHaveBeenCalled();
+
+    client.close();
+    vi.restoreAllMocks();
+  });
+
+  /**
+   * A writer demoted while its catch-up is in flight is a reader before it
+   * reaches the readiness checkpoint: it must not run the reader-less backfill
+   * and must not release the gate it no longer has a loop to flush from.
+   */
+  it("does not backfill or release the gate for a writer demoted mid-catch-up", async () => {
+    const server = stubServer();
+    const locks = stubLocks();
+    vi.stubGlobal("navigator", { locks: { request: locks.request } });
+    const platform = realTimePlatform();
+    const writerRole = createWebStoreCoordination({ storeKey: STORE, platform });
+    const readerRole = createWebStoreCoordination({ storeKey: STORE, platform });
+    vi.unstubAllGlobals();
+    await expect(writerRole.claim()).resolves.toBe(true);
+    await expect(readerRole.claim()).resolves.toBe(false);
+
+    // The catch-up the writer's rebase phase is waiting on, held until the test
+    // demotes it.
+    let answerCatchUp: () => void = () => {};
+    const catchUpOpen = new Promise<void>((resolve) => {
+      answerCatchUp = resolve;
+    });
+    const catchUps: string[] = [];
+    const fetchImpl = (async (url: string, init: RequestInit = {}) => {
+      if (url.includes("/sync/groups/")) {
+        catchUps.push(url);
+        await catchUpOpen;
+        return emptyCatchUpResponse();
+      }
+      return server.fetchImpl(url, init);
+    }) as unknown as typeof fetch;
+
+    const writer = createClient({
+      serverUrl: SERVER_URL,
+      actorId: ACTOR_ID,
+      storage: createMemoryAdapter(),
+      fetchImpl,
+      stream: server.factory,
+      platform,
+      coordination: writerRole,
+      reconnectInitialMs: 1,
+      reconnectMaxMs: 5,
+      replicaSaveIntervalMs: 0,
+    });
+    const backfill = vi.spyOn(writer, "backfill");
+
+    writer.subscribe(["grp_1"], 0, () => {});
+    await waitFor(() => catchUps.length === 1);
+    writerRole.release();
+    await waitFor(() => writer.state === "reconnecting");
+
+    answerCatchUp();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    // The read-only half the demoted writer did not run, and the gate it did not
+    // open: both belong to the tab that holds the store now.
+    expect(backfill).not.toHaveBeenCalled();
+    expect(writer.flushScheduler.ready).toBe(false);
+    expect(server.opens).toHaveLength(0);
+
+    writer.close();
+    vi.restoreAllMocks();
   });
 });
