@@ -58,7 +58,7 @@ import {
   type PresenceRuntime,
 } from "../presence/presence";
 import { createComponentMigrations, type ComponentMigrations } from "./migrations";
-import { openSSEStream, type SSESubscription } from "./sse";
+import { createSseStreamFactory, type LiveStream, type LiveStreamFactory } from "./stream";
 import {
   actions as actionsPath,
   catchUp as catchUpPath,
@@ -194,6 +194,19 @@ const DEFAULT_RECONNECT_MAX_MS = 60_000;
 const MAX_RECONNECT_ATTEMPTS = 10;
 const DEFAULT_REPLICA_SAVE_EVERY = 100;
 const DEFAULT_REPLICA_SAVE_INTERVAL_MS = 5_000;
+
+/**
+ * Why {@link SyncClient.connectAndDrain} stopped draining. Only `ended` and
+ * `error` carry text for the reconnect log, and the no-stream case carries
+ * none at all, so no error message can be mistaken for it.
+ */
+type DrainOutcome =
+  | { readonly kind: "no-stream" }
+  | { readonly kind: "cancelled" }
+  | { readonly kind: "ended"; readonly reason: string }
+  | { readonly kind: "error"; readonly reason: string };
+
+const NO_STREAM: DrainOutcome = { kind: "no-stream" };
 
 /** What the last replica hydration read and how long it took (#499). */
 export interface ReplicaLoadReport {
@@ -359,6 +372,11 @@ export class SyncClient<
   private readonly reconnectMaxMs: number;
   /** The host seam the client resolves once and threads to everything it owns. */
   private readonly platform: Platform;
+  /**
+   * Where the live feed comes from, and whether this instance runs one at
+   * all (#982). Defaults to the SSE factory over this client's fetch.
+   */
+  private readonly streamFactory: LiveStreamFactory;
 
   private readonly stateMachine = new ConnectionStateMachine();
   /** Active live subscriptions keyed by group-list hash. We allow at most one. */
@@ -511,6 +529,9 @@ export class SyncClient<
     this.results = createQueryResults(this.replica, this.subscriptions);
     const rawFetch = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.fetchImpl = withAbortSignal(rawFetch, this.abortController.signal);
+    this.streamFactory =
+      opts.stream ??
+      createSseStreamFactory({ serverUrl: this.serverUrl, fetchImpl: this.fetchImpl });
     this.reconnectInitialMs = opts.reconnectInitialMs ?? DEFAULT_RECONNECT_INITIAL_MS;
     this.reconnectMaxMs = opts.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
     this.replicaSaveEvery = opts.replicaSaveEvery ?? DEFAULT_REPLICA_SAVE_EVERY;
@@ -676,7 +697,7 @@ export class SyncClient<
   }
 
   /**
-   * Close the active SSE stream and clear the field. Swallows errors
+   * Close the active stream and clear the field. Swallows errors
    * because a half-closed stream is fine when we're tearing down.
    */
   private closeStream(sub: ActiveSubscription): void {
@@ -693,7 +714,7 @@ export class SyncClient<
   }
 
   /**
-   * Open the SSE live stream for the given groups.
+   * Open the live stream for the given groups.
    *
    * Returns an `unsubscribe` function that closes the stream. Internally
    * maintains connection state and reconnects on transient failures using
@@ -1776,16 +1797,17 @@ export class SyncClient<
     // while the stream was gone.
     let reconnect = false;
     while (!sub.cancelled) {
-      const reason = await this.connectAndDrain(sub, reconnect);
+      const outcome = await this.connectAndDrain(sub, reconnect);
       reconnect = true;
-      if (sub.cancelled) return;
+      if (sub.cancelled || outcome.kind === "cancelled") return;
+      if (outcome.kind === "no-stream") return;
       // Hand off to the backoff state machine. The loop only re-enters
       // after `scheduleReconnect`'s timer fires (or never, if we've
       // exceeded the attempt cap). This prevents the previous bug where
       // `while (!sub.cancelled)` re-iterated synchronously after
       // `closeStream`, hammering the server instead of waiting out the
       // intended backoff.
-      const result = this.scheduleReconnect(sub, reason);
+      const result = this.scheduleReconnect(sub, outcome.reason);
       if (result === "giveup" || result === "cancelled") {
         // No later connect will run the checkpoint; let pending writes
         // reach the wire (and fail on their own) instead of hanging held.
@@ -1799,15 +1821,17 @@ export class SyncClient<
   }
 
   /**
-   * Open the SSE stream, drain events until the stream closes or errors,
-   * and return a short reason string for logging. The stream is always
-   * closed in `finally`. Does NOT schedule a reconnect — that's the
+   * Open the live stream and drain it until it closes or errors. The stream is
+   * always closed in `finally`. Does NOT schedule a reconnect — that's the
    * caller's responsibility.
    *
    * `reconnect` marks every connect after the subscription's first, which
    * runs the membership refresh in the rebase phase.
    */
-  private async connectAndDrain(sub: ActiveSubscription, reconnect: boolean): Promise<string> {
+  private async connectAndDrain(
+    sub: ActiveSubscription,
+    reconnect: boolean,
+  ): Promise<DrainOutcome> {
     try {
       // The rebase phase gates the wire so a pending Action cannot post
       // before it has been swept against the missed window (#309). The
@@ -1826,7 +1850,7 @@ export class SyncClient<
         // seeds and drains it.
         if (reconnect && this.handshakeRan) {
           await this.refreshMembership();
-          if (sub.cancelled) return "cancelled";
+          if (sub.cancelled) return { kind: "cancelled" };
         }
         await this.catchUpSubscribed(sub, catchUpId);
       } finally {
@@ -1835,7 +1859,7 @@ export class SyncClient<
         // thrown pass drops them.
         this.preSyncCaptures.delete(catchUpId);
       }
-      if (sub.cancelled) return "cancelled";
+      if (sub.cancelled) return { kind: "cancelled" };
       // A missed window can carry a membership row whose entity content
       // lives in another group's history, so reconcile before going live.
       void this.backfill();
@@ -1844,23 +1868,24 @@ export class SyncClient<
       this.flushScheduler.release();
 
       const cursor = await this.computeResumeCursor(sub);
-      const stream = openSSEStream({
-        serverUrl: this.serverUrl,
+      const stream = this.streamFactory.open({
         groupIds: sub.groupIds,
         cursor,
         actorId: this.actorId,
-        fetchImpl: this.fetchImpl,
       });
+      // No live subscription to keep: the catch-up above is this instance's
+      // whole sync, so the caller's loop rests here.
+      if (stream === null) return NO_STREAM;
       sub.stream = stream;
       this.stateMachine.transition("live");
 
       // Reset backoff only after we've successfully received at least
       // one event from the server — opening the stream object is not
-      // proof of a healthy connection (the fetch can resolve 5xx and
-      // `openSSEStream` will still return; the error surfaces only
-      // when the iterator drains). Resetting on `transition("live")`
-      // used to defeat the attempt cap (every iteration reset to 0
-      // before `scheduleReconnect` could increment past 1).
+      // proof of a healthy connection (a factory can hand back a stream
+      // whose first drain throws; the error surfaces only then).
+      // Resetting on `transition("live")` used to defeat the attempt
+      // cap (every iteration reset to 0 before `scheduleReconnect` could
+      // increment past 1).
       let sawEvent = false;
       for await (const event of stream.events()) {
         if (sub.cancelled) break;
@@ -1870,9 +1895,11 @@ export class SyncClient<
         }
         await this.handleSSEEvent(event, sub);
       }
-      return sub.cancelled ? "cancelled" : "stream closed by server";
+      return sub.cancelled
+        ? { kind: "cancelled" }
+        : { kind: "ended", reason: "stream closed by server" };
     } catch (err) {
-      return errorMessage(err);
+      return { kind: "error", reason: errorMessage(err) };
     } finally {
       this.closeStream(sub);
     }
@@ -2526,7 +2553,7 @@ interface ActiveSubscription {
   groupIds: string[];
   onEvent: (event: SSEEvent) => void;
   cancelled: boolean;
-  stream: SSESubscription | null;
+  stream: LiveStream | null;
   fromGsn: number;
 }
 
