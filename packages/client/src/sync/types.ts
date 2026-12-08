@@ -304,4 +304,15 @@ export interface SyncClientOptions<
    * `timers` option.
    */
   platform?: Platform;
+  /**
+   * Where the live feed comes from, and whether this instance runs one at all
+   * (#982). Defaults to the SSE factory over this client's `serverUrl` and
+   * `fetchImpl`, so a client that passes nothing drains exactly the stream it
+   * always did.
+   *
+   * A factory that answers `null` leaves the client on its catch-up with the
+   * connection state at `connecting`; reporting a feed it does not have is
+   * #986's.
+   */
+  stream?: import("./stream").LiveStreamFactory;
 }

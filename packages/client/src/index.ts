@@ -279,6 +279,14 @@ export type {
 } from "@ebbjs/storage/types";
 
 export {
+  createSseStreamFactory,
+  type LiveStream,
+  type LiveStreamFactory,
+  type SseStreamFactoryOptions,
+  type StreamOpenOptions,
+} from "./sync/stream";
+
+export {
   openSSEStream,
   parseSSEBlock,
   type SSESubscription,
