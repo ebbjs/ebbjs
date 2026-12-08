@@ -316,6 +316,17 @@ export interface SyncClientOptions<
    */
   stream?: import("./stream").LiveStreamFactory;
   /**
+   * Who writes this local store (#985). Defaults to
+   * `createSinglePeerCoordination()` — this instance is the writer, always — so
+   * a client that passes nothing runs exactly the stream it always ran.
+   *
+   * A host that shares one local store across instances supplies an election,
+   * and the one that wins owns the stream while every other instance reports
+   * the streamless path: no live subscription, connection state `connecting`
+   * (see `ConnectionState`).
+   */
+  coordination?: import("./coordination").StoreCoordination;
+  /**
    * The host's app lifecycle (#983). Absent means this host never suspends,
    * which is exactly the path a client took before the seam: no listener, no
    * timers, no transitions.

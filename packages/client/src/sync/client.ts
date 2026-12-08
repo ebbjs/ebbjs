@@ -58,7 +58,13 @@ import {
   type PresenceRuntime,
 } from "../presence/presence";
 import { createComponentMigrations, type ComponentMigrations } from "./migrations";
-import { createSseStreamFactory, type LiveStream, type LiveStreamFactory } from "./stream";
+import {
+  createSseStreamFactory,
+  type LiveStream,
+  type LiveStreamFactory,
+  type StreamOpenOptions,
+} from "./stream";
+import { createSinglePeerCoordination, type StoreCoordination } from "./coordination";
 import {
   actions as actionsPath,
   catchUp as catchUpPath,
@@ -216,9 +222,10 @@ type DrainOutcome =
 const NO_STREAM: DrainOutcome = { kind: "no-stream" };
 
 /**
- * The lifecycle closed the stream under a running drain (#983). Not a failure:
- * no attempt is counted and no timer armed, because the host told us its timers
- * may not run — the wake is what re-enters the loop.
+ * A park closed the stream under a running drain (#983, #985). Not a failure:
+ * no attempt is counted and no timer armed, because either the host told us its
+ * timers may not run or this instance is not the store's writer — a wake, or a
+ * promotion, is what re-enters the loop.
  */
 const PARKED: DrainOutcome = { kind: "parked" };
 
@@ -391,6 +398,12 @@ export class SyncClient<
    * all (#982). Defaults to the SSE factory over this client's fetch.
    */
   private readonly streamFactory: LiveStreamFactory;
+  /**
+   * Who writes this local store (#985). Defaults to the single-peer constant,
+   * so a client that passes no coordination is always the writer.
+   */
+  private readonly coordination: StoreCoordination;
+  private unsubscribeCoordination: (() => void) | null = null;
 
   private readonly stateMachine = new ConnectionStateMachine();
   /** Active live subscriptions keyed by group-list hash. We allow at most one. */
@@ -423,6 +436,23 @@ export class SyncClient<
   private lifecycleWaking = false;
   /** Resolver a parked subscription loop waits on until a wake arrives. */
   private lifecycleWakeResolve: (() => void) | null = null;
+  /**
+   * Whether this instance is parked because it lost the election (#985): the
+   * stream is closed and the flush gate held exactly as a lifecycle park holds
+   * them, but the wake that ends it is a promotion rather than the host's
+   * resume. The host's resume still ends it, because the two parks are the same
+   * wait seen from different sides.
+   */
+  private coordinationSuspended = false;
+  /** Resolver a loop demoted by the election waits on until it is promoted. */
+  private coordinationWakeResolve: (() => void) | null = null;
+  /**
+   * The election's answer this client has already acted on. `onChange` fires
+   * once on subscribe with the current value, so the subscription records this
+   * before it arrives: an instance that starts as a reader was never a writer
+   * and has nothing to demote.
+   */
+  private coordinated = true;
   /**
    * Deterministic content hash of the composed schema. Computed
    * once at construction and advertised as `schema_hash` on every
@@ -572,6 +602,8 @@ export class SyncClient<
     this.streamFactory =
       opts.stream ??
       createSseStreamFactory({ serverUrl: this.serverUrl, fetchImpl: this.fetchImpl });
+    this.coordination = opts.coordination ?? createSinglePeerCoordination();
+    this.coordinated = this.coordination.active();
     this.lifecycle = opts.lifecycle;
     this.reconnectInitialMs = opts.reconnectInitialMs ?? DEFAULT_RECONNECT_INITIAL_MS;
     this.reconnectMaxMs = opts.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
@@ -690,6 +722,13 @@ export class SyncClient<
         void applyLifecycleEvent(event, this.lifecycleActions()).catch(logLifecycleError);
       });
     }
+    this.unsubscribeCoordination = this.coordination.onChange((active) => {
+      // The first notification only reports where this instance starts.
+      if (active === this.coordinated) return;
+      this.coordinated = active;
+      if (active) this.promoteToWriter();
+      else this.demoteToReader();
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -1742,6 +1781,12 @@ export class SyncClient<
     // The host's source outlives the client only if it keeps the listener.
     this.unsubscribeLifecycle?.();
     this.unsubscribeLifecycle = null;
+    // A closed client is not a candidate for the store: going away is what
+    // hands the claim to whichever tab is queued for it.
+    this.unsubscribeCoordination?.();
+    this.unsubscribeCoordination = null;
+    this.coordination.release();
+    this.coordinationSuspended = false;
     // Stop timers and in-flight retries first: no flush should start while
     // the rest of the client is tearing down.
     this.flushScheduler.stop();
@@ -1753,6 +1798,7 @@ export class SyncClient<
     }
     // A parked loop is waiting on a wake that is never coming.
     this.resolveLifecycleWake();
+    this.resolveCoordinationWake();
     // Abort last, so `sub.cancelled` is already set: the reconnect loop's catch
     // then returns instead of arming a reconnect against a torn-down client.
     this.abortController.abort();
@@ -1867,8 +1913,8 @@ export class SyncClient<
       // the condition is a park that landed while this drain was returning:
       // its `finally` already closed the stream, so nothing else would stop
       // the loop from arming a backoff under the suspension.
-      if (outcome.kind === "parked" || this.lifecycleSuspended) {
-        await this.waitForLifecycleWake();
+      if (outcome.kind === "parked" || this.lifecycleSuspended || !this.writingStore()) {
+        await this.waitForParkEnd();
         continue;
       }
       // A wake that found the drain already gone runs the reconnect path in
@@ -1896,7 +1942,7 @@ export class SyncClient<
       await this.waitForReconnectTimer();
       // A lifecycle event clears the timer instead of firing it, so the wait
       // above can end with the app parked: the suspension is the wait now.
-      if (this.lifecycleSuspended) await this.waitForLifecycleWake();
+      if (this.lifecycleSuspended) await this.waitForParkEnd();
       // A park that landed between the drain and the arm above would otherwise
       // leave this timer armed under it. Clearing it unconditionally keeps the
       // invariant local to the wait: whoever armed the timer ends it here, on
@@ -1962,7 +2008,7 @@ export class SyncClient<
       this.flushScheduler.release();
 
       const cursor = await this.computeResumeCursor(sub);
-      const stream = this.streamFactory.open({
+      const stream = this.openStream({
         groupIds: sub.groupIds,
         cursor,
         actorId: this.actorId,
@@ -1986,15 +2032,16 @@ export class SyncClient<
       for await (const event of stream.events()) {
         if (sub.cancelled) break;
         // A park closed the stream from outside the iterator; nothing that is
-        // still arriving belongs to this connection.
-        if (this.lifecycleSuspended) break;
+        // still arriving belongs to this connection. The election is a park
+        // too: an instance that stopped writing the store applies nothing.
+        if (this.lifecycleSuspended || !this.writingStore()) break;
         if (!sawEvent) {
           this.reconnectAttempt = 0;
           sawEvent = true;
         }
         await this.handleSSEEvent(event, sub);
       }
-      if (this.lifecycleSuspended) return PARKED;
+      if (this.lifecycleSuspended || !this.writingStore()) return PARKED;
       return sub.cancelled
         ? { kind: "cancelled" }
         : { kind: "ended", reason: "stream closed by server" };
@@ -2073,9 +2120,26 @@ export class SyncClient<
    * closed for `offline` as well as `suspend`, because a process with no
    * network has nowhere to post to and a retry it cannot run would only make
    * the outbox look stuck.
+   *
+   * The election parks through this same shape (#985): a demoted writer closes
+   * its stream and holds its wire with no attempt spent, and the loop it left
+   * waits on whichever wake is coming.
    */
   private parkForLifecycle(): void {
     this.lifecycleSuspended = true;
+    this.parkConnection();
+  }
+
+  /**
+   * The mechanical half of a park, shared by the host's suspension and the
+   * election's (#985): hold the wire, close the stream, arm nothing, and end the
+   * wait the loop is on so it re-reads which wake it is waiting for.
+   *
+   * Which park this is lives in the two flags, not here, because the two are the
+   * same connection state seen from different sides and their wakes arrive
+   * through different doors.
+   */
+  private parkConnection(): void {
     this.flushScheduler.hold();
     const sub = this.activeSub;
     // No subscription, nothing to park: a client that never subscribed still
@@ -2094,6 +2158,7 @@ export class SyncClient<
     this.clearReconnectTimer();
     this.resolveReconnectWait();
     this.resolveLifecycleWake();
+    this.resolveCoordinationWake();
   }
 
   /**
@@ -2132,15 +2197,116 @@ export class SyncClient<
     // A wake owns the loop's next wait: a backoff timer left armed would fire
     // into the connection this wake is about to reopen.
     this.clearReconnectTimer();
+    // Either park is over, because the app is running again. An instance that
+    // lost the election while the app was away is a reader now, and the
+    // streamless path below is what keeps it from reopening a stream.
+    this.coordinationSuspended = false;
     // The wake releases the loop that already exists rather than starting one
     // beside it: a parked loop and a loop waiting out the backoff each have a
     // wait to resolve, and the released loop re-reads `lifecycleWaking` and
     // reconnects in place. Only a subscription with no loop at all — a wake
     // after a `null` stream, or after the attempt cap — starts one here.
     if (this.resolveLifecycleWake()) return;
+    if (this.resolveCoordinationWake()) return;
     if (this.resolveReconnectWait()) return;
     if (sub.looping) return;
     void this.runSubscriptionLoop(sub);
+  }
+
+  // -------------------------------------------------------------------------
+  // One writer per store (#985)
+  // -------------------------------------------------------------------------
+
+  /**
+   * The caller's factory with the election in front of it: a reader answers
+   * `null`, which is `LiveStreamFactory`'s way of saying this instance runs no
+   * stream (#982). Nothing below this line changes for an instance that is the
+   * writer, so a client with the single-peer default opens exactly what it
+   * always did.
+   */
+  private openStream(options: StreamOpenOptions): LiveStream | null {
+    return this.writingStore() ? this.streamFactory.open(options) : null;
+  }
+
+  /**
+   * Take over the stream this instance may already have.
+   *
+   * Promotion is the reconnect path with a different reason, not a second one:
+   * this instance keeps the replica it has, the same subscription, the same
+   * group cursors and the same outbox. The loop is released or started exactly
+   * as a lifecycle wake releases or starts it, so the catch-up, the membership
+   * refresh and the conflict sweep are the code a transport failure already
+   * runs, and the stream resumes from the cursor the last write published
+   * (ADR 0004 point 8). No baseline, no log replay.
+   */
+  private promoteToWriter(): void {
+    // Cleared first: the loop re-reads it on its way out of the wait, and an
+    // instance the election has given the store back is not parked at all.
+    this.coordinationSuspended = false;
+    const sub = this.activeSub;
+    // Nothing to reopen. The demotion's gate was let go by whoever ended the
+    // subscription — `cancelSubscription` releases it, and `close()` stops the
+    // scheduler — so this is not the place to release it a second time.
+    if (sub === null || sub.cancelled) return;
+    // Parked: the app is away and the wake owns reopening the stream, so the
+    // resume must not undo a suspension the host has not answered yet.
+    if (this.lifecycleSuspended) return;
+    if (this.stateMachine.state !== "live") this.stateMachine.transition("connecting");
+    // The wake flag, not a second one: a promotion re-runs the same reconnect,
+    // so it wants the same membership refresh a wake asks for.
+    this.lifecycleWaking = true;
+    if (this.resolveCoordinationWake()) return;
+    if (this.resolveReconnectWait()) return;
+    if (sub.looping) return;
+    void this.runSubscriptionLoop(sub);
+  }
+
+  /**
+   * Stop writing this store without treating it as a failure.
+   *
+   * A writer that lost the election parks through the same shape a suspension
+   * uses — stream closed, wire held, no attempt spent, no timer armed — because
+   * for the connection the two are the same fact. What differs is what the
+   * wait is for, and `coordinationSuspended` is what records it.
+   */
+  private demoteToReader(): void {
+    this.coordinationSuspended = true;
+    this.parkConnection();
+  }
+
+  /**
+   * Wait for whichever park actually applies, and for neither when one has
+   * already ended: the host's resume ends a suspension, a promotion ends a
+   * demotion, and a loop released a microtask after its stream closed must read
+   * its inputs again rather than arm a resolver nobody is left to call.
+   */
+  private waitForParkEnd(): Promise<void> {
+    if (this.lifecycleSuspended) return this.waitForLifecycleWake();
+    if (this.coordinationSuspended) return this.waitForCoordinationWake();
+    return Promise.resolve();
+  }
+
+  private waitForCoordinationWake(): Promise<void> {
+    return new Promise<void>((resolve) => {
+      this.coordinationWakeResolve = resolve;
+    });
+  }
+
+  private resolveCoordinationWake(): boolean {
+    const resolve = this.coordinationWakeResolve;
+    if (resolve === null) return false;
+    this.coordinationWakeResolve = null;
+    resolve();
+    return true;
+  }
+
+  /**
+   * Whether this instance may run a stream at all. The election answers it, not
+   * this client's own park: a client that is awake, was never demoted and has
+   * lost the election still must not open a stream the winner already owns.
+   */
+  private writingStore(): boolean {
+    return this.coordination.active();
   }
 
   private waitForLifecycleWake(): Promise<void> {
