@@ -66,6 +66,46 @@ _Avoid_: queue, pending writes
 Two Updates to a field that the merge rule cannot order without losing one.
 _Avoid_: collision, clash
 
+### One writer per store
+
+**Local store**:
+The durable state one app keeps on one machine — its entity store, action log,
+cursors and outbox — shared by every instance of that app on that machine: every
+tab of one origin pointed at the same server and app. One instance writes it and
+the others read through it (ADR 0003). Not the `_Avoid_` sense of _store_ on
+_Replica_: a replica is one instance's in-memory copy of the groups it is
+subscribed to, while the local store outlives the instance and is what the
+instances share.
+_Avoid_: database, IndexedDB, per-tab store, cache
+
+**Writer**:
+The one instance allowed to write a local store: it owns the live stream,
+applies inbound Actions, and writes the rows and indexes the others read. _The
+writer_ is per local store, never per actor or per group.
+_Avoid_: leader, primary, owner, master
+
+**Reader**:
+Every instance of a local store that is not its writer. It runs no stream and
+fetches no window of its own; it reads what the writer published, and becomes
+the writer only when the writer claim moves to it.
+_Avoid_: follower, secondary, mirror, replica
+
+**Election**:
+The host-supplied mechanism — Web Locks, a broadcast lease — that decides which
+instance holds the writer claim and tells the others when it moves. A host with
+a single instance has none: it is the writer as a constant, not the winner of an
+uncontested election.
+_Avoid_: vote, consensus, leader election, lock
+
+**Writer claim**:
+The store-wide claim `StoreCoordination.claim()` makes: "let me write this local
+store", granted to one instance at a time. The client asks on `subscribe()`, and
+a refusal leaves it a _Reader_ until a promotion. Distinct from a _Lease_, which
+is a per-component counted claim on one row's value inside one instance: a
+writer claim decides who writes the store, a lease decides who keeps a value
+_Resident_. The method keeps the name because #985 fixed the interface.
+_Avoid_: lock, ownership, lease, leader
+
 ### Presence
 
 **Presence**:
