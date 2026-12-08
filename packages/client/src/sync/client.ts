@@ -546,6 +546,11 @@ export class SyncClient<
       versions: { declared: (component) => this.registry.versionOf(component) },
       readComponent: (id) => this.readStoredComponent(id),
       residencyTtlMs: opts.residencyTtlMs,
+      // One host answer for the whole client, the replica's residency timers
+      // included: they are the largest timer population on the core path, and
+      // an expiry is measured against the same clock as everything else.
+      timers: this.platform.timers,
+      now: this.platform.now,
     });
     this.componentMigrations =
       opts.schema?._migrations === undefined
