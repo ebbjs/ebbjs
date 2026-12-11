@@ -51,7 +51,7 @@
     "benchmark": "tsx src/benchmark/run.ts",
     "benchmark:map-field": "tsx src/benchmark/map-field.ts",
     "bundle-check": "tsx scripts/bundle-check.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
     "lint": "pnpm --root ../../ lint",
     "lint:fix": "pnpm --root ../../ lint:fix",
     "fmt": "pnpm --root ../../ fmt",

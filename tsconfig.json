@@ -1,5 +1,9 @@
 {
   "files": [],
+  // `www` is deliberately absent. It is an Astro site whose tsconfig needs the
+  // `.astro/types.d.ts` that only `astro sync` writes, which build mode cannot
+  // run; `pnpm typecheck` covers it by running www's own script. See
+  // scripts/typecheck.mjs.
   "references": [
     {
       "path": "./packages/client"
@@ -14,7 +18,7 @@
       "path": "./packages/react"
     },
     {
-      "path": "./packages/www"
+      "path": "./packages/storage"
     },
     {
       "path": "./packages/schema"

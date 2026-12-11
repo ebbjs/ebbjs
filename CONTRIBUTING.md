@@ -76,13 +76,17 @@ pnpm install          # hooks, commit.template, and a shared ebb_server/deps (sc
 pnpm setup:ebb-server # install Elixir system deps (see scripts/setup-ebb-server.sh)
 pnpm build            # build every package — required before pnpm test
 pnpm test             # run the test suite
-pnpm typecheck        # typecheck (root-level project references)
+pnpm typecheck        # typecheck every package, no build needed
 pnpm core:build       # rebuild a single package
 ```
 
 Tests import sibling workspaces through their built `dist/` entry points, so
 `pnpm build` is a prerequisite for `pnpm test`. The root `pretest` hook checks
 for missing build output and points back here if you skipped it.
+
+`pnpm typecheck` is the exception: the `tsconfig.typecheck.json` files map
+sibling packages to their sources, so it runs on a fresh checkout without a
+build. It covers every package, `www` included (`astro sync` runs first).
 
 See `ebb_server/README.md` for the Elixir server's own setup notes.
 

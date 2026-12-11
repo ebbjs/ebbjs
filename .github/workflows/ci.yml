@@ -334,14 +334,16 @@ jobs:
           node-version: "22"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm tsc --noEmit
+      # Prints the package list it checked, so a run that checked nothing is
+      # visible in the log rather than green. See issue #1044.
+      - name: Type check the packages
+        run: pnpm typecheck
       - name: Type check the functions packages
         run: |
           pnpm --filter @ebbjs/functions-protocol typecheck
           pnpm --filter @ebbjs/functions-runtime typecheck
           pnpm --filter @ebbjs/server typecheck
           pnpm --filter @ebbjs/runner typecheck
-          pnpm --filter @ebbjs/cli typecheck
 
   typescript-lint:
     name: Lint
@@ -388,6 +390,11 @@ jobs:
           key: v2-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ebb_server/mix.lock', 'ebb_server/config/*.exs', 'ebb_server/lib/**/*.ex', 'ebb_server/priv/**') }}
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      - name: Type check in build mode
+        # The root references, followed. Unlike the per-package check this needs
+        # the built dist, which is why it lives here and not in the Type Check
+        # job. www is out of the root references, so this is green. Issue #1044.
+        run: pnpm typecheck:build
       - name: Type check the client and the functions example
         run: |
           pnpm --filter @ebbjs/client typecheck
