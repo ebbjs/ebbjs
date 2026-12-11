@@ -10,6 +10,12 @@ with `published: true` (the frontmatter default is `false`, so drafts stay
 private), `getDocs()` returns docs entries that are not `published: false`. The
 listing pages, the entry pages, and the OG card endpoints all read through it.
 
+## Embedding
+
+`public/_headers` sends `Content-Security-Policy: frame-ancestors *` rather
+than `X-Frame-Options: DENY`: the site is meant to be iframed. Restrict the
+`frame-ancestors` source list to specific origins if that is ever too broad.
+
 ## Environment
 
 Both are public (inlined into the client bundle at build time) and optional.
