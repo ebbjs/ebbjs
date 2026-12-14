@@ -16,6 +16,16 @@ defmodule EbbServer.Storage.DirtyTracker do
   and survives, so the next read re-materializes instead of serving
   stale data forever.
 
+  ## Model index
+
+  The primary table stays keyed by entity id, because `dirty_generation/2`
+  and the compare-and-clear are per entity and must remain one atomic ETS
+  operation. A second `:bag` table keyed by model, with `{entity_id, mark}`
+  values, makes a model scan read only that model's rows instead of the
+  whole dirty set. The mark in the index lets a clear remove exactly the
+  entry it observed, and a re-mark writes the index before the primary row,
+  so a marked entity is never missing from its model's scan.
+
   ## Provisional marks
 
   The Writer commits before it can mark a batch, so a plain post-commit
@@ -30,6 +40,7 @@ defmodule EbbServer.Storage.DirtyTracker do
   use GenServer
 
   @default_dirty_set_name :ebb_dirty_set
+  @index_suffix "_by_model"
 
   @type entity_mark :: {entity_id :: String.t(), model :: String.t() | nil}
   @type t :: %__MODULE__{
@@ -63,8 +74,17 @@ defmodule EbbServer.Storage.DirtyTracker do
     # Matched on the id and this batch's generation, not on the model: a
     # `nil` model in the batch never replaced the model the mark preserved,
     # so the mark's model is not the batch's to predict.
+    index = index_table(dirty_set)
+
     Enum.each(entities, fn {id, _model} ->
-      :ets.match_delete(dirty_set, {id, :_, {:pending, generation}})
+      case :ets.lookup(dirty_set, id) do
+        [{^id, model, {:pending, ^generation} = pending_mark}] ->
+          :ets.delete_object(dirty_set, {id, model, pending_mark})
+          delete_index_mark(index, model, id, pending_mark)
+
+        _ ->
+          :ok
+      end
     end)
 
     :ok
@@ -73,11 +93,13 @@ defmodule EbbServer.Storage.DirtyTracker do
   @spec settle_all_pending(atom()) :: :ok
   def settle_all_pending(dirty_set \\ @default_dirty_set_name) do
     generation = :erlang.unique_integer([:monotonic, :positive])
+    index = index_table(dirty_set)
 
     dirty_set
     |> :ets.tab2list()
     |> Enum.each(fn
-      {entity_id, model, {:pending, _}} ->
+      {entity_id, model, {:pending, _} = pending_mark} ->
+        replace_index_mark(index, entity_id, {model, pending_mark}, model, generation)
         :ets.insert(dirty_set, {entity_id, model, generation})
 
       _settled ->
@@ -121,23 +143,26 @@ defmodule EbbServer.Storage.DirtyTracker do
   # No default for `dirty_set`: a two-arity call must not silently pass a
   # table where a generation is expected.
   def clear_dirty(entity_id, observed_generation, dirty_set) do
-    :ets.select_delete(dirty_set, [{{entity_id, :_, observed_generation}, [], [true]}])
+    index = index_table(dirty_set)
+
+    case :ets.lookup(dirty_set, entity_id) do
+      [{^entity_id, model, ^observed_generation}] ->
+        :ets.select_delete(dirty_set, [{{entity_id, :_, observed_generation}, [], [true]}])
+        delete_index_mark(index, model, entity_id, observed_generation)
+
+      _ ->
+        :ok
+    end
+
     :ok
   end
 
   @spec reset(atom()) :: :ok
   def reset(dirty_set \\ @default_dirty_set_name) do
-    case :ets.info(dirty_set, :name) do
-      :undefined ->
-        :ets.new(dirty_set, [:set, :public, :named_table])
-
-      _ ->
-        try do
-          :ets.delete_all_objects(dirty_set)
-        rescue
-          ArgumentError -> :ets.new(dirty_set, [:set, :public, :named_table])
-        end
-    end
+    ensure_table(dirty_set, [:set, :public, :named_table])
+    ensure_table(index_table(dirty_set), [:bag, :public, :named_table])
+    clear_table(dirty_set)
+    clear_table(index_table(dirty_set))
 
     :ok
   end
@@ -145,12 +170,19 @@ defmodule EbbServer.Storage.DirtyTracker do
   @spec dirty_entity_ids_for_models([String.t()], atom()) :: [String.t()]
   def dirty_entity_ids_for_models(models, dirty_set \\ @default_dirty_set_name)
       when is_list(models) do
-    match_spec =
-      models
-      |> Enum.uniq()
-      |> Enum.map(fn model -> {{:"$1", model, :_}, [], [:"$1"]} end)
+    index = index_table(dirty_set)
 
-    :ets.select(dirty_set, match_spec)
+    models
+    |> Enum.uniq()
+    |> Enum.flat_map(fn model ->
+      case :ets.info(index, :name) do
+        :undefined ->
+          []
+
+        _ ->
+          :ets.select(index, [{{model, {:"$1", :_}}, [], [:"$1"]}])
+      end
+    end)
   end
 
   @spec dirty_entity_ids_for_model(String.t(), atom()) :: [String.t()]
@@ -168,18 +200,77 @@ defmodule EbbServer.Storage.DirtyTracker do
     # `dirty_entity_ids_for_model/2`. Update the mark alone and keep whatever
     # model the row already carries; `insert_new` covers an id with no mark
     # yet, and losing that race re-runs the model-preserving update.
-    unless :ets.update_element(dirty_set, id, {3, mark}) do
-      unless :ets.insert_new(dirty_set, {id, nil, mark}) do
+    index = index_table(dirty_set)
+
+    case :ets.lookup(dirty_set, id) do
+      [{^id, model, old_mark}] ->
+        replace_index_mark(index, id, {model, old_mark}, model, mark)
         :ets.update_element(dirty_set, id, {3, mark})
-      end
+
+      [] ->
+        unless :ets.insert_new(dirty_set, {id, nil, mark}) do
+          insert_mark(dirty_set, id, nil, mark)
+        end
     end
 
     :ok
   end
 
   defp insert_mark(dirty_set, id, model, mark) do
+    index = index_table(dirty_set)
+
+    # Write the index entry first: an entity can then be missing from the
+    # model scan only before its mark exists, never after.
+    replace_index_mark(index, id, lookup_mark(dirty_set, id), model, mark)
     :ets.insert(dirty_set, {id, model, mark})
     :ok
+  end
+
+  defp lookup_mark(dirty_set, id) do
+    case :ets.lookup(dirty_set, id) do
+      [{^id, model, mark}] -> {model, mark}
+      [] -> {nil, nil}
+    end
+  end
+
+  # `nil` model means "keep the model this row already carries", so a nil
+  # replacement never removes an index entry.
+  defp replace_index_mark(_index, _id, _old, nil, _mark), do: :ok
+
+  defp replace_index_mark(index, id, {old_model, old_mark}, model, mark) do
+    :ets.insert(index, {model, {id, mark}})
+
+    unless old_model == model and old_mark == mark do
+      delete_index_mark(index, old_model, id, old_mark)
+    end
+  end
+
+  defp delete_index_mark(_index, nil, _id, _mark), do: :ok
+
+  defp delete_index_mark(index, model, id, mark) do
+    :ets.delete_object(index, {model, {id, mark}})
+  end
+
+  defp index_table(dirty_set), do: :"#{dirty_set}#{@index_suffix}"
+
+  defp ensure_table(name, opts) do
+    case :ets.info(name, :name) do
+      :undefined ->
+        try do
+          :ets.new(name, opts)
+        rescue
+          ArgumentError -> :ok
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp clear_table(name) do
+    :ets.delete_all_objects(name)
+  rescue
+    ArgumentError -> :ok
   end
 
   @impl true
@@ -187,17 +278,20 @@ defmodule EbbServer.Storage.DirtyTracker do
     dirty_set = Keyword.get(opts, :dirty_set, @default_dirty_set_name)
     :persistent_term.put({__MODULE__, :dirty_set}, dirty_set)
     :ets.new(dirty_set, [:set, :public, :named_table])
+    :ets.new(index_table(dirty_set), [:bag, :public, :named_table])
 
     {:ok, %__MODULE__{dirty_set: dirty_set}}
   end
 
   @impl true
   def terminate(_reason, state) do
-    try do
-      :ets.delete(state.dirty_set)
-    rescue
-      ArgumentError -> :ok
-    end
+    Enum.each([state.dirty_set, index_table(state.dirty_set)], fn table ->
+      try do
+        :ets.delete(table)
+      rescue
+        ArgumentError -> :ok
+      end
+    end)
 
     :ok
   end
