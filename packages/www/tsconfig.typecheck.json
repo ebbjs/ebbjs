@@ -1,0 +1,5 @@
+{
+  // Same config: `www` imports no sibling package, and the astro base already
+  // includes the `.astro/types.d.ts` that `astro sync` writes.
+  "extends": "./tsconfig.json"
+}

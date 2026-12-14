@@ -1,0 +1,4 @@
+{
+  "extends": ["./tsconfig.json", "../../tsconfig.typecheck.json"],
+  "exclude": ["dist", "node_modules", "src/test/**"]
+}

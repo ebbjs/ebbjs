@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "astro dev",
     "build": "astro build",
-    "preview": "astro preview"
+    "preview": "astro preview",
+    "typecheck": "astro sync && tsc --noEmit -p tsconfig.typecheck.json"
   },
   "dependencies": {
     "@astrojs/mdx": "^4.2.6",

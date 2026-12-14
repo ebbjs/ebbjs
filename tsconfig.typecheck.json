@@ -1,0 +1,26 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "baseUrl": ".",
+    "rootDir": ".",
+    "paths": {
+      "@ebbjs/cli": ["packages/cli/src/index.ts"],
+      "@ebbjs/client": ["packages/client/src/index.ts"],
+      "@ebbjs/codemirror": ["packages/codemirror/src/index.ts"],
+      "@ebbjs/core": ["packages/core/src/index.ts"],
+      "@ebbjs/core/*": ["packages/core/src/*/index.ts"],
+      "@ebbjs/functions-protocol": ["packages/functions-protocol/src/index.ts"],
+      "@ebbjs/functions-protocol/*": ["packages/functions-protocol/src/*.ts"],
+      "@ebbjs/functions-runtime": ["packages/functions-runtime/src/index.ts"],
+      "@ebbjs/react": ["packages/react/src/index.ts"],
+      "@ebbjs/runner": ["packages/runner/src/index.ts"],
+      "@ebbjs/schema": ["packages/schema/src/index.ts"],
+      "@ebbjs/server": ["packages/server/src/index.ts"],
+      "@ebbjs/storage": ["packages/storage/src/index.ts"],
+      "@ebbjs/storage/*": ["packages/storage/src/*/index.ts"],
+      "@ebbjs/testing": ["packages/testing/src/index.ts"],
+      "@ebbjs/write": ["packages/write/src/index.ts"]
+    }
+  }
+}

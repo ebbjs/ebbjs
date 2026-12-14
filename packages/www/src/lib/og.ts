@@ -1,4 +1,5 @@
 import type { APIRoute, GetStaticPaths } from "astro";
+import type { ReactNode } from "react";
 import satori from "satori";
 import { Resvg } from "@resvg/resvg-js";
 import { readFile } from "node:fs/promises";
@@ -325,7 +326,9 @@ export async function renderOgImage(options: OgCardOptions): Promise<Response> {
   const fonts = await loadFonts();
   const tree = buildOgCard(options);
 
-  const svg = await satori(tree, {
+  // Satori's input is a React element, but the tree here is an element-shaped
+  // literal; the React types want a `key` the renderer does not read.
+  const svg = await satori(tree as ReactNode, {
     width: 1200,
     height: 630,
     fonts: [
@@ -345,7 +348,7 @@ export async function renderOgImage(options: OgCardOptions): Promise<Response> {
   });
   const png = resvg.render().asPng();
 
-  return new Response(png, {
+  return new Response(new Uint8Array(png), {
     headers: { "Content-Type": "image/png" },
   });
 }
