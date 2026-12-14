@@ -328,22 +328,44 @@ defmodule EbbServer.Storage.Writer do
 
   # Ranges above the applied set are replayed even when the log stored
   # nothing at them, because the caches may still be missing a range whose
-  # write landed and was then abandoned.
+  # write landed and was then abandoned. A GSN with no stored Action has
+  # nothing to replay, so it is vacuously applied and recorded with its
+  # neighbours rather than left as a permanent hole.
   defp replay_tail(applied, max_gsn, tables, rocks_name) do
-    Enum.each(action_ranges(rocks_name, max_gsn), fn {first, last} ->
-      unless AppliedRanges.applied?(last, applied) do
-        apply_replayed_range(first, last, tables, rocks_name)
-        # Recorded only now, so a replay that raises leaves the range
-        # unclaimed and the next start retries it rather than skipping it.
-        AppliedRanges.record(first, last, applied)
-      end
-    end)
+    if AppliedRanges.applied?(max_gsn, applied) do
+      :ok
+    else
+      [{scan_from, _} | _] = missing = AppliedRanges.gaps(max_gsn, applied)
 
-    :ok
+      # Only the uncovered prefix needs scanning: everything below it is
+      # already known to have reached the caches.
+      stored = action_ranges(rocks_name, scan_from, max_gsn)
+
+      Enum.each(missing, fn gap ->
+        replay_gap(stored, gap, tables, rocks_name)
+
+        # Recorded only now, after every stored Action in the gap applied.
+        # A gap with no stored Action reaches here without a replay and is
+        # still recorded, because it has nothing to apply.
+        {first, last} = gap
+        AppliedRanges.record(first, last, applied)
+      end)
+
+      :ok
+    end
   end
 
-  defp action_ranges(rocks_name, max_gsn) do
-    ActionLog.read(0, max_gsn, rocks_name: rocks_name)
+  defp replay_gap(stored, {first, last}, tables, rocks_name) do
+    stored
+    |> Enum.map(fn {stored_first, stored_last} ->
+      {max(stored_first, first), min(stored_last, last)}
+    end)
+    |> Enum.filter(fn {from, to} -> from <= to end)
+    |> Enum.each(fn {from, to} -> apply_replayed_range(from, to, tables, rocks_name) end)
+  end
+
+  defp action_ranges(rocks_name, from_gsn, max_gsn) do
+    ActionLog.read(from_gsn, max_gsn, rocks_name: rocks_name)
     |> Enum.map(& &1["gsn"])
     |> Enum.reduce([], fn gsn, acc ->
       case acc do
