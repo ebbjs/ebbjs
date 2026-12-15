@@ -57,6 +57,16 @@ defmodule EbbServer.Storage.DirtyTrackerTest do
       assert DirtyTracker.dirty?("eg_1", dirty_set)
     end
 
+    test "a re-mark under another model moves the id to that model" do
+      %{dirty_set: dirty_set} = with_isolated_tracker()
+
+      :ok = DirtyTracker.mark_dirty_batch([{"eg_1", "membership"}], dirty_set)
+      :ok = DirtyTracker.mark_dirty_batch([{"eg_1", "grant"}], dirty_set)
+
+      assert DirtyTracker.dirty_entity_ids_for_model("membership", dirty_set) == []
+      assert DirtyTracker.dirty_entity_ids_for_model("grant", dirty_set) == ["eg_1"]
+    end
+
     test "a nil model is recorded for an id with no earlier mark" do
       %{dirty_set: dirty_set} = with_isolated_tracker()
 
@@ -64,6 +74,18 @@ defmodule EbbServer.Storage.DirtyTrackerTest do
 
       assert DirtyTracker.dirty?("unknown_1", dirty_set)
       assert DirtyTracker.dirty_entity_ids_for_model("membership", dirty_set) == []
+    end
+
+    test "a repeated id in one batch keeps one index entry" do
+      %{dirty_set: dirty_set} = with_isolated_tracker()
+
+      :ok =
+        DirtyTracker.mark_dirty_batch(
+          [{"todo_abc", "todo"}, {"todo_abc", "todo"}],
+          dirty_set
+        )
+
+      assert DirtyTracker.dirty_entity_ids_for_model("todo", dirty_set) == ["todo_abc"]
     end
 
     test "ids in one batch share the batch generation" do
@@ -139,6 +161,7 @@ defmodule EbbServer.Storage.DirtyTrackerTest do
 
       :ok = DirtyTracker.clear_pending_batch([{"todo_abc", "todo"}], generation, dirty_set)
       refute DirtyTracker.dirty?("todo_abc", dirty_set)
+      assert DirtyTracker.dirty_entity_ids_for_model("todo", dirty_set) == []
     end
 
     test "clear_pending_batch/3 leaves a settled mark in place" do
@@ -203,6 +226,7 @@ defmodule EbbServer.Storage.DirtyTrackerTest do
       DirtyTracker.clear_dirty("todo_abc", observed, dirty_set)
 
       refute DirtyTracker.dirty?("todo_abc", dirty_set)
+      assert DirtyTracker.dirty_entity_ids_for_model("todo", dirty_set) == ["todo_xyz"]
       assert DirtyTracker.dirty?("todo_xyz", dirty_set)
     end
 
@@ -221,6 +245,7 @@ defmodule EbbServer.Storage.DirtyTrackerTest do
 
       assert DirtyTracker.dirty?("todo_abc", dirty_set)
       assert DirtyTracker.dirty_generation("todo_abc", dirty_set) == newer
+      assert DirtyTracker.dirty_entity_ids_for_model("todo", dirty_set) == ["todo_abc"]
     end
 
     test "does not delete a live mark with a stale or nil observation" do
@@ -256,6 +281,7 @@ defmodule EbbServer.Storage.DirtyTrackerTest do
       refute DirtyTracker.dirty?("todo_1", dirty_set)
       refute DirtyTracker.dirty?("todo_2", dirty_set)
       refute DirtyTracker.dirty?("todo_3", dirty_set)
+      assert DirtyTracker.dirty_entity_ids_for_model("todo", dirty_set) == []
     end
 
     test "creates dirty set if it does not exist" do
@@ -266,6 +292,7 @@ defmodule EbbServer.Storage.DirtyTrackerTest do
       refute DirtyTracker.dirty?("todo_x", unique_name)
       :ok = DirtyTracker.mark_dirty_batch([{"todo_x", "todo"}], unique_name)
       assert DirtyTracker.dirty?("todo_x", unique_name)
+      assert DirtyTracker.dirty_entity_ids_for_model("todo", unique_name) == ["todo_x"]
     end
   end
 
@@ -370,6 +397,19 @@ defmodule EbbServer.Storage.DirtyTrackerTest do
       :ok = DirtyTracker.mark_dirty_batch([{"todo_1", "todo"}], dirty_set)
 
       assert DirtyTracker.dirty_entity_ids_for_models([], dirty_set) == []
+    end
+
+    test "falls back to the primary table when the model index is absent" do
+      dirty_set = :"test_primary_only_#{System.unique_integer([:positive])}"
+      :ets.new(dirty_set, [:set, :public, :named_table])
+
+      :ets.insert(dirty_set, {"todo_abc", "todo", 1})
+      :ets.insert(dirty_set, {"post_xyz", "post", 2})
+
+      assert DirtyTracker.dirty_entity_ids_for_model("todo", dirty_set) == ["todo_abc"]
+
+      assert DirtyTracker.dirty_entity_ids_for_models(["todo", "post"], dirty_set)
+             |> Enum.sort() == ["post_xyz", "todo_abc"]
     end
   end
 
