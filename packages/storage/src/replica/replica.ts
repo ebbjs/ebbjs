@@ -1153,12 +1153,16 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     );
   };
 
+  const throwIfMissing = (id: string, components: readonly string[]): void => {
+    const missing = carriedButAbsent(id, components);
+    if (missing.length > 0) throw new MissingComponentError(id, missing);
+  };
+
   const read = async (id: string, components: readonly string[]): Promise<Entity | null> => {
     await Promise.all(components.map((component) => materialize(id, component)));
     const row = get(id) ?? null;
     if (row === null) return null;
-    const missing = carriedButAbsent(id, components);
-    if (missing.length > 0) throw new MissingComponentError(id, missing);
+    throwIfMissing(id, components);
     return row;
   };
 
@@ -1181,8 +1185,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     }
     try {
       await Promise.all(holds.map(({ component }) => materialize(id, component)));
-      const missing = carriedButAbsent(id, components);
-      if (missing.length > 0) throw new MissingComponentError(id, missing);
+      throwIfMissing(id, components);
     } catch (thrown) {
       for (const { component, release } of holds) {
         release();

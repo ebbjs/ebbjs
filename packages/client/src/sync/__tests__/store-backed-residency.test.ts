@@ -807,7 +807,7 @@ describe("a read that cannot supply a carried component fails loudly (#974)", ()
     vi.spyOn(storage.entities, "readComponent").mockImplementation(async (id, component) =>
       id === noteId && component === bodyComponentName ? undefined : stored(id, component),
     );
-    return { client, noteId };
+    return { client, noteId, storage };
   };
 
   // `SelectedEntityRow` over a map-shaped field exceeds TS's instantiation
@@ -857,6 +857,15 @@ describe("a read that cannot supply a carried component fails loudly (#974)", ()
     expect(row).toMatchObject({ id: noteId, title: "One" });
   });
 
+  it("a resident row still answers a selection that avoids the missing component", async () => {
+    const { client, noteId } = await withUnsuppliedBody();
+    expect(client.replica.get(noteId)).toBeDefined();
+
+    const row = await getSelected(client, noteId, { title: true });
+
+    expect(row).toMatchObject({ id: noteId, title: "One" });
+  });
+
   it("a query projection rejects instead of projecting a partial row", async () => {
     const { client, noteId } = await withUnsuppliedBody();
 
@@ -894,5 +903,20 @@ describe("a read that cannot supply a carried component fails loudly (#974)", ()
 
     expect(failure).toBeInstanceOf(MissingComponentError);
     expect(failure).toMatchObject({ entityId: noteId, components: [bodyComponentName] });
+  });
+
+  it("a row the replica cannot rebuild rejects through the store read", async () => {
+    const { client, noteId, storage } = await withUnsuppliedBody();
+    client.replica.evict([noteId]);
+    // With nothing left to install, hold cannot rebuild the row and the read
+    // falls all the way through to the store's component index.
+    vi.mocked(storage.entities.readComponent).mockImplementation(async () => undefined);
+
+    const failure = await client.note.get(noteId).catch((thrown: unknown) => thrown);
+
+    expect(failure).toBeInstanceOf(MissingComponentError);
+    const error = failure as MissingComponentError;
+    expect(error.entityId).toBe(noteId);
+    expect(error.components).toEqual(expect.arrayContaining([bodyComponentName, "note/title"]));
   });
 });
