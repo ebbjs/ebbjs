@@ -44,7 +44,7 @@ needed it. #980 measured the cost of that shape and rejected it:
    store is the materialized current state a reader may read directly. A writer
    writes a component before it publishes the revision that names it (#970).
    The writer applies each component's Updates in delivery order, matching the
-   materialization that produces the revision; the legacy gsn-sorted replay in
+   apply that produces the revision; the legacy gsn-sorted replay in
    `EntityStore.get` is the dual read path #1038 deletes.
 5. A replica's row index and saved record are fast paths over the same data.
    Neither substitutes for the stored value, and neither is the shared store.

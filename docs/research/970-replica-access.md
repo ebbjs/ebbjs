@@ -30,8 +30,8 @@ builds against. The decision itself is recorded in
   #981 deletes. One new step beside `ingest` — `mirror(entries, changes)` — is the whole seam.
 - **[decision] One unit crosses the boundary:** the row index entry — #971's `RowEntry`, which is
   also the element of #977's row-list snapshot. A batch carries the writer's own `ReplicaChange`s
-  plus the entries of the rows whose index moved. The reader classifies nothing and applies nothing;
-  it runs the writer's own `index.set` over the entry.
+  plus the entries of the rows whose index moved. The reader classifies nothing and applies no
+  Actions; it runs the writer's own `index.set` over the entry.
 - **[decision] Values the index does not hold come from the durable store** (#980), read-only for a
   reader. Nothing about a value crosses the boundary.
 - **The price is one row index per tab.** **[measured]** 3.8 MB of JSON and 13.6 MB of V8 heap at
@@ -290,7 +290,7 @@ keeps mobile and one-tab web on exactly today's path.
 
 1. **Durable before announced.** A revision is published only after the values it names are durable,
    so a reader at that revision can serve them and a writer can die at any point.
-2. **The feed carries the index, not the log apply.** Entries plus the writer's own changes, never
+2. **The feed carries the index, not the materialized log.** Entries plus the writer's own changes, never
    Actions. A reader classifies nothing and materializes nothing; its only derivation is the
    `index.set` both sides run.
 3. **Revisions are the writer's.** A change keeps the revision it was journalled at; a batch reports
@@ -327,8 +327,8 @@ connection, and the replica's revision is not a promise about the writer's.
 ## What #986 builds, and what a reader does not do
 
 Builds: the split above, `createMirrorReplica`, the single-instance `IndexFeed`, the web transport
-(#985's coordination is the same seam), and the reader's client wiring — no stream, no apply of
-Actions, no `loadReplica`, no `persistReplica`, no scope eviction, no backfill, no seed, no group listing. Those
+(#985's coordination is the same seam), and the reader's client wiring — no stream, no
+materialization, no `loadReplica`, no `persistReplica`, no scope eviction, no backfill, no seed, no group listing. Those
 stay writer-only, and the writer's effects reach a reader as entries and changes like any other.
 
 Two durable-store reads stay available to a reader because they read only the store: `history()` and

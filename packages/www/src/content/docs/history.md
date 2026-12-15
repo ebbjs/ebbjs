@@ -29,7 +29,7 @@ interface HistoryEvent {
 
 `changes` uses the same field-path vocabulary as the conflict view ([Offline conflicts](/docs/conflicts)): one entry per differing position, with `component` (the full `<model>/<field>` name), `path` (the map keys from the component root, empty for a whole component), `before`, `after`, and `kind` (`added` / `removed` / `changed`). The diff is the shared projection — a map-key edit is a `path` entry, not a whole-map replacement. A create has no before row, so it reports each top-level field once as `added` (a whole map is one position); `path` entries appear once both rows hold the map.
 
-`methods` lists the entity's Update methods in the Action, each once and in first-seen order. It is what makes a delete legible: `applyUpdate` keeps a deleted row's fields, so a delete produces `methods: ["delete"]` with `changes: []`, not "every field removed". A method records what the Action attempted, so a patch materialization rejected (against a tombstoned or absent row) also appears with `changes: []`.
+`methods` lists the entity's Update methods in the Action, each once and in first-seen order. It is what makes a delete legible: `applyUpdate` keeps a deleted row's fields, so a delete produces `methods: ["delete"]` with `changes: []`, not "every field removed". A method records what the Action attempted, so a patch the materialization rejected (against a tombstoned or absent row) also appears with `changes: []`.
 
 ### Paging
 
@@ -78,7 +78,7 @@ History is a read over whatever the local log holds. It is **bounded by the clie
 | Unknown entity             | `[]`                                                                                                                                                   | `null`                                                                                                  |
 | Tombstoned entity          | includes the `delete` event (`methods: ["delete"]`, `changes: []`); earlier events are unchanged                                                       | at or after the delete, returns the tombstoned row (`deleted_hlc` set) with its fields retained         |
 | Absent / compacted history | starts at the oldest Action the local log still holds; that event can begin with a `patch` or `delete`                                                 | `null` when the named Action is gone, and also when a leading `patch`/`delete` never materialized a row |
-| Late-joining device        | listing seeds and content backfill are Actions in the log, so they appear as events; filter on `actorId` (`a_seed_listing`, `a_backfill`) to hide them | whatever the local log materializes; a materialization that starts after the create has no earlier row  |
+| Late-joining device        | listing seeds and content backfill are Actions in the log, so they appear as events; filter on `actorId` (`a_seed_listing`, `a_backfill`) to hide them | whatever the local log materializes; a replay that starts after the create has no earlier row           |
 
 A just-saved local edit does **not** appear until its echo lands: local Actions are applied to the replica optimistically but are not appended to the log until the server returns them with a GSN. State that in an undo UI — "pending" is the outbox, not history.
 

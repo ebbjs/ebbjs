@@ -31,8 +31,8 @@ costs (ADR 0002). Paying it per tab is the price of independence.
 ## Decision
 
 1. The writer owns the stream, materialization, the row index, the change
-   journal, the
-   outbox flush, and the durable writes. Nothing else writes the store.
+   journal, the outbox flush, and the durable writes. Nothing else writes the
+   store.
 2. Every other instance reads through **replica access**: a mirrored row index
    and the writer's change batches. It runs no stream and applies no Actions.
 3. One unit crosses the boundary: the **index entry** — #971's `RowEntry`, which

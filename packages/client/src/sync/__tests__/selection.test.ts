@@ -103,7 +103,7 @@ const schema = defineSchema({
 /** One monotonic gsn for every applied action, so the journal never rewinds. */
 let gsn = 0;
 
-/** Run a draft callback and apply every Action it wrote into the replica. */
+/** Run a draft callback and apply every Action it wrote to the replica. */
 const seed = async (
   client: MountedClient<typeof schema>,
   written: Action[],

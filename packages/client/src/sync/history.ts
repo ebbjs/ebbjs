@@ -46,7 +46,7 @@ export interface HistoryEvent {
   /**
    * The methods of this Action's Updates addressed to the entity, each once
    * and in first-seen order. A create-plus-patch Action reports both. The
-   * method is what the Action attempted: a patch materialization rejected (a
+   * method is what the Action attempted: a patch the materialization rejected (a
    * tombstoned or absent row) still appears here with no `changes`.
    */
   readonly methods: readonly Update["method"][];
@@ -74,8 +74,8 @@ const entityMethods = (action: Action, entityId: string): readonly Update["metho
 
 /**
  * One event per Action, applying the log forward so each event's diff reads
- * the row before and after that Action — the same apply rule the entity
- * stores run, so a position cannot be reported differently here than the
+ * the row before and after that Action — the same rule the entity stores
+ * apply, so a position cannot be reported differently here than the
  * read model materializes it.
  */
 const applyEvents = (entityId: string, actions: readonly Action[]): readonly HistoryEvent[] => {

@@ -155,7 +155,7 @@ describe("replica read-model workspace", () => {
   // and reading `toRecord()` is the shipped answer, so this pins the fixture to
   // it: a shape rule the fixture applies wrongly fails here rather than quietly
   // measuring a record no client would write.
-  it("builds the entries applying the same rows produces", () => {
+  it("builds the entries that applying the same rows produces", () => {
     const { workspace } = setup(N);
     const applied = createReplica();
     for (const row of workspace.rows.values()) seedReplicaRow(applied, row);

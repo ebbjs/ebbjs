@@ -519,7 +519,7 @@ export class SyncClient<
    */
   private readonly groupListing: GroupListing;
   /**
-   * How far each group's seeded base reached, by group id. A delivered Action
+   * How far each group's seeded base applied, by group id. A delivered Action
    * above every group's bound cannot have been applied by a listing seed, so
    * the per-row guard can skip the provenance lookup.
    */
