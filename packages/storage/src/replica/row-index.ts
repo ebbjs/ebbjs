@@ -16,6 +16,10 @@ import { jsonBytes } from "./size";
  * ADR 0007 says may not leave memory: leaves and `ebb/*` values. A removable
  * user component is named in `components` but its value lives in the value
  * cache.
+ *
+ * `exists` and `deleted` are envelope facts about the row's place, never
+ * residency inputs: a delete moves the place and leaves what the row carries
+ * (#979, ADR 0007 decisions 1, 6, 7). Residency is not a field of the entry.
  */
 export interface RowEntry {
   readonly id: string;

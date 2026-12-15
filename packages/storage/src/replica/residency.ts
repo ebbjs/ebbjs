@@ -16,6 +16,11 @@
  * separately from value presence: a cold read may hold a key before its value
  * arrives, and `remove` marks a value absent while preserving outstanding
  * holds so later releases stay balanced.
+ *
+ * Row state is not an input. A row's `exists` and `deleted` bits never change
+ * residency: a tombstone and a placeholder keep their entry and carried set
+ * and follow the same holds and grace period as a live row (#979, ADR 0007
+ * decisions 1, 6, 7).
  */
 
 export const DEFAULT_RESIDENCY_TTL_MS = 60_000;
