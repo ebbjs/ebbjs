@@ -319,16 +319,19 @@ describe("store-backed reads with no declaration", () => {
     expect(client.replica.get(storedId)).toBeUndefined();
 
     const served = vi.spyOn(storage.entities, "get");
+    const readComponent = vi.spyOn(storage.entities, "readComponent");
     const row = await client.note.get(storedId);
 
     expect(row).toMatchObject({ id: storedId, title: "One", body: "300 KB body" });
-    // The store was the row's source, and the values it served are the
-    // replica's now: no declaration said they should be.
-    expect(served).toHaveBeenCalledWith(storedId);
-    expect(served.mock.results.length).toBeGreaterThan(0);
+    // The store was the row's source, read one component at a time: the values
+    // it served are the replica's now, and no whole row was materialized.
+    expect(served).not.toHaveBeenCalled();
+    expect(readComponent).toHaveBeenCalledWith(storedId, "note/title");
+    expect(readComponent).toHaveBeenCalledWith(storedId, "note/body");
     expect(client.replica.isComponentResident(storedId, "note/title")).toBe(true);
     expect(client.replica.isComponentResident(storedId, "note/body")).toBe(true);
     served.mockRestore();
+    readComponent.mockRestore();
   });
 
   it("makes a selected component resident with no static declaration", async () => {
@@ -340,6 +343,81 @@ describe("store-backed reads with no declaration", () => {
     expect(row).toMatchObject({ id: storedId, body: "300 KB body" });
     expect(row).not.toHaveProperty("title");
     expect(client.replica.isComponentResident(storedId, "note/body")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Per-component store reads (#980)
+// ---------------------------------------------------------------------------
+
+describe("per-component store reads (#980)", () => {
+  const note = defineModel("note", { title: e.string(), body: e.string() });
+  const noteSchema = defineSchema({ models: { note }, version: 1 });
+  const storedId = "note_1";
+
+  it("a replica cold read reads one component through the store without a whole-row read", async () => {
+    const { client, storage } = harness(noteSchema, { residencyTtlMs: 10 });
+    await callApplyAction(client, put(1, storedId, "note", { title: "One", body: "300 KB body" }));
+    client.replica.evict([storedId]);
+
+    const wholeRow = vi.spyOn(storage.entities, "get");
+    const readComponent = vi.spyOn(storage.entities, "readComponent");
+    const loaded = await client.replica.read(storedId, ["note/body"]);
+
+    expect(loaded?.data.fields.body).toBeDefined();
+    expect(wholeRow).not.toHaveBeenCalled();
+    expect(readComponent).toHaveBeenCalledWith(storedId, "note/body");
+    expect(readComponent).not.toHaveBeenCalledWith(storedId, "note/title");
+    wholeRow.mockRestore();
+    readComponent.mockRestore();
+  });
+
+  it("namespace.getRow projects a replica row without a whole-row store read", async () => {
+    const { client, storage } = harness(noteSchema);
+    await callApplyAction(client, put(1, storedId, "note", { title: "One", body: "300 KB body" }));
+    const wholeRow = vi.spyOn(storage.entities, "get");
+
+    const row = await client.note.get(storedId);
+
+    expect(row).toMatchObject({ id: storedId, title: "One", body: "300 KB body" });
+    expect(wholeRow).not.toHaveBeenCalled();
+    wholeRow.mockRestore();
+  });
+
+  it("writes the action's components durably before the replica publishes the revision", async () => {
+    const { client, storage } = harness(noteSchema);
+    const write = vi.spyOn(storage.entities, "writeComponents");
+    const ingest = vi.spyOn(client.replica, "ingest");
+
+    await callApplyAction(client, put(1, storedId, "note", { title: "One", body: "300 KB body" }));
+
+    expect(write).toHaveBeenCalled();
+    expect(ingest).toHaveBeenCalled();
+    // `ingest` is what advances the revision and notifies readers, so the
+    // durable component write must have completed before it (#970).
+    expect(write.mock.invocationCallOrder[0]).toBeLessThan(ingest.mock.invocationCallOrder[0]);
+    expect(client.replica.revision).toBeGreaterThan(0);
+    write.mockRestore();
+    ingest.mockRestore();
+  });
+
+  it("repairs a log-ahead-of-store gap when a writer hydrates", async () => {
+    const storage = createMemoryAdapter();
+    const first = harness(noteSchema, {}, storage);
+    await callApplyAction(
+      first.client,
+      put(1, storedId, "note", { title: "One", body: "300 KB body" }),
+    );
+    // A crash between the log append and the component write leaves the row
+    // store behind the log.
+    await storage.entities.reset();
+    expect(await storage.entities.readComponent(storedId, "note/body")).toBeUndefined();
+
+    const second = harness(noteSchema, {}, storage);
+    await second.client.hydrateReplica();
+
+    expect(await storage.entities.readComponent(storedId, "note/body")).toBeDefined();
+    expect(await storage.entities.rowMeta(storedId)).toMatchObject({ model: "note" });
   });
 });
 

@@ -45,17 +45,20 @@ const toPublicAction = (stored: EbbDBSchema["actions"]["value"]): Action => {
 type LogTransaction = IDBPTransaction<EbbDBSchema, StoreNames<EbbDBSchema>[], "readwrite">;
 
 /**
- * Append one Action inside `tx`. The transaction stays alive across the
- * awaits because every read it waits on is issued through it, which is what
- * lets `appendMany` commit a whole page as one unit.
+ * Append one Action inside `tx`, taking the next log position from
+ * `nextPosition` when the id is new. The caller owns the sequence row, so one
+ * batch pays a single sequence read and write rather than one per Action.
  */
-const appendInto = async (tx: LogTransaction, action: Action): Promise<LoggedAction> => {
+const appendInto = async (
+  tx: LogTransaction,
+  action: Action,
+  nextPosition: () => number,
+): Promise<LoggedAction> => {
   const actions = tx.objectStore("actions");
   const existing = await actions.get(action.id);
-  const sequence = await tx.objectStore("sequence").get(ACTION_POSITION_SEQUENCE_ID);
 
   const created = existing === undefined;
-  const position = created ? (sequence?.value ?? 0) + 1 : existing.position;
+  const position = created ? nextPosition() : existing.position;
   const merged =
     existing === undefined
       ? action
@@ -63,32 +66,35 @@ const appendInto = async (tx: LogTransaction, action: Action): Promise<LoggedAct
   const added = addedUpdates(existing?.updates ?? [], action.updates);
 
   await actions.put({ ...merged, position, subject_ids: collectSubjectIds(merged) });
-  if (created) {
-    await tx.objectStore("sequence").put({ id: ACTION_POSITION_SEQUENCE_ID, value: position });
-  }
 
   return { action: merged, position, added };
 };
 
 export const createIndexedDBActionLog = (db: IDBPDatabase<EbbDBSchema>): ActionLog => {
+  /** Append a page in one transaction, reading and writing the sequence once. */
+  const appendPage = async (page: readonly Action[]): Promise<readonly LoggedAction[]> => {
+    const tx = db.transaction(["actions", "sequence"], "readwrite");
+    const sequence = tx.objectStore("sequence");
+    const start = (await sequence.get(ACTION_POSITION_SEQUENCE_ID))?.value ?? 0;
+    let position = start;
+    const entries: LoggedAction[] = [];
+    for (const action of page) {
+      entries.push(await appendInto(tx, action, () => (position += 1)));
+    }
+    if (position !== start) {
+      await sequence.put({ id: ACTION_POSITION_SEQUENCE_ID, value: position });
+    }
+    await tx.done;
+    return entries;
+  };
+
   return {
     async append(action: Action): Promise<LoggedAction> {
-      const tx = db.transaction(["actions", "sequence"], "readwrite");
-      const entry = await appendInto(tx, action);
-      await tx.done;
-
-      return entry;
+      return (await appendPage([action]))[0] as LoggedAction;
     },
 
     async appendMany(actions: readonly Action[]): Promise<readonly LoggedAction[]> {
-      const tx = db.transaction(["actions", "sequence"], "readwrite");
-      const entries: LoggedAction[] = [];
-      for (const action of actions) {
-        entries.push(await appendInto(tx, action));
-      }
-      await tx.done;
-
-      return entries;
+      return appendPage(actions);
     },
 
     async readTail(afterPosition: number): Promise<readonly LoggedAction[]> {

@@ -33,6 +33,40 @@ export const defineDirtyTrackerTests = ({ name, factory }: DirtyTrackerTestSuite
       });
     });
 
+    describe("markMany", () => {
+      it("marks a batch of entities and ignores repeats", async () => {
+        const tracker = await factory();
+        await tracker.markMany([
+          { entityId: "todo_1", model: "todo" },
+          { entityId: "todo_2", model: "todo" },
+          { entityId: "todo_1", model: "todo" },
+        ]);
+
+        expect(await tracker.isDirty("todo_1")).toBe(true);
+        expect(await tracker.isDirty("todo_2")).toBe(true);
+        expect([...(await tracker.getDirtyForModel("todo"))].sort()).toEqual(["todo_1", "todo_2"]);
+      });
+
+      it("keeps the model an already marked entity was filed under", async () => {
+        const tracker = await factory();
+        await tracker.mark("todo_1", "todo");
+        await tracker.markMany([
+          { entityId: "todo_1", model: "other" },
+          { entityId: "doc_1", model: "document" },
+        ]);
+
+        expect(await tracker.getDirtyForModel("todo")).toEqual(["todo_1"]);
+        expect(await tracker.getDirtyForModel("other")).toEqual([]);
+        expect(await tracker.getDirtyForModel("document")).toEqual(["doc_1"]);
+      });
+
+      it("is a no-op for an empty batch", async () => {
+        const tracker = await factory();
+        await tracker.markMany([]);
+        expect(await tracker.getDirty()).toEqual([]);
+      });
+    });
+
     describe("isDirty", () => {
       it("returns false for unknown entity", async () => {
         const tracker = await factory();

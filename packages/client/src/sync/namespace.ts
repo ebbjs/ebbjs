@@ -15,15 +15,17 @@
  */
 
 import {
+  componentField,
   EBB_COMPONENTS,
   EBB_MODEL_NAME,
   fieldComponent,
   linkTargets,
   type EbbComponentKind,
   type Entity,
+  type FieldValue,
   type Unset,
 } from "@ebbjs/core";
-import type { Replica, StorageAdapter } from "@ebbjs/storage/types";
+import type { Replica, RowMeta, StorageAdapter } from "@ebbjs/storage/types";
 import type { Static, TObject, TRecord, TSchema, TString } from "@sinclair/typebox/type";
 
 import type {
@@ -58,6 +60,7 @@ import type { ComponentMigrations } from "./migrations";
 import type { SubscriptionRegistry } from "./subscriptions";
 import { selectionFieldKeys, type Selection } from "./selection";
 import { recordResultRows } from "./traversal-counter";
+import { entityFromMeta } from "@ebbjs/storage/replica";
 import {
   type AdjacencyReader,
   forwardMany,
@@ -862,9 +865,33 @@ export function createEntityNamespace<
   };
 
   /**
+   * Read one stored row from its envelope and the components asked for. Used by
+   * the dual read path when a row is only in the durable store (a direct
+   * adapter-backed namespace, or a row not yet mirrored into the replica).
+   */
+  const readStoredRow = async (
+    id: string,
+    meta: RowMeta,
+    carried: readonly string[],
+    components: readonly string[] | null,
+  ): Promise<Entity> => {
+    const wanted = components ?? carried;
+    const fields: Record<string, FieldValue> = {};
+    for (const component of wanted) {
+      const value = await storage.entities.readComponent(id, component);
+      if (value !== undefined) fields[componentField(component)] = value;
+    }
+    return entityFromMeta(meta, fields);
+  };
+
+  /**
    * The single-row read. `select` narrows both the projection and the
-   * components leased; without one the read returns every component the stored
-   * row carries and claims every one that only a lease keeps resident.
+   * components held; without one the read returns every component the stored
+   * row carries and holds every one that is not resident.
+   *
+   * The carried-set and hold half is transitional: it moves onto the replica
+   * with #1038, which collapses the two read models (`rowMeta` /
+   * `componentsOf` plus the replica index stay separate here only until then).
    */
   const getRow = async (
     id: string,
@@ -878,26 +905,55 @@ export function createEntityNamespace<
     // The accessors read the replica's adjacency, so bring it up to date
     // before building them. Memoized on the client, so this is one real await.
     if (replica === undefined) {
-      const entity = await storage.entities.get(id);
-      return entity === null ? null : buildRow(entity, fields, components);
+      const meta = await storage.entities.rowMeta(id);
+      if (meta === null || meta.model !== entityName) return null;
+      const carried = await storage.entities.componentsOf(id);
+      return buildRow(await readStoredRow(id, meta, carried, components), fields, components);
     }
     await replica.hydrate();
-    const entity = await storage.entities.get(id);
-    if (entity === null || entity.model !== entityName) return null;
-    if (fields === null && replica.replica.fullyResident(entity)) {
-      return buildRow(entity, null, null);
+
+    // Presence and model are index questions (row envelope or replica row),
+    // never a whole-row store read.
+    const mirrored = replica.replica.get(id);
+    if (mirrored === undefined) {
+      const meta = await storage.entities.rowMeta(id);
+      if (meta === null || meta.model !== entityName) return null;
+      const carried = await storage.entities.componentsOf(id);
+      // A row the replica lost (or never folded) is rebuilt from the store's
+      // component index, one component read per carried component, so the
+      // entry it installs keeps the full carried set.
+      const release = await replica.replica.hold(id, carried);
+      try {
+        const row = replica.replica.get(id);
+        if (row !== undefined) return buildRow(row, fields, components);
+        return buildRow(await readStoredRow(id, meta, carried, components), fields, components);
+      } finally {
+        release();
+      }
     }
-    // The store row is the full row; hold the components this read needs —
-    // the selection, or every carried component when it selected nothing — so
-    // a component the replica lacks is installed before projection. The hold
-    // is released once the row is projected: the returned row owns its values.
-    const missing = (
-      components ??
-      Object.keys(entity.data.fields).map((field) => fieldComponent(entity.model, field))
-    ).filter((component) => !replica.replica.isComponentResident(id, component));
+    if (mirrored.model !== entityName) return null;
+
+    // The carried set comes from the store's component index, plus whatever
+    // the replica already composes. A component with no value in memory is
+    // read from the per-component store through a hold.
+    const stored = await storage.entities.componentsOf(id);
+    const residentFields = Object.keys(mirrored.data.fields).map((field) =>
+      fieldComponent(entityName, field),
+    );
+    const carried = [...new Set([...stored, ...residentFields])];
+    const wanted = components ?? carried;
+    if (
+      fields === null &&
+      wanted.every((component) => replica.replica.isComponentResident(id, component))
+    ) {
+      return buildRow(mirrored, null, null);
+    }
+    const missing = wanted.filter(
+      (component) => !replica.replica.isComponentResident(id, component),
+    );
     const release = await replica.replica.hold(id, missing);
     try {
-      return buildRow(replica.replica.get(id) ?? entity, fields, components);
+      return buildRow(replica.replica.get(id) ?? mirrored, fields, components);
     } finally {
       release();
     }

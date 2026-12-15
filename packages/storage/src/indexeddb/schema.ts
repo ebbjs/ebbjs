@@ -5,9 +5,10 @@ import {
   type IDBPTransaction,
   type StoreNames,
 } from "idb";
-import type { Action, Entity } from "@ebbjs/core";
+import type { Action, FieldValue } from "@ebbjs/core";
 import type { OutboxEntry } from "../types/outbox-store";
 import type { SeedMarker } from "../types/cursor-store";
+import type { RowMeta } from "../types/entity-store";
 import type { IndexRows } from "../internal/reverse-index";
 import type { RowEntry } from "../replica/row-index";
 
@@ -71,11 +72,16 @@ import type { RowEntry } from "../replica/row-index";
  * index entry per row and the cursor drops `componentVersions`, because a
  * row's components carry their own versions now. A full-row snapshot cannot be
  * read as a row list, so a database below 18 is discarded rather than read.
- * None of these shapes can be read out of the previous one, so a database
- * below any of them is discarded at open. Bump this when adding or changing
- * object stores, or when a persisted row shape changes.
+ * Version 19 replaces the whole-row `entities` store with per-component access
+ * (issue #980): `rows` holds each row envelope and its `model` index, and
+ * `components` holds one value per `(id, component)` with a `component` index.
+ * A whole-row cache cannot be read as the component records, so a database
+ * below 19 is discarded at open. None of these shapes can be read out of the
+ * previous one, so a database below any of them is discarded at open.
+ * Bump this when adding or changing object stores, or when a persisted row
+ * shape changes.
  */
-export const EBB_SCHEMA_VERSION = 18;
+export const EBB_SCHEMA_VERSION = 19;
 
 /**
  * The IndexedDB database name an adapter opens when the caller passes none.
@@ -151,6 +157,13 @@ export const RESET_VERSIONS: readonly ResetGate[] = Object.freeze([
       "entry carrying its own component versions, so a full-row snapshot cannot be read out " +
       "of it and is replayed from the log instead (issue #977)",
   },
+  {
+    version: 19,
+    reason:
+      "the whole-row `entities` store was replaced by per-component access: `rows` holds the " +
+      "row envelopes and `components` one value per component, which a whole-row cache " +
+      "cannot be read as (issue #980)",
+  },
 ]);
 
 /**
@@ -180,14 +193,14 @@ export interface StoredAction extends Action {
 }
 
 /**
- * Stored entity shape: the public Entity plus a denormalized
- * `components` array (`<model>/<field>` per present field). The
- * `components` multiEntry index is keyed on the array so
- * `queryByComponent` is one index read; the property is stripped on the
- * way back out so the in-memory row shape is unchanged.
+ * Stored component shape: one row component keyed by `[id, component]`.
+ * The `component` index answers existence reads without walking rows, and is
+ * maintained by IndexedDB in the same transaction as the record write.
  */
-export interface StoredEntity extends Entity {
-  components: readonly string[];
+export interface StoredComponent {
+  readonly id: string;
+  readonly component: string;
+  readonly value: FieldValue;
 }
 
 /**
@@ -202,14 +215,20 @@ export interface EbbDBSchema extends DBSchema {
     value: StoredAction;
     indexes: { subject_id: string; position: number };
   };
-  entities: {
+  rows: {
     key: string;
-    value: StoredEntity;
+    value: RowMeta;
     indexes: {
-      /** The row's model; the query and listing source. */
+      /** The row's model; the ids-by-model source. */
       model: string;
-      /** Every `<model>/<field>` the row carries, as a multiEntry index. */
-      components: string;
+    };
+  };
+  components: {
+    key: [string, string];
+    value: StoredComponent;
+    indexes: {
+      /** Every component name a row carries, as an index key. */
+      component: string;
     };
   };
   /**
@@ -223,7 +242,7 @@ export interface EbbDBSchema extends DBSchema {
    * entry is the source id itself. The index is derived, and following #248
    * it is not backfilled, so it is rebuilt rather than reused across the
    * versions {@link RESET_VERSIONS} discards. It is maintained alongside
-   * `entities` on every materialization.
+   * `rows` and `components` in the same transaction as every row write.
    */
   relationships: {
     key: string;
@@ -334,13 +353,13 @@ export const createEbbStores = (
     // A pre-v8 database carries the store without the append index.
     transaction.objectStore("actions").createIndex("position", "position");
   }
-  if (!database.objectStoreNames.contains("entities")) {
-    const store = database.createObjectStore("entities", { keyPath: "id" });
+  if (!database.objectStoreNames.contains("rows")) {
+    const store = database.createObjectStore("rows", { keyPath: "id" });
     if (!store.indexNames.contains("model")) store.createIndex("model", "model");
-    // multiEntry on `components`: each element of the denormalized
-    // component-name array becomes its own index entry, so a row carrying
-    // `todo/title` and `todo/status` is returned by a lookup for either.
-    store.createIndex("components", "components", { multiEntry: true });
+  }
+  if (!database.objectStoreNames.contains("components")) {
+    const store = database.createObjectStore("components", { keyPath: ["id", "component"] });
+    store.createIndex("component", "component");
   }
   if (!database.objectStoreNames.contains("relationships")) {
     database.createObjectStore("relationships", { keyPath: "key" });

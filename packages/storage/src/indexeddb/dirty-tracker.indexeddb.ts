@@ -1,5 +1,5 @@
 import type { IDBPDatabase } from "idb";
-import type { DirtyTracker } from "../types/dirty-tracker";
+import type { DirtyMark, DirtyTracker } from "../types/dirty-tracker";
 import type { EbbDBSchema } from "./schema";
 
 /**
@@ -16,6 +16,29 @@ export const createIndexedDBDirtyTracker = (db: IDBPDatabase<EbbDBSchema>): Dirt
       const existing = await db.get("dirty", entityId);
       if (existing) return;
       await db.put("dirty", { entityId, model } as EbbDBSchema["dirty"]["value"]);
+    },
+
+    async markMany(marks: readonly DirtyMark[]): Promise<void> {
+      if (marks.length === 0) return;
+      const tx = db.transaction("dirty", "readwrite");
+      void tx.done.catch(() => {});
+      try {
+        // A page's marks share one transaction and one read of the already-marked set.
+        const existing = new Set((await tx.store.getAllKeys()).map((key) => key as string));
+        for (const { entityId, model } of marks) {
+          if (existing.has(entityId)) continue;
+          existing.add(entityId);
+          await tx.store.put({ entityId, model });
+        }
+        await tx.done;
+      } catch (error) {
+        try {
+          tx.abort();
+        } catch {
+          // The transaction already finished; the original error is what matters.
+        }
+        throw error;
+      }
     },
 
     async isDirty(entityId: string): Promise<boolean> {

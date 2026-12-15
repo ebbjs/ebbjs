@@ -6,8 +6,14 @@
  * importing from it adds zero bytes to a consumer's bundle.
  */
 export type { ActionLog, LoggedAction } from "./action-log";
-export type { DirtyTracker } from "./dirty-tracker";
-export type { EntityStore, RelationshipIndexQuery, MembershipLink } from "./entity-store";
+export type { DirtyMark, DirtyTracker } from "./dirty-tracker";
+export type {
+  ComponentWrite,
+  EntityStore,
+  MembershipLink,
+  RelationshipIndexQuery,
+  RowMeta,
+} from "./entity-store";
 export type { CursorRecord, CursorStore, SeedMarker } from "./cursor-store";
 export type { ReplicaRecord, ReplicaStore } from "./replica-store";
 export type {

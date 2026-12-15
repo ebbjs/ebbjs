@@ -11,8 +11,9 @@ import {
 import { isShardedMapField } from "../internal/map-field";
 import type { ActionLog } from "../types/action-log";
 import type { DirtyTracker } from "../types/dirty-tracker";
-import type { EntityStore } from "../types/entity-store";
+import type { ComponentWrite, EntityStore } from "../types/entity-store";
 import {
+  HLC_BASE,
   buildCreateAction,
   buildLinkAction,
   buildMembershipDeleteAction,
@@ -1430,6 +1431,203 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
 
         const entity = await entityStore.get("todo_1");
         expect(entity).toBe(null);
+      });
+    });
+
+    describe("per-component access (#980)", () => {
+      const writesOf = (action: Action): ComponentWrite[] =>
+        action.updates.map((update) => ({
+          update,
+          gsn: action.gsn,
+          hlc: action.hlc ?? makeHlc(HLC_BASE),
+        }));
+
+      it("readComponent reads one component and never materializes a dirty row", async () => {
+        const { actionLog, dirtyTracker, entityStore } = await factory();
+        await actionLog.append(buildPutAction());
+        await dirtyTracker.mark("todo_1", "todo");
+
+        // A row that exists only in the log is not folded by a component read.
+        expect(await entityStore.readComponent("todo_1", "todo/title")).toBeUndefined();
+        expect(await dirtyTracker.isDirty("todo_1")).toBe(true);
+
+        await entityStore.get("todo_1");
+        expect(await entityStore.readComponent("todo_1", "todo/title")).toEqual(
+          leaf("Hello", "u_1_title", makeHlc(HLC_BASE, 0)),
+        );
+        expect(await entityStore.readComponent("todo_1", "todo/status")).toBeUndefined();
+        expect(await entityStore.readComponent("unknown", "todo/title")).toBeUndefined();
+      });
+
+      it("writeComponent writes one component without touching its siblings", async () => {
+        const { entityStore } = await factory();
+        await entityStore.writeComponents(writesOf(buildPutAction()));
+        const bodyWrite = buildFieldsPatch(
+          "u_body",
+          { body: map({ run_1: leaf("text", "u_body_run", makeHlc(HLC_BASE, 5)) }) },
+          makeHlc(HLC_BASE, 5),
+          5,
+        );
+        await entityStore.writeComponent(writesOf(bodyWrite)[0]);
+        const titleWrite = buildFieldsPatch(
+          "u_title",
+          { title: leaf("Updated", "u_title", makeHlc(HLC_BASE, 9)) },
+          makeHlc(HLC_BASE, 9),
+          9,
+        );
+        await entityStore.writeComponent(writesOf(titleWrite)[0]);
+
+        expect(await entityStore.componentsOf("todo_1")).toEqual(["todo/body", "todo/title"]);
+        expect(await entityStore.readComponent("todo_1", "todo/title")).toEqual(
+          leaf("Updated", "u_title", makeHlc(HLC_BASE, 9)),
+        );
+        expect(await entityStore.readComponent("todo_1", "todo/body")).toEqual(
+          map({ run_1: leaf("text", "u_body_run", makeHlc(HLC_BASE, 5)) }),
+        );
+      });
+
+      it("writeComponent creates a placeholder row and a later create adopts it", async () => {
+        const { entityStore } = await factory();
+        await entityStore.writeComponents(writesOf(buildPatchAction()));
+
+        expect(await entityStore.rowMeta("todo_1")).toMatchObject({
+          model: "todo",
+          exists: false,
+          created_hlc: null,
+          last_gsn: 2,
+        });
+        expect(await entityStore.idsByModel("todo")).toEqual(["todo_1"]);
+        expect(await entityStore.readComponent("todo_1", "todo/title")).toEqual(
+          leaf("Updated", "u_2_title", makeHlc(HLC_BASE, 1)),
+        );
+
+        await entityStore.writeComponent(writesOf(buildCreateAction())[0]);
+        expect(await entityStore.rowMeta("todo_1")).toMatchObject({
+          model: "todo",
+          exists: true,
+        });
+        expect(await entityStore.readComponent("todo_1", "todo/title")).toEqual(
+          leaf("Updated", "u_2_title", makeHlc(HLC_BASE, 1)),
+        );
+      });
+
+      it("answers idsByModel and row metadata from the indices, ascending", async () => {
+        const { entityStore } = await factory();
+        await entityStore.writeComponents(
+          writesOf(
+            buildRowAction(
+              "todo_2",
+              "todo",
+              "w2",
+              { title: leaf("Two", "u_t2", makeHlc(1)) },
+              makeHlc(1),
+              1,
+            ),
+          ),
+        );
+        await entityStore.writeComponents(writesOf(buildPutAction()));
+
+        expect(await entityStore.idsByModel("todo")).toEqual(["todo_1", "todo_2"]);
+        expect(await entityStore.idsByModel("unknown")).toEqual([]);
+        expect(await entityStore.componentsOf("todo_2")).toEqual(["todo/title"]);
+        expect(await entityStore.rowMeta("todo_2")).toMatchObject({
+          id: "todo_2",
+          model: "todo",
+          exists: true,
+        });
+        expect(await entityStore.rowMeta("unknown")).toBeNull();
+      });
+
+      it("drop removes one component while the row survives", async () => {
+        const { entityStore } = await factory();
+        await entityStore.writeComponents(
+          writesOf(
+            buildRowPutAction(
+              "w1",
+              {
+                title: leaf("Hi", "u_t", makeHlc(1)),
+                body: map({ run_1: leaf("x", "u_b", makeHlc(1)) }),
+              },
+              makeHlc(1),
+              1,
+            ),
+          ),
+        );
+        const drop = buildRowDropAction("todo_1", "todo", "title", makeHlc(2), 2);
+        await entityStore.writeComponent(writesOf(drop)[0]);
+
+        expect(await entityStore.rowMeta("todo_1")).not.toBeNull();
+        expect(await entityStore.componentsOf("todo_1")).toEqual(["todo/body"]);
+        expect(await entityStore.readComponent("todo_1", "todo/title")).toBeUndefined();
+        expect(await entityStore.queryByComponent("todo/title")).toEqual([]);
+        expect(await entityStore.queryByComponent("todo/body")).toEqual(["todo_1"]);
+      });
+
+      it("delete tombstones the row and drops its edges until a write resurrects it", async () => {
+        const { entityStore } = await factory();
+        const link = buildLinkAction(
+          {
+            sourceId: "todo_1",
+            model: "todo",
+            present: [{ as: "list", type: "todo_list", targetId: "list_1" }],
+          },
+          1,
+        );
+        await entityStore.writeComponents(writesOf(link));
+        const edgeQuery = { as: "list", type: "todo_list", targetId: "list_1" };
+        expect(await entityStore.queryByRelationship(edgeQuery)).toEqual(["todo_1"]);
+
+        const del = buildRowDeleteAction("todo_1", makeHlc(2), 2);
+        await entityStore.writeComponent(writesOf(del)[0]);
+        expect((await entityStore.rowMeta("todo_1"))?.deleted_hlc).not.toBeNull();
+        expect(await entityStore.idsByModel("todo")).toEqual(["todo_1"]);
+        expect(await entityStore.componentsOf("todo_1")).toEqual(["ebb/link"]);
+        expect(await entityStore.queryByRelationship(edgeQuery)).toEqual([]);
+        expect(await entityStore.queryByComponent("ebb/link")).toEqual([]);
+
+        const resurrect = buildFieldsPatch(
+          "u_rev",
+          { title: leaf("Back", "u_rev_title", makeHlc(3)) },
+          makeHlc(3),
+          3,
+        );
+        await entityStore.writeComponent(writesOf(resurrect)[0]);
+        expect((await entityStore.rowMeta("todo_1"))?.deleted_hlc).toBeNull();
+        expect(await entityStore.queryByRelationship(edgeQuery)).toEqual(["todo_1"]);
+        expect(await entityStore.queryByComponent("ebb/link")).toEqual(["todo_1"]);
+      });
+
+      it("writeComponents keeps the membership index current", async () => {
+        const { entityStore } = await factory();
+        const put = buildMembershipPutAction(
+          { id: "eg_1", entityId: "todo_1", groupId: "group_1" },
+          1,
+        );
+        await entityStore.writeComponents(writesOf(put));
+        expect(await entityStore.queryByMembership("group_1")).toEqual(["todo_1"]);
+        expect(await entityStore.queryByMembershipEntity("todo_1")).toEqual([
+          { membershipId: "eg_1", groupId: "group_1" },
+        ]);
+
+        const del = buildMembershipDeleteAction({ id: "eg_1" }, 2);
+        await entityStore.writeComponent(writesOf(del)[0]);
+        expect(await entityStore.queryByMembership("group_1")).toEqual([]);
+        expect(await entityStore.queryByMembershipEntity("todo_1")).toEqual([]);
+      });
+
+      it("applies a batch in order and leaves a replayed write unchanged", async () => {
+        const { entityStore } = await factory();
+        const put = buildPutAction();
+        const patch = buildPatchAction();
+        await entityStore.writeComponents([...writesOf(put), ...writesOf(patch)]);
+        expect(await entityStore.readComponent("todo_1", "todo/title")).toEqual(
+          leaf("Updated", "u_2_title", makeHlc(HLC_BASE, 1)),
+        );
+
+        await entityStore.writeComponents(writesOf(patch));
+        expect(await entityStore.readComponent("todo_1", "todo/title")).toEqual(
+          leaf("Updated", "u_2_title", makeHlc(HLC_BASE, 1)),
+        );
       });
     });
   });

@@ -1,4 +1,22 @@
-import type { Entity } from "@ebbjs/core";
+import type { Entity, FieldValue, Update } from "@ebbjs/core";
+
+/** The envelope of one durable row: everything except its component values. */
+export interface RowMeta {
+  readonly id: string;
+  readonly model: string;
+  readonly exists: boolean;
+  readonly created_hlc: string | null;
+  readonly updated_hlc: string;
+  readonly deleted_hlc: string | null;
+  readonly last_gsn: number;
+}
+
+/** One Update to write against the durable row store. */
+export interface ComponentWrite {
+  readonly update: Update;
+  readonly gsn: number;
+  readonly hlc: string;
+}
 
 /**
  * Lookup key for the relationship index: the accessor name (`as`),
@@ -61,6 +79,20 @@ export interface MembershipLink {
  *   dirty `ebb` rows first
  * - `reset()` — clears all cached entities
  *
+ * ## Per-component access
+ * A row is stored as its envelope ([`RowMeta`]) plus one value per component
+ * it carries. These reads answer from the indices or one component record
+ * without loading the rest of the row, and they are read-only: a dirty row is
+ * not materialized under them, so a reader can call them against the shared
+ * store.
+ * - `readComponent(id, component)` — one component's value, or `undefined`
+ * - `rowMeta(id)` — the row envelope without values
+ * - `componentsOf(id)` — the component names the row carries, without values
+ * - `idsByModel(model)` — the ids filed under a model, without values
+ * - `writeComponent(write)` — apply one Update, touching only its component
+ *   (or the row envelope for `create`/`delete`)
+ * - `writeComponents(writes)` — apply a batch in one transaction
+ *
  * Forward relationship traversal is not a store read: an edge is a key of its
  * source row's `ebb/link` component, so the caller reads the source row and
  * derives its targets with `linkTargets`.
@@ -89,4 +121,34 @@ export interface EntityStore {
   queryByMembership(groupId: string): Promise<readonly string[]>;
   queryByMembershipEntity(entityId: string): Promise<readonly MembershipLink[]>;
   reset(): Promise<void>;
+
+  /**
+   * One component's value on row `id`, without loading the row. Read-only:
+   * a dirty row is not materialized. `undefined` when the row does not exist
+   * or does not carry the component.
+   */
+  readComponent(id: string, component: string): Promise<FieldValue | undefined>;
+  /** The row envelope for `id`, or `null` when the row does not exist. No values. */
+  rowMeta(id: string): Promise<RowMeta | null>;
+  /**
+   * The component names row `id` carries, ascending, read from the component
+   * index without loading values. A tombstoned row keeps its carried names.
+   */
+  componentsOf(id: string): Promise<readonly string[]>;
+  /**
+   * The ids of rows filed under `model`, ascending, read from the model index
+   * without loading any values. Tombstoned rows still exist and are included.
+   */
+  idsByModel(model: string): Promise<readonly string[]>;
+  /**
+   * Write one Update to the durable row store, touching only the component it
+   * names (or the row envelope for `create`/`delete`). The model, component and
+   * edge index moves land in the same transaction as the row write.
+   */
+  writeComponent(write: ComponentWrite): Promise<void>;
+  /**
+   * Write a batch of Updates in one transaction, in order. This is the durable
+   * half of `ActionLog.appendMany`.
+   */
+  writeComponents(writes: readonly ComponentWrite[]): Promise<void>;
 }

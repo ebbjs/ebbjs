@@ -23,6 +23,7 @@ const PRE_COMPONENT_INDEX_SCHEMA_VERSION = 10;
 const PRE_COMPONENT_HOLD_SCHEMA_VERSION = 11;
 const PRE_SYSTEM_COMPONENT_SCHEMA_VERSION = 12;
 const PRE_ROW_LIST_SCHEMA_VERSION = 17;
+const PRE_COMPONENT_STORE_SCHEMA_VERSION = 18;
 
 interface LegacyStoredAction extends Action {
   subject_ids: readonly string[];
@@ -80,7 +81,8 @@ const createLegacyStores = (
 /** Every store the current version opens with. */
 const CURRENT_STORES = [
   "actions",
-  "entities",
+  "rows",
+  "components",
   "relationships",
   "dirty",
   "cursors",
@@ -109,10 +111,12 @@ const expectEmptyCurrentSchema = async (database: IDBPDatabase<EbbDBSchema>): Pr
     expect.arrayContaining(["subject_id", "position"]),
   );
 
-  const entities = database.transaction("entities", "readonly").store;
-  expect(Array.from(entities.indexNames)).toEqual(expect.arrayContaining(["model", "components"]));
-  expect(entities.index("components").multiEntry).toBe(true);
-  expect(entities.index("model").multiEntry).toBe(false);
+  const rows = database.transaction("rows", "readonly").store;
+  expect(Array.from(rows.indexNames)).toEqual(expect.arrayContaining(["model"]));
+  expect(rows.index("model").multiEntry).toBe(false);
+  const components = database.transaction("components", "readonly").store;
+  expect(Array.from(components.indexNames)).toEqual(expect.arrayContaining(["component"]));
+  expect(components.index("component").multiEntry).toBe(false);
 
   expect(await database.get("sequence", ACTION_POSITION_SEQUENCE_ID)).toEqual({
     id: ACTION_POSITION_SEQUENCE_ID,
@@ -242,7 +246,8 @@ describe("IndexedDB v12 → v13 system-component reset", () => {
 
     await expectEmptyCurrentSchema(upgraded);
     expect(await upgraded.count("relationships")).toBe(0);
-    expect(await upgraded.count("entities")).toBe(0);
+    expect(await upgraded.count("rows")).toBe(0);
+    expect(await upgraded.count("components")).toBe(0);
   });
 });
 
@@ -288,6 +293,37 @@ describe("IndexedDB v17 → v18 row-list snapshot reset", () => {
   });
 });
 
+describe("IndexedDB v18 → v19 per-component access reset", () => {
+  it("discards a v18 database rather than reading whole-row entities as component records", async () => {
+    const dbName = legacyDbName();
+    const action = buildPutAction();
+
+    const v18 = await openDB<LegacyDBSchema>(dbName, PRE_COMPONENT_STORE_SCHEMA_VERSION, {
+      upgrade: createLegacyStores,
+    });
+    await v18.put("entities", {
+      id: "todo_1",
+      model: "todo",
+      data: { fields: {} },
+      exists: true,
+      created_hlc: null,
+      updated_hlc: action.hlc,
+      deleted_hlc: null,
+      last_gsn: 1,
+    });
+    expect(await v18.count("entities")).toBe(1);
+    v18.close();
+
+    const upgraded = await openDB<EbbDBSchema>(dbName, EBB_SCHEMA_VERSION, {
+      upgrade: createEbbStores,
+    });
+
+    await expectEmptyCurrentSchema(upgraded);
+    expect(await upgraded.count("rows")).toBe(0);
+    expect(await upgraded.count("components")).toBe(0);
+  });
+});
+
 describe("IndexedDB v10 → v11 component index reset", () => {
   it("discards a v10 database rather than reusing rows the index cannot see", async () => {
     const dbName = legacyDbName();
@@ -314,7 +350,8 @@ describe("IndexedDB v10 → v11 component index reset", () => {
     });
 
     await expectEmptyCurrentSchema(upgraded);
-    expect(await upgraded.count("entities")).toBe(0);
+    expect(await upgraded.count("rows")).toBe(0);
+    expect(await upgraded.count("components")).toBe(0);
     expect(await upgraded.get("outbox", action.id)).toBeUndefined();
     expect(await createIndexedDBActionLog(upgraded).lastPosition()).toBe(0);
   });

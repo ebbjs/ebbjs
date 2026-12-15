@@ -44,6 +44,7 @@ import { createMemoryAdapter } from "@ebbjs/storage/memory";
 import {
   applyUpdate,
   createReplica,
+  entityFromMeta,
   type Replica,
   type ReplicaStats,
 } from "@ebbjs/storage/replica";
@@ -574,7 +575,7 @@ export class SyncClient<
     }
     this.replica = createReplica({
       versions: { declared: (component) => this.registry.versionOf(component) },
-      readComponent: (id) => this.readStoredComponent(id),
+      readComponent: (id, component) => this.readStoredComponent(id, component),
       residencyTtlMs: opts.residencyTtlMs,
       // One host answer for the whole client, the replica's residency timers
       // included: they are the largest timer population on the core path, and
@@ -1663,6 +1664,22 @@ export class SyncClient<
     const record = await this.storage.replica.load();
     if (record !== null) this.replica.load(record);
     const tail = await this.storage.actions.readTail(record?.position ?? 0);
+    if (this.writingStore() && tail.length > 0) {
+      // The log append and the row-store write are separate durable writes, so
+      // a crash can leave the log ahead of the store. The writer repairs that
+      // gap before it folds the tail, so no published revision outruns the
+      // components it names (#970). Re-applying an already-applied Update is a
+      // no-op under the store's merge rule.
+      await this.storage.entities.writeComponents(
+        tail.flatMap((entry) =>
+          entry.added.map((update) => ({
+            update,
+            gsn: entry.action.gsn,
+            hlc: entry.action.hlc ?? this.freshHlc(),
+          })),
+        ),
+      );
+    }
     for (const entry of tail) {
       this.noteSeededAction(entry.action);
       this.replica.ingest(entry.action, entry.added, entry.position);
@@ -2792,12 +2809,15 @@ export class SyncClient<
   }
 
   /**
-   * The store read behind a residency miss. The store is row-shaped, so one
-   * by-id read serves whichever component was asked for, and the replica keeps
-   * the whole row: no declaration narrows what a read may retain.
+   * The store read behind a residency miss. One `(row, component)` in, one
+   * value out: the row envelope and only the named component are read, never
+   * the rest of the row, and the read is read-only.
    */
-  private async readStoredComponent(id: string): Promise<Entity | null> {
-    return this.storage.entities.get(id);
+  private async readStoredComponent(id: string, component: string): Promise<Entity | null> {
+    const meta = await this.storage.entities.rowMeta(id);
+    if (meta === null) return null;
+    const value = await this.storage.entities.readComponent(id, component);
+    return entityFromMeta(meta, value === undefined ? {} : { [componentField(component)]: value });
   }
 
   /**

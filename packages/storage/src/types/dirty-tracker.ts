@@ -1,3 +1,9 @@
+/** One entity to mark dirty, with the model its dirty index files it under. */
+export interface DirtyMark {
+  readonly entityId: string;
+  readonly model: string;
+}
+
 /**
  * DirtyTracker — tracks which entities need rematerialization.
  *
@@ -8,6 +14,8 @@
  *
  * ## Methods
  * - `mark(entityId, model)` — marks an entity dirty (idempotent)
+ * - `markMany(marks)` — marks a batch in one durable write (idempotent, first
+ *   mark for an entity wins)
  * - `isDirty(entityId)` — checks if an entity needs materialization
  * - `getDirtyForModel(model)` — returns all dirty entity IDs of a type
  * - `getDirty()` — returns every dirty entity ID, for a read whose rows may
@@ -17,6 +25,7 @@
  */
 export interface DirtyTracker {
   mark(entityId: string, model: string): Promise<void>;
+  markMany(marks: readonly DirtyMark[]): Promise<void>;
   isDirty(entityId: string): Promise<boolean>;
   getDirtyForModel(model: string): Promise<readonly string[]>;
   /**

@@ -10,9 +10,10 @@
  *
  * Operations benchmarked:
  *   1. `append` — write an action, mark dirty
- *   2. `get` — materialize a dirty entity
- *   3. `query` — materialize all dirty entities for a type
- *   4. `reset` — clear all state
+ *   2. `appendMany` — write the same actions as pages in one call each
+ *   3. `get` — materialize a dirty entity
+ *   4. `query` — materialize all dirty entities for a type
+ *   5. `reset` — clear all state
  */
 import "fake-indexeddb/auto";
 import { makeHlc, type Action, type Update } from "@ebbjs/core";
@@ -86,6 +87,7 @@ const time = async (label: string, fn: () => Promise<unknown>): Promise<TimedRes
 interface BenchResult {
   name: string;
   appendMs: number;
+  appendManyMs: number;
   getMs: number;
   queryMs: number;
   resetMs: number;
@@ -100,6 +102,17 @@ const benchAdapter = async (factory: AdapterFactory): Promise<BenchResult> => {
       const entityId = `todo_${i % ENTITIES_PER_MODEL}`;
       const action = buildAction(i, entityId, i + 1);
       await adapter.actions.append(action);
+    }
+  });
+
+  // appendMany: the same workload written as pages of 100 in one call
+  await adapter.reset();
+  const allActions = Array.from({ length: ACTIONS }, (_, i) =>
+    buildAction(i, `todo_${i % ENTITIES_PER_MODEL}`, i + 1),
+  );
+  const appendManyResult = await time("appendMany", async () => {
+    for (let start = 0; start < allActions.length; start += 100) {
+      await adapter.actions.appendMany(allActions.slice(start, start + 100));
     }
   });
 
@@ -127,6 +140,7 @@ const benchAdapter = async (factory: AdapterFactory): Promise<BenchResult> => {
   return {
     name: factory.name,
     appendMs: appendResult.ms,
+    appendManyMs: appendManyResult.ms,
     getMs: getResult.ms,
     queryMs: queryResult.ms,
     resetMs: resetResult.ms,
@@ -135,14 +149,14 @@ const benchAdapter = async (factory: AdapterFactory): Promise<BenchResult> => {
 
 const formatRow = (r: BenchResult): string =>
   `| ${r.name} | ${(ACTIONS / (r.appendMs / 1000)).toFixed(0)} | ${(
-    ENTITIES_PER_MODEL /
-    (r.getMs / 1000)
-  ).toFixed(
+    ACTIONS /
+    (r.appendManyMs / 1000)
+  ).toFixed(0)} | ${(ENTITIES_PER_MODEL / (r.getMs / 1000)).toFixed(
     0,
   )} | ${(ENTITIES_PER_MODEL / (r.queryMs / 1000)).toFixed(0)} | ${r.resetMs.toFixed(2)} |`;
 
 const formatHeader = (): string =>
-  "| Adapter | append (ops/sec) | get (ops/sec) | query (ops/sec) | reset (ms) |\n| --- | ---: | ---: | ---: | ---: |";
+  "| Adapter | append (ops/sec) | appendMany (ops/sec) | get (ops/sec) | query (ops/sec) | reset (ms) |\n| --- | ---: | ---: | ---: | ---: | ---: |";
 
 export const runBenchmarks = async (): Promise<string> => {
   const results: BenchResult[] = [];
@@ -157,7 +171,7 @@ export const runBenchmarks = async (): Promise<string> => {
     "# Storage adapter benchmark",
     "",
     `Workload: ${ACTIONS} actions × ${ENTITIES_PER_MODEL} entities of model "todo", each row opened by its create.`,
-    "Each `get` materializes one entity; each `query` materializes the full type.",
+    "Each `get` materializes one entity; each `query` materializes the full type. `appendMany` writes the same workload as pages of 100.",
     "",
     formatHeader(),
     ...results.map(formatRow),
