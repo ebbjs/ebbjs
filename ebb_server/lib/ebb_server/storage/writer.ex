@@ -328,44 +328,36 @@ defmodule EbbServer.Storage.Writer do
 
   # Ranges above the applied set are replayed even when the log stored
   # nothing at them, because the caches may still be missing a range whose
-  # write landed and was then abandoned. A GSN with no stored Action has
-  # nothing to replay, so it is vacuously applied and recorded with its
-  # neighbours rather than left as a permanent hole.
+  # write landed and was then abandoned. A gap with no stored Action is
+  # checked on its own and left unclaimed: a retired committer may still
+  # finish its write there after this scan, and a later start must be able
+  # to discover and apply it.
   defp replay_tail(applied, max_gsn, tables, rocks_name) do
     if AppliedRanges.applied?(max_gsn, applied) do
       :ok
     else
-      [{scan_from, _} | _] = missing = AppliedRanges.gaps(max_gsn, applied)
-
-      # Only the uncovered prefix needs scanning: everything below it is
-      # already known to have reached the caches.
-      stored = action_ranges(rocks_name, scan_from, max_gsn)
-
-      Enum.each(missing, fn gap ->
-        replay_gap(stored, gap, tables, rocks_name)
-
-        # Recorded only now, after every stored Action in the gap applied.
-        # A gap with no stored Action reaches here without a replay and is
-        # still recorded, because it has nothing to apply.
-        {first, last} = gap
-        AppliedRanges.record(first, last, applied)
+      Enum.each(AppliedRanges.gaps(max_gsn, applied), fn gap ->
+        replay_gap(gap, applied, tables, rocks_name)
       end)
 
       :ok
     end
   end
 
-  defp replay_gap(stored, {first, last}, tables, rocks_name) do
-    stored
-    |> Enum.map(fn {stored_first, stored_last} ->
-      {max(stored_first, first), min(stored_last, last)}
+  # Reading each gap directly keeps startup work proportional to what is
+  # uncovered rather than the covered tail above it. Only stored ranges whose
+  # replay returned are recorded, so an absent GSN stays visible to the next
+  # start until an Action actually lands there.
+  defp replay_gap({first, last}, applied, tables, rocks_name) do
+    action_ranges(rocks_name, first, last)
+    |> Enum.each(fn {from, to} ->
+      apply_replayed_range(from, to, tables, rocks_name)
+      AppliedRanges.record(from, to, applied)
     end)
-    |> Enum.filter(fn {from, to} -> from <= to end)
-    |> Enum.each(fn {from, to} -> apply_replayed_range(from, to, tables, rocks_name) end)
   end
 
-  defp action_ranges(rocks_name, from_gsn, max_gsn) do
-    ActionLog.read(from_gsn, max_gsn, rocks_name: rocks_name)
+  defp action_ranges(rocks_name, from_gsn, to_gsn) do
+    ActionLog.read(from_gsn, to_gsn, rocks_name: rocks_name)
     |> Enum.map(& &1["gsn"])
     |> Enum.reduce([], fn gsn, acc ->
       case acc do
