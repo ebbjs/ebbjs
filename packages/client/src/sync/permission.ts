@@ -47,15 +47,18 @@ import {
   EBB_COMPONENT_KINDS,
   EBB_MODEL_NAME,
   ebbComponent,
+  ebbComponentField,
   isFieldMap,
   systemValueField,
   systemValueString,
   type Action,
   type EbbComponentKind,
   type Entity,
+  type FieldValue,
 } from "@ebbjs/core";
+import { entityFromMeta } from "@ebbjs/storage/replica";
+import type { Replica, StorageAdapter } from "@ebbjs/storage/types";
 import { buildSubjectWrites, type SubjectWrites } from "@ebbjs/write";
-import type { StorageAdapter } from "@ebbjs/storage/types";
 
 import { readEntityMemberships, readMembership, type LiveMembership } from "./entity-group";
 
@@ -173,11 +176,12 @@ const describeViolation = (violation: PermissionViolation): string => {
   }
 };
 
-/** The actor's cached groups plus the storage the group set is read from. */
+/** The actor's cached groups plus the stores the read model consults. */
 export interface PermissionContext {
   readonly actorId: string;
   readonly actorGroups: readonly { id: string; permissions: readonly string[] }[];
   readonly storage: StorageAdapter;
+  readonly replica: Replica;
 }
 
 const VERBS: ReadonlySet<string> = new Set(["create", "update", "delete"]);
@@ -307,19 +311,36 @@ interface RuleInputs {
 }
 
 /**
- * The storage-backed half of {@link RuleInputs}, shared by the write path
- * and the query path so a subject's `exists` / `readMembership` lookups
- * have one implementation. Callers supply `fieldValue` and override
- * `resolveModel` / `groupSetFor` / `committedGroupSetFor` with their own
- * source (the Action's in-flight context, or committed storage).
+ * A committed row's durable state for a predicate. The row envelope and its
+ * `ebb/*` components answer existence and kind without loading a removable
+ * body; the subject may be outside the resident scope.
+ */
+const readCommittedRow = async (storage: StorageAdapter, id: string): Promise<Entity | null> => {
+  const meta = await storage.entities.rowMeta(id);
+  if (meta === null) return null;
+  const fields: Record<string, FieldValue> = {};
+  for (const kind of EBB_COMPONENT_KINDS) {
+    const value = await storage.entities.readComponent(id, ebbComponent(kind));
+    if (value !== undefined) fields[ebbComponentField(kind)] = value;
+  }
+  return entityFromMeta(meta, fields);
+};
+
+/**
+ * The store and replica half of {@link RuleInputs}, shared by the write path
+ * and the query path so a subject's `exists` / `readMembership` lookups have
+ * one implementation. Callers supply `fieldValue` and override `resolveModel`
+ * / `groupSetFor` / `committedGroupSetFor` with their own source (the Action's
+ * in-flight context, or committed state).
  */
 const storageInputs = (
   storage: StorageAdapter,
+  replica: Replica,
   fieldValue: (name: string) => unknown,
 ): Omit<RuleInputs, "resolveModel" | "groupSetFor" | "committedGroupSetFor"> => ({
   fieldValue,
-  exists: (id) => storage.entities.get(id),
-  readMembership: (membershipId) => readMembership(storage, membershipId),
+  exists: (id) => readCommittedRow(storage, id),
+  readMembership: (membershipId) => readMembership(replica, membershipId),
 });
 
 const asString = (value: unknown): string | null => (typeof value === "string" ? value : null);
@@ -782,7 +803,7 @@ const collectActionViolations = async (
   const cached = new Map(ctx.actorGroups.map((g) => [g.id, g.permissions]));
   await mergeLocalMemberships(cached, ctx);
 
-  const exists = async (id: string): Promise<Entity | null> => ctx.storage.entities.get(id);
+  const exists = async (id: string): Promise<Entity | null> => readCommittedRow(ctx.storage, id);
 
   // A row exists because the batch carries its create, and a write to a row
   // that exists is an update. The batch has not materialized anything, so a
@@ -829,7 +850,7 @@ const collectActionViolations = async (
   // The entity's group set: its local membership rows plus the
   // `ebb/membership` writes riding along in the same Action.
   const groupSetFor = async (entityId: string): Promise<readonly string[]> => {
-    const memberships = await readEntityMemberships(ctx.storage, entityId);
+    const memberships = await readEntityMemberships(ctx.replica, entityId);
     const groupIds = new Set(memberships.map((m) => m.groupId));
     for (const [, writes] of subjects) {
       if (writes.deleted || writes.kind !== "membership") continue;
@@ -888,11 +909,11 @@ const collectActionViolations = async (
     // absence is not the same as the row's (`ebb/link` is one).
     const verb: PermissionVerb = writes.deleted ? "delete" : writes.created ? "create" : "update";
     const resolution = await resolveRule(kind, model, subjectId, verb, writes.written, {
-      ...storageInputs(ctx.storage, (name) => subjectField(writes, name)),
+      ...storageInputs(ctx.storage, ctx.replica, (name) => subjectField(writes, name)),
       resolveModel,
       groupSetFor,
       committedGroupSetFor: async (entityId) =>
-        (await readEntityMemberships(ctx.storage, entityId)).map((m) => m.groupId),
+        (await readEntityMemberships(ctx.replica, entityId)).map((m) => m.groupId),
     });
     const decision = decideRule(
       resolution,
@@ -928,10 +949,10 @@ const mergeLocalMemberships = async (
   cached: Map<string, readonly string[]>,
   ctx: PermissionContext,
 ): Promise<void> => {
-  const grantIds = await ctx.storage.entities.queryByComponent(ebbComponent("grant"));
+  const grantIds = ctx.replica.components(ebbComponent("grant"));
   for (const id of grantIds) {
-    const row = await ctx.storage.entities.get(id);
-    if (row === null) continue;
+    const row = ctx.replica.get(id);
+    if (row === undefined || row.deleted_hlc !== null) continue;
     if (systemValueField(row, "grant", "actor_id") !== ctx.actorId) continue;
     const groupId = asString(systemValueField(row, "grant", "group_id"));
     if (groupId === null) continue;
@@ -1028,7 +1049,7 @@ export async function queryEntityPermission(
     return { kind: "unknown", reason: "no-handshake" };
   }
   const id = typeof subject === "string" ? subject : subject.id;
-  const row = await ctx.storage.entities.get(id);
+  const row = await readCommittedRow(ctx.storage, id);
   if (row === null) {
     return { kind: "unknown", reason: "entity-unknown" };
   }
@@ -1039,7 +1060,7 @@ export async function queryEntityPermission(
   const permissionsFor = buildPermissionsFor(cached, NO_BOOTSTRAP);
 
   const kind = platformKindOf(row);
-  const inputs = storageInputs(ctx.storage, (name) =>
+  const inputs = storageInputs(ctx.storage, ctx.replica, (name) =>
     kind === null
       ? row.data?.fields?.[name]?.value
       : (systemValueField(row, kind, name) ?? undefined),
@@ -1049,9 +1070,9 @@ export async function queryEntityPermission(
     resolveModel: async (entityId) => (await inputs.exists(entityId))?.model ?? null,
     // The query path sees committed state only, so both reads agree.
     groupSetFor: async (entityId) =>
-      (await readEntityMemberships(ctx.storage, entityId)).map((m) => m.groupId),
+      (await readEntityMemberships(ctx.replica, entityId)).map((m) => m.groupId),
     committedGroupSetFor: async (entityId) =>
-      (await readEntityMemberships(ctx.storage, entityId)).map((m) => m.groupId),
+      (await readEntityMemberships(ctx.replica, entityId)).map((m) => m.groupId),
   });
   const decision = decideRule(
     resolution,

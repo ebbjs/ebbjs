@@ -355,6 +355,11 @@ export interface Replica {
   /** Component names whose value is resident for `id`, in field order. */
   residentComponents(id: string): readonly string[];
   /**
+   * Components `id`'s index entry carries, whether or not their values are
+   * resident. Empty when the replica holds no entry for `id`.
+   */
+  carriedComponents(id: string): readonly string[];
+  /**
    * The declared version `id`'s component was last materialized at, or
    * `undefined` when the replica holds no stamp for it. A composed view with
    * an optimistic write to the component reports the declared version.

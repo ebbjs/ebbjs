@@ -10,6 +10,7 @@ import { describe, it, expect, vi } from "vitest";
 import { Type } from "@sinclair/typebox";
 import { decodeSync, isComponentUpdate, makeHlc, type Action, type Entity } from "@ebbjs/core";
 import { createMemoryAdapter } from "@ebbjs/storage/memory";
+import type { Replica } from "@ebbjs/storage/types";
 
 import { defineModel, e } from "@ebbjs/schema";
 import { defineSchema } from "@ebbjs/schema";
@@ -24,6 +25,7 @@ import {
   membershipRow,
   openSseResponse,
   rowsByModel,
+  seedReplicaRow,
 } from "../test-utils";
 
 const todo = defineModel("todo", {
@@ -116,6 +118,15 @@ const membershipValues = (
 
 const storageOf = () => createMemoryAdapter();
 
+const replicas = new WeakMap<object, Replica>();
+
+/** Seed a row into the durable store and the replica the draft reads consult. */
+const setRow = async (storage: ReturnType<typeof storageOf>, row: Entity): Promise<void> => {
+  await storage.entities.set(row);
+  const replica = replicas.get(storage);
+  if (replica !== undefined) seedReplicaRow(replica, row);
+};
+
 const mkClient = async () => {
   const storage = storageOf();
   const seen: RecordedRequest[] = [];
@@ -127,6 +138,7 @@ const mkClient = async () => {
     actions,
     fetchImpl: mkFetch(seen),
   });
+  replicas.set(storage, client.replica);
   await client.handshake();
   return { client, storage, seen };
 };
@@ -138,9 +150,9 @@ const seedTodo = async (
   fields: Record<string, unknown>,
   groups: readonly string[] = ["g_1"],
 ): Promise<void> => {
-  await storage.entities.set(syncedRow(id, "todo", fields));
+  await setRow(storage, syncedRow(id, "todo", fields));
   for (const [index, groupId] of groups.entries()) {
-    await storage.entities.set(membershipRow(`eg_${id}_${index}`, id, groupId));
+    await setRow(storage, membershipRow(`eg_${id}_${index}`, id, groupId));
   }
 };
 
@@ -193,11 +205,11 @@ describe("duplicate — field copy", () => {
       update_id: "u_run",
       hlc: makeHlc(9),
     };
-    await storage.entities.set({
+    await setRow(storage, {
       ...syncedRow("doc_1", "doc", {}),
       data: { fields: { content: { map: { run_1: runField } } } },
     });
-    await storage.entities.set(membershipRow("eg_1", "doc_1", "g_1"));
+    await setRow(storage, membershipRow("eg_1", "doc_1", "g_1"));
 
     const { id } = await client.actions.duplicateDoc({ id: "doc_1" });
 
@@ -222,7 +234,7 @@ describe("duplicate — field copy", () => {
   it("copies a soft-deleted source row — the copy is live", async () => {
     const { client, storage } = await mkClient();
     await seedTodo(storage, "t_1", { title: "gone", completed: false });
-    await storage.entities.set({
+    await setRow(storage, {
       ...(await storage.entities.get("t_1"))!,
       deleted_hlc: makeHlc(7),
     });
@@ -236,7 +248,7 @@ describe("duplicate — field copy", () => {
 
   it("throws when the source id names another model", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(syncedRow("d_1", "doc", {}));
+    await setRow(storage, syncedRow("d_1", "doc", {}));
     await expect(client.actions.duplicateTodo({ id: "d_1" })).rejects.toBeInstanceOf(
       EntityValidationError,
     );
@@ -253,7 +265,7 @@ describe("duplicate — field copy", () => {
 
   it("validates the copied row like create and refuses a non-conforming source", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(syncedRow("t_1", "todo", { title: 42, completed: false }));
+    await setRow(storage, syncedRow("t_1", "todo", { title: 42, completed: false }));
     await expect(client.actions.duplicateTodo({ id: "t_1" })).rejects.toBeInstanceOf(
       EntityValidationError,
     );
@@ -262,9 +274,7 @@ describe("duplicate — field copy", () => {
 
   it("refuses an undeclared field on the source", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(
-      syncedRow("t_1", "todo", { title: "T", completed: false, bogus: 1 }),
-    );
+    await setRow(storage, syncedRow("t_1", "todo", { title: "T", completed: false, bogus: 1 }));
     await expect(client.actions.duplicateTodo({ id: "t_1" })).rejects.toBeInstanceOf(
       EntityValidationError,
     );
@@ -317,7 +327,7 @@ describe("duplicate — memberships", () => {
 
   it("throws when the source has no live groups and none are given", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(syncedRow("t_1", "todo", { title: "T", completed: false }));
+    await setRow(storage, syncedRow("t_1", "todo", { title: "T", completed: false }));
     await expect(client.actions.duplicateTodo({ id: "t_1" })).rejects.toBeInstanceOf(
       EntityValidationError,
     );

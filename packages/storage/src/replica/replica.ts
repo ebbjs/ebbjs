@@ -1170,6 +1170,8 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     return row === null ? [] : componentsOf(row);
   };
 
+  const carriedComponents = (id: string): readonly string[] => index.get(id)?.components ?? [];
+
   /**
    * The selected components the row carries but holds no value for. A selected
    * component the row does not carry is not missing: it has no value to supply.
@@ -1272,6 +1274,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     hold,
     isComponentResident,
     residentComponents,
+    carriedComponents,
     componentVersion,
     changesSince,
     stats,

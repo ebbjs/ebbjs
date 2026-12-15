@@ -97,7 +97,9 @@ const mkStore = async (unrelatedCount: number, backend: Backend) => {
             const row = await adapter.entities.get(sourceId);
             return row === null || row.deleted_hlc !== null ? [] : linkTargets(row, as, type);
           },
+          // oxlint-disable-next-line read-model/no-store-query-by -- compares the store backend against the replica
           reverseSourceIds: (query) => adapter.entities.queryByRelationship(query),
+          // oxlint-disable-next-line read-model/no-store-query-by -- compares the store backend against the replica
           membershipsOf: (entityId) => adapter.entities.queryByMembershipEntity(entityId),
         }
       : {

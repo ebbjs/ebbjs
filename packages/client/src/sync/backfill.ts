@@ -36,7 +36,7 @@ import {
   type FieldValue,
   type Update,
 } from "@ebbjs/core";
-import type { LoggedAction, StorageAdapter } from "@ebbjs/storage/types";
+import type { LoggedAction, Replica, StorageAdapter } from "@ebbjs/storage/types";
 
 import { liveMemberships } from "./entity-group";
 import { createObservable, type ReadonlyObservable } from "./observable";
@@ -168,28 +168,28 @@ export const toRuntimeEntity = (response: EntityResponse): Entity => ({
  * candidate too. A tombstone counts as held: the client knows the entity and
  * the delete is its current state, so it is not a candidate.
  */
-export async function collectBackfillCandidates(
-  storage: StorageAdapter,
-): Promise<readonly string[]> {
+export async function collectBackfillCandidates(replica: Replica): Promise<readonly string[]> {
   // Proportional to the membership count, not to the size of the `ebb` model.
-  const membershipIds = await storage.entities.queryByComponent(EBB_COMPONENTS.membership);
+  const membershipIds = replica.components(EBB_COMPONENTS.membership);
   const rows: Entity[] = [];
   for (const id of membershipIds) {
-    const row = await storage.entities.get(id);
-    if (row !== null) rows.push(row);
+    const row = replica.get(id);
+    if (row !== undefined) rows.push(row);
   }
   const referenced = new Set(liveMemberships(rows).map((membership) => membership.entityId));
 
   const missing: string[] = [];
   for (const entityId of [...referenced].sort()) {
-    const row = await storage.entities.get(entityId);
-    if (row === null || !row.exists) missing.push(entityId);
+    const row = replica.get(entityId);
+    if (row === undefined || !row.exists) missing.push(entityId);
   }
   return missing;
 }
 
 export interface BackfillOptions {
   readonly storage: StorageAdapter;
+  /** The live replica the candidate scan and post-fetch guard read. */
+  readonly replica: Replica;
   /** Read one entity from the server; `null` when it is absent or unreadable. */
   readonly fetchEntity: (entityId: string) => Promise<EntityResponse | null>;
   /**
@@ -229,7 +229,7 @@ const warnReadFailed = (error: unknown, entityId?: string): void => {
 };
 
 export function createBackfill(opts: BackfillOptions): Backfill {
-  const { storage, fetchEntity, onAppended } = opts;
+  const { storage, replica, fetchEntity, onAppended } = opts;
   const onError = opts.onError ?? warnReadFailed;
   const report = (error: unknown, entityId?: string): void => {
     if (opts.isCancelled?.() === true) return;
@@ -257,7 +257,7 @@ export function createBackfill(opts: BackfillOptions): Backfill {
   };
 
   const reconcile = async (): Promise<void> => {
-    const candidates = await collectBackfillCandidates(storage);
+    const candidates = await collectBackfillCandidates(replica);
     if (candidates.length === 0) return;
 
     const inFlight = new Set([...pending.get(), ...candidates]);
@@ -268,13 +268,11 @@ export function createBackfill(opts: BackfillOptions): Backfill {
       // An optimistic local write can land while the read is in flight.
       // It owns the cache until its echo arrives, so it wins over the
       // fetched base rather than being overwritten by the replay.
-      const current = await storage.entities.get(entityId);
-      const needsBase = current === null || !current.exists;
+      const current = replica.get(entityId);
+      const needsBase = current === undefined || !current.exists;
       if (entity !== null && needsBase) {
         const entry = await storage.actions.append(snapshotAction(entity));
         onAppended?.(entry);
-        // Force materialization so subscribers observe the fetched row.
-        await storage.entities.get(entityId);
       }
       inFlight.delete(entityId);
     }

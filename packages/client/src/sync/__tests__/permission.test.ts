@@ -11,7 +11,8 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { componentName, makeHlc, type Action, type Update } from "@ebbjs/core";
+import { componentName, makeHlc, type Action, type Entity, type Update } from "@ebbjs/core";
+import type { Replica } from "@ebbjs/storage/types";
 
 import { createClient } from "../client";
 import { PermissionError } from "../permission";
@@ -23,6 +24,7 @@ import {
   makeFetchMock,
   platformEntity,
   platformUpdate,
+  seedReplicaRow,
   type FetchCall,
 } from "../test-utils";
 
@@ -98,6 +100,18 @@ const handshakeBody = (groups: readonly (readonly [string, string[]])[]): unknow
 const actionRequests = (calls: readonly FetchCall[]): FetchCall[] =>
   calls.filter((call) => call.url.endsWith("/sync/actions"));
 
+/** Write a row to the durable store and the replica the read paths consult. */
+const setRow = async (
+  client: {
+    readonly storage: { readonly entities: { set(row: Entity): Promise<void> } };
+    readonly replica: Replica;
+  },
+  row: Entity,
+): Promise<void> => {
+  await client.storage.entities.set(row);
+  seedReplicaRow(client.replica, row);
+};
+
 /** A client whose `handshake()` reports `groups`. */
 const mkClient = async (groups: readonly (readonly [string, string[]])[]) => {
   const { fn, calls } = makeFetchMock([
@@ -116,7 +130,8 @@ const mkClient = async (groups: readonly (readonly [string, string[]])[]) => {
 describe("collectPermissionViolations — user entities", () => {
   it("throws locally and never enqueues or POSTs when the permission is missing", async () => {
     const { client, calls } = await mkClient([["g_1", ["list.*"]]]);
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
 
@@ -130,7 +145,8 @@ describe("collectPermissionViolations — user entities", () => {
 
   it("reports the subject, the missing permission and the checked groups", async () => {
     const { client } = await mkClient([["g_1", ["list.*"]]]);
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
 
@@ -156,10 +172,12 @@ describe("collectPermissionViolations — user entities", () => {
       ["g_1", []],
       ["g_2", ["todo.update"]],
     ]);
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_2", "membership", { entity_id: "todo_1", group_id: "g_2" }),
     );
 
@@ -173,10 +191,12 @@ describe("collectPermissionViolations — user entities", () => {
       ["g_1", []],
       ["g_2", ["todo.delete"]],
     ]);
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_2", "membership", { entity_id: "todo_1", group_id: "g_2" }),
     );
 
@@ -187,7 +207,8 @@ describe("collectPermissionViolations — user entities", () => {
 
   it("accepts the wildcard permission <type>.*", async () => {
     const { client } = await mkClient([["g_1", ["todo.*"]]]);
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
 
@@ -209,8 +230,9 @@ describe("collectPermissionViolations — user entities", () => {
     "refuses a wire type that contradicts the committed type for a %s",
     async (method) => {
       const { client, calls } = await mkClient([["g_1", ["todo.*"]]]);
-      await client.storage.entities.set(entityRow("invoice_1", "invoice", { amount: 100 }));
-      await client.storage.entities.set(
+      await setRow(client, entityRow("invoice_1", "invoice", { amount: 100 }));
+      await setRow(
+        client,
         platformEntity("eg_1", "membership", { entity_id: "invoice_1", group_id: "g_1" }),
       );
 
@@ -245,8 +267,9 @@ describe("collectPermissionViolations — user entities", () => {
     // that refuses a relabel only because a permission is missing passes
     // there and fails here.
     const { client } = await mkClient([["g_1", ["todo.*", "invoice.*"]]]);
-    await client.storage.entities.set(entityRow("invoice_1", "invoice", { amount: 100 }));
-    await client.storage.entities.set(
+    await setRow(client, entityRow("invoice_1", "invoice", { amount: 100 }));
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "invoice_1", group_id: "g_1" }),
     );
 
@@ -265,8 +288,9 @@ describe("collectPermissionViolations — user entities", () => {
 
   it("passes a write that declares the entity's committed type", async () => {
     const { client } = await mkClient([["g_1", ["invoice.create"]]]);
-    await client.storage.entities.set(entityRow("invoice_1", "invoice", { amount: 100 }));
-    await client.storage.entities.set(
+    await setRow(client, entityRow("invoice_1", "invoice", { amount: 100 }));
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "invoice_1", group_id: "g_1" }),
     );
 
@@ -280,7 +304,8 @@ describe("collectPermissionViolations — user entities", () => {
     // (#624/#817) — for the grant that satisfies it and for the one that
     // does not.
     const allowed = await mkClient([["g_1", ["todo.create"]]]);
-    await allowed.client.storage.entities.set(
+    await setRow(
+      allowed.client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
     await expect(
@@ -288,7 +313,8 @@ describe("collectPermissionViolations — user entities", () => {
     ).resolves.toEqual({ rejected: [] });
 
     const denied = await mkClient([["g_1", ["invoice.create"]]]);
-    await denied.client.storage.entities.set(
+    await setRow(
+      denied.client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
     const error = await denied.client
@@ -310,8 +336,9 @@ describe("collectPermissionViolations — user entities", () => {
 
   it("agrees with can() that a forged wire type is not a way in", async () => {
     const { client } = await mkClient([["g_1", ["todo.*"]]]);
-    await client.storage.entities.set(entityRow("invoice_1", "invoice", { amount: 100 }));
-    await client.storage.entities.set(
+    await setRow(client, entityRow("invoice_1", "invoice", { amount: 100 }));
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "invoice_1", group_id: "g_1" }),
     );
 
@@ -349,8 +376,9 @@ describe("collectPermissionViolations — component subjects", () => {
   /** A committed note row owned by `g_1`, where the actor holds `permissions`. */
   const mkNoteClient = async (permissions: string[]) => {
     const { client } = await mkClient([["g_1", permissions]]);
-    await client.storage.entities.set(entityRow("note_1", "note", { title: "T", body: "B" }));
-    await client.storage.entities.set(
+    await setRow(client, entityRow("note_1", "note", { title: "T", body: "B" }));
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "note_1", group_id: "g_1" }),
     );
     return client;
@@ -445,7 +473,8 @@ describe("collectPermissionViolations — component subjects", () => {
 
   it("authorizes a row create by a grant on the model, not on a field", async () => {
     const created = await mkClient([["g_1", ["note.create"]]]);
-    await created.client.storage.entities.set(
+    await setRow(
+      created.client,
       platformEntity("eg_1", "membership", { entity_id: "note_2", group_id: "g_1" }),
     );
     await expect(
@@ -453,7 +482,8 @@ describe("collectPermissionViolations — component subjects", () => {
     ).resolves.toEqual({ rejected: [] });
 
     const denied = await mkClient([["g_1", ["note/title.create"]]]);
-    await denied.client.storage.entities.set(
+    await setRow(
+      denied.client,
       platformEntity("eg_1", "membership", { entity_id: "note_2", group_id: "g_1" }),
     );
     const error = await denied.client
@@ -512,12 +542,14 @@ describe("collectPermissionViolations — link edges", () => {
     groupId: string,
     withEdge = false,
   ): Promise<void> => {
-    await client.storage.entities.set(
+    await setRow(
+      client,
       withEdge
         ? linkRow("todo_1", "todo", [{ as: "list", type: "todo", targetId: "list_9" }])
         : entityRow("todo_1", "todo", {}),
     );
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_src", "membership", { entity_id: "todo_1", group_id: groupId }),
     );
   };
@@ -528,7 +560,8 @@ describe("collectPermissionViolations — link edges", () => {
       ["g_target", ["ebb/link.*"]],
     ]);
     await seedSource(client, "g_source");
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_tgt", "membership", { entity_id: "list_1", group_id: "g_target" }),
     );
 
@@ -564,7 +597,8 @@ describe("collectPermissionViolations — link edges", () => {
     // exist yet, but the create rides in this Action, so the write is a
     // create — the same rule the server applies.
     const { client } = await mkClient([["g_source", ["todo.create", "ebb/link.create"]]]);
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_src", "membership", { entity_id: "todo_1", group_id: "g_source" }),
     );
 
@@ -573,7 +607,8 @@ describe("collectPermissionViolations — link edges", () => {
     ).resolves.toEqual({ rejected: [] });
 
     const updated = await mkClient([["g_source", ["todo.create", "ebb/link.update"]]]);
-    await updated.client.storage.entities.set(
+    await setRow(
+      updated.client,
       platformEntity("eg_src", "membership", { entity_id: "todo_1", group_id: "g_source" }),
     );
 
@@ -657,7 +692,8 @@ describe("collectPermissionViolations — link edges", () => {
       ["g_target", []],
     ]);
     await seedSource(client, "g_source");
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_tgt", "membership", { entity_id: "list_1", group_id: "g_target" }),
     );
 
@@ -673,7 +709,8 @@ describe("collectPermissionViolations — immutable platform keys", () => {
       ["g_1", ["ebb/grant.*"]],
       ["g_2", ["ebb/grant.*"]],
     ]);
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("gm_1", "grant", { actor_id: "actor_2", group_id: "g_1", permissions: [] }),
     );
 
@@ -709,8 +746,9 @@ describe("collectPermissionViolations — immutable platform keys", () => {
       ["g_1", ["todo.*"]],
       ["g_2", ["todo.*"]],
     ]);
-    await client.storage.entities.set(entityRow("todo_1", "todo", { title: "Ship" }));
-    await client.storage.entities.set(
+    await setRow(client, entityRow("todo_1", "todo", { title: "Ship" }));
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
 
@@ -739,7 +777,7 @@ describe("collectPermissionViolations — immutable platform keys", () => {
 describe("collectPermissionViolations — membership writes", () => {
   it("requires <type>.create in the target group for a put", async () => {
     const { client, calls } = await mkClient([["g_1", ["todo.update"]]]);
-    await client.storage.entities.set(entityRow("todo_1", "todo", {}));
+    await setRow(client, entityRow("todo_1", "todo", {}));
 
     await expect(
       client.write([
@@ -756,8 +794,9 @@ describe("collectPermissionViolations — membership writes", () => {
       ["g_1", []],
       ["g_2", ["todo.create"]],
     ]);
-    await client.storage.entities.set(entityRow("todo_1", "todo", {}));
-    await client.storage.entities.set(
+    await setRow(client, entityRow("todo_1", "todo", {}));
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
 
@@ -774,8 +813,9 @@ describe("collectPermissionViolations — membership writes", () => {
       ["g_1", ["todo.update"]],
       ["g_2", ["todo.create"]],
     ]);
-    await client.storage.entities.set(entityRow("todo_1", "todo", {}));
-    await client.storage.entities.set(
+    await setRow(client, entityRow("todo_1", "todo", {}));
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
 
@@ -792,11 +832,13 @@ describe("collectPermissionViolations — membership writes", () => {
       ["g_2", ["todo.update"]],
       ["g_3", ["todo.create"]],
     ]);
-    await client.storage.entities.set(entityRow("todo_1", "todo", {}));
-    await client.storage.entities.set(
+    await setRow(client, entityRow("todo_1", "todo", {}));
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_2", "membership", { entity_id: "todo_1", group_id: "g_2" }),
     );
 
@@ -812,7 +854,7 @@ describe("collectPermissionViolations — membership writes", () => {
     // store has never filed resolves no source group, so `create` stands
     // alone rather than the pass inventing a refusal it cannot support.
     const { client } = await mkClient([["g_1", ["todo.create"]]]);
-    await client.storage.entities.set(entityRow("todo_1", "todo", {}));
+    await setRow(client, entityRow("todo_1", "todo", {}));
 
     await expect(
       client.write([
@@ -835,11 +877,13 @@ describe("collectPermissionViolations — membership writes", () => {
 
   it("requires <type>.update in the entity's current set for a delete", async () => {
     const { client, calls } = await mkClient([["g_1", []]]);
-    await client.storage.entities.set(entityRow("todo_1", "todo", {}));
-    await client.storage.entities.set(
+    await setRow(client, entityRow("todo_1", "todo", {}));
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_2", "membership", { entity_id: "todo_1", group_id: "g_2" }),
     );
 
@@ -854,11 +898,13 @@ describe("collectPermissionViolations — membership writes", () => {
       ["g_1", []],
       ["g_2", ["todo.update"]],
     ]);
-    await client.storage.entities.set(entityRow("todo_1", "todo", {}));
-    await client.storage.entities.set(
+    await setRow(client, entityRow("todo_1", "todo", {}));
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_2", "membership", { entity_id: "todo_1", group_id: "g_2" }),
     );
 
@@ -926,7 +972,7 @@ describe("collectPermissionViolations — group bootstrap", () => {
 
   it("does not exempt a membership put for an entity that already exists", async () => {
     const { client } = await mkClient([["g_old", []]]);
-    await client.storage.entities.set(entityRow("todo_1", "todo", {}));
+    await setRow(client, entityRow("todo_1", "todo", {}));
 
     const created = action(
       update("group", "g_new", "put", { id: "g_new" }),
@@ -949,7 +995,8 @@ describe("collectPermissionViolations — best-effort", () => {
       { body: JSON.stringify({ rejected: [] }), headers: { "content-type": "application/json" } },
     ]);
     const client = createClient({ serverUrl: SERVER_URL, actorId: ACTOR_ID, fetchImpl: fn });
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
 
@@ -962,10 +1009,12 @@ describe("collectPermissionViolations — best-effort", () => {
 
   it("aggregates violations across every Action in the batch", async () => {
     const { client } = await mkClient([["g_1", []]]);
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_2", "membership", { entity_id: "todo_2", group_id: "g_1" }),
     );
 
@@ -999,7 +1048,8 @@ describe("collectPermissionViolations — best-effort", () => {
     ]);
     const client = createClient({ serverUrl: SERVER_URL, actorId: ACTOR_ID, fetchImpl: fn });
     await client.handshake();
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
     );
 
@@ -1046,7 +1096,8 @@ describe("collectPermissionViolations — platform model", () => {
 
   it("resolves a grant delete's group from the local row", async () => {
     const { client } = await mkClient([["g_1", []]]);
-    await client.storage.entities.set(
+    await setRow(
+      client,
       platformEntity("gm_1", "grant", { actor_id: "actor_2", group_id: "g_1", permissions: [] }),
     );
 

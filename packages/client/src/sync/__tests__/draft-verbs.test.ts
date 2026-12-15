@@ -19,6 +19,7 @@ import {
 } from "@ebbjs/core";
 import { createMemoryAdapter } from "@ebbjs/storage/memory";
 import { applyUpdate } from "@ebbjs/storage/replica";
+import type { Replica } from "@ebbjs/storage/types";
 
 import { defineComponent, defineModel, e } from "@ebbjs/schema";
 import { defineRelationship } from "@ebbjs/schema";
@@ -37,6 +38,7 @@ import {
   platformEntity,
   rowFields,
   rowsByModel,
+  seedReplicaRow,
 } from "../test-utils";
 
 const list = defineModel("list", { name: e.string() });
@@ -276,6 +278,18 @@ const mkFetch = (seen: RecordedRequest[], opts: StubWriteOptions): typeof fetch 
     return jsonResponse({});
   }) as unknown as typeof fetch;
 
+const replicas = new WeakMap<object, Replica>();
+
+/** Seed a row into the durable store and the replica the draft reads consult. */
+const setRow = async (
+  storage: ReturnType<typeof createMemoryAdapter>,
+  row: Entity,
+): Promise<void> => {
+  await storage.entities.set(row);
+  const replica = replicas.get(storage);
+  if (replica !== undefined) seedReplicaRow(replica, row);
+};
+
 const mkClient = async (opts: StubWriteOptions = {}) => {
   const storage = createMemoryAdapter();
   const seen: RecordedRequest[] = [];
@@ -287,6 +301,7 @@ const mkClient = async (opts: StubWriteOptions = {}) => {
     actions,
     fetchImpl: mkFetch(seen, opts),
   });
+  replicas.set(storage, client.replica);
   await client.handshake();
   return { client, storage, seen };
 };
@@ -316,9 +331,9 @@ const seedTodo = async (
   fields: Record<string, unknown>,
   groups: readonly string[] = ["g_1"],
 ): Promise<void> => {
-  await storage.entities.set(syncedRow(id, "todo", { tags: [], ...fields }));
+  await setRow(storage, syncedRow(id, "todo", { tags: [], ...fields }));
   for (const [index, groupId] of groups.entries()) {
-    await storage.entities.set(membershipRow(`eg_${id}_${index}`, id, groupId));
+    await setRow(storage, membershipRow(`eg_${id}_${index}`, id, groupId));
   }
 };
 
@@ -356,8 +371,8 @@ describe("drafts — update / delete", () => {
 describe("drafts — drop", () => {
   it("emits one drop Update and leaves a row that lost its last component alive", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(syncedRow("note_1", "note", { draft: { text: "hello" } }));
-    await storage.entities.set(membershipRow("eg_note_1", "note_1", "g_1"));
+    await setRow(storage, syncedRow("note_1", "note", { draft: { text: "hello" } }));
+    await setRow(storage, membershipRow("eg_note_1", "note_1", "g_1"));
 
     await client.actions.dropNoteDraft({ id: "note_1" });
 
@@ -468,7 +483,8 @@ describe("drafts — link / unlink / setLinks", () => {
 
   it("unlink tombstones the live key on the source row", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(
+    await setRow(
+      storage,
       linkRow("todo_1", "todo", [{ as: "list", type: "todo", targetId: "list_1" }], {
         title: "Ship",
         completed: false,
@@ -496,7 +512,8 @@ describe("drafts — link / unlink / setLinks", () => {
 
   it("a one-cardinality move is one Update carrying the tombstone and the presence", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(
+    await setRow(
+      storage,
       linkRow("todo_1", "todo", [{ as: "list", type: "todo", targetId: "list_1" }], {
         title: "Ship",
         completed: false,
@@ -516,7 +533,8 @@ describe("drafts — link / unlink / setLinks", () => {
 
   it("setLinks diffs the set against the live targets, one Update per changed key", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(
+    await setRow(
+      storage,
       linkRow("todo_1", "todo", [{ as: "tags", type: "todo", targetId: "label_1" }], {
         title: "Ship",
         completed: false,
@@ -557,7 +575,8 @@ describe("drafts — link / unlink / setLinks", () => {
 
   it("setLinks tombstones the keys the new set drops", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(
+    await setRow(
+      storage,
       linkRow(
         "todo_1",
         "todo",
@@ -704,8 +723,8 @@ describe("drafts — addToGroup / removeFromGroup / setGroups", () => {
 describe("drafts — membership.update / membership.delete", () => {
   it("patches a member row while another capable member remains", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(mkMember("gm_1", "g_1", ["profile.*"]));
-    await storage.entities.set(mkMember("gm_2", "g_1", ["ebb/grant.*"]));
+    await setRow(storage, mkMember("gm_1", "g_1", ["profile.*"]));
+    await setRow(storage, mkMember("gm_2", "g_1", ["ebb/grant.*"]));
 
     await client.actions.demoteMember({ memberId: "gm_1" });
 
@@ -724,11 +743,11 @@ describe("drafts — membership.update / membership.delete", () => {
 
   it("leaveWorkspace removes the profile membership and the member row in one Action", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(syncedRow("profile_1", "profile", { name: "Drew" }));
-    await storage.entities.set(membershipRow("eg_personal", "profile_1", "g_personal"));
-    await storage.entities.set(membershipRow("eg_workspace", "profile_1", "g_1"));
-    await storage.entities.set(mkMember("gm_1", "g_1", ["profile.*"]));
-    await storage.entities.set(mkMember("gm_2", "g_1", ["ebb/grant.*"]));
+    await setRow(storage, syncedRow("profile_1", "profile", { name: "Drew" }));
+    await setRow(storage, membershipRow("eg_personal", "profile_1", "g_personal"));
+    await setRow(storage, membershipRow("eg_workspace", "profile_1", "g_1"));
+    await setRow(storage, mkMember("gm_1", "g_1", ["profile.*"]));
+    await setRow(storage, mkMember("gm_2", "g_1", ["ebb/grant.*"]));
 
     await client.actions.leaveWorkspace({
       profileId: "profile_1",
@@ -752,7 +771,7 @@ describe("drafts — membership.update / membership.delete", () => {
 
   it("membership.update refuses the group's last capable member locally", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(mkMember("gm_1", "g_1", ["ebb/grant.*"]));
+    await setRow(storage, mkMember("gm_1", "g_1", ["ebb/grant.*"]));
 
     const error = await client.actions
       .demoteMember({ memberId: "gm_1" })
@@ -767,7 +786,7 @@ describe("drafts — membership.update / membership.delete", () => {
 
   it("membership.delete refuses the group's last capable member locally", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(mkMember("gm_1", "g_1", ["ebb/grant.*"]));
+    await setRow(storage, mkMember("gm_1", "g_1", ["ebb/grant.*"]));
 
     const error = await client.actions
       .removeMember({ memberId: "gm_1" })
