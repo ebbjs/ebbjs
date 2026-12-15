@@ -1,7 +1,7 @@
 import type { Action } from "@ebbjs/core";
-import { updateModel } from "../internal/materialize";
 import type { LoggedAction } from "../types/action-log";
 import type { StorageAdapter } from "../types/storage-adapter";
+import { componentWritesOf, dirtyMarksOf } from "../internal/append-writes";
 
 import { createMemoryActionLog } from "./action-log.memory";
 import { createMemoryDirtyTracker } from "./dirty-tracker.memory";
@@ -57,27 +57,17 @@ export const createMemoryAdapter = (): StorageAdapter => {
     actions: {
       async append(action: Action): Promise<LoggedAction> {
         const entry = await actionLog.append(action);
-        for (const update of action.updates) {
-          await dirtyTracker.mark(
-            update.subject_id,
-            updateModel(update, await entityStore.get(update.subject_id)),
-          );
-        }
+        await entityStore.writeComponents(componentWritesOf([entry]));
+        await dirtyTracker.markMany(await dirtyMarksOf([action], entityStore));
         return entry;
       },
 
       async appendMany(actions: readonly Action[]): Promise<readonly LoggedAction[]> {
         const entries = await actionLog.appendMany(actions);
-        // Dirty marks are per-entity rows in a sibling store; the page-sized
-        // win is the log's single transaction, so they stay one write each.
-        for (const action of actions) {
-          for (const update of action.updates) {
-            await dirtyTracker.mark(
-              update.subject_id,
-              updateModel(update, await entityStore.get(update.subject_id)),
-            );
-          }
-        }
+        // The page's component writes and dirty marks each land in one pass:
+        // batched append must not fall back to a write per Update.
+        await entityStore.writeComponents(componentWritesOf(entries));
+        await dirtyTracker.markMany(await dirtyMarksOf(actions, entityStore));
         return entries;
       },
 
@@ -110,6 +100,10 @@ export const createMemoryAdapter = (): StorageAdapter => {
     dirtyTracker: {
       async mark(entityId: string, model: string): Promise<void> {
         await dirtyTracker.mark(entityId, model);
+      },
+
+      async markMany(marks): Promise<void> {
+        await dirtyTracker.markMany(marks);
       },
 
       async isDirty(entityId: string): Promise<boolean> {

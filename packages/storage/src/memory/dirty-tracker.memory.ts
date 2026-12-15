@@ -1,4 +1,4 @@
-import type { DirtyTracker } from "../types/dirty-tracker";
+import type { DirtyMark, DirtyTracker } from "../types/dirty-tracker";
 
 /**
  * MemoryDirtyTracker — in-memory implementation of DirtyTracker.
@@ -9,6 +9,7 @@ import type { DirtyTracker } from "../types/dirty-tracker";
  *
  * ## Operations (all O(1))
  * - `mark()` — idempotent, skips if already marked
+ * - `markMany()` — one pass over the marks, same idempotence
  * - `isDirty()` — O(1) property lookup
  * - `getDirtyForModel()` — O(1) Set lookup + spread
  * - `getDirty()` — O(n) over the dirty ids
@@ -36,6 +37,18 @@ export const createMemoryDirtyTracker = (): DirtyTracker => {
           [model]: new Set(state.modelIndex[model] ?? []).add(entityId),
         },
       };
+    },
+
+    async markMany(marks: readonly DirtyMark[]): Promise<void> {
+      if (marks.length === 0) return;
+      const entities = { ...state.entities };
+      const modelIndex = { ...state.modelIndex };
+      for (const { entityId, model } of marks) {
+        if (entityId in entities) continue;
+        entities[entityId] = model;
+        modelIndex[model] = new Set(modelIndex[model] ?? []).add(entityId);
+      }
+      state = { entities, modelIndex };
     },
 
     async isDirty(entityId: string): Promise<boolean> {

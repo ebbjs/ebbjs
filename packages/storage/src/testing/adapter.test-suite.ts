@@ -26,6 +26,17 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         expect(actions).toEqual([action]);
       });
 
+      it("writes the action's components durably before returning", async () => {
+        const adapter = await factory();
+        await adapter.actions.append(buildPutAction());
+
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toBeDefined();
+        expect(await adapter.entities.rowMeta("todo_1")).toMatchObject({
+          id: "todo_1",
+          model: "todo",
+        });
+      });
+
       it("marks affected entities dirty", async () => {
         const adapter = await factory();
         await adapter.actions.append(buildPutAction());
@@ -91,6 +102,20 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         expect(entries.map((entry) => entry.position)).toEqual([1, 2]);
         expect(await adapter.isDirty("todo_1")).toBe(true);
         expect((await adapter.entities.get("todo_1"))?.data.fields.title).toBeDefined();
+      });
+
+      it("writes the page's components durably without materializing the rows", async () => {
+        const adapter = await factory();
+        await adapter.actions.appendMany([buildPutAction(), buildPatchAction()]);
+
+        // The durable component store is current before any read, while the
+        // legacy dirty flag stays for the row-shaped read path (#1038).
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toEqual({
+          value: "Updated",
+          update_id: "u_2_title",
+          hlc: expect.any(String),
+        });
+        expect(await adapter.isDirty("todo_1")).toBe(true);
       });
     });
 

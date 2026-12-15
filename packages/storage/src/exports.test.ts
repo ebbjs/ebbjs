@@ -30,6 +30,7 @@ describe("@ebbjs/storage subpaths", () => {
     expect(typeof mod.createReplica).toBe("function");
     expect(typeof mod.createResidency).toBe("function");
     expect(typeof mod.contentChanged).toBe("function");
+    expect(typeof mod.entityFromMeta).toBe("function");
     expect(Object.keys(mod).sort()).toEqual([
       "DEFAULT_JOURNAL_CAPACITY",
       "DEFAULT_RESIDENCY_TTL_MS",
@@ -38,6 +39,7 @@ describe("@ebbjs/storage subpaths", () => {
       "contentChanged",
       "createReplica",
       "createResidency",
+      "entityFromMeta",
       "foldEntityAction",
       "jsonBytes",
       "residencyTtlOf",

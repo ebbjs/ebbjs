@@ -1,9 +1,32 @@
-import type { IDBPDatabase } from "idb";
-import { componentModel, EBB_MODEL_NAME, isEbbComponent, type Entity } from "@ebbjs/core";
-import type { EntityStore, MembershipLink, RelationshipIndexQuery } from "../types/entity-store";
+import type { IDBPTransaction, IDBPDatabase, StoreNames } from "idb";
+import {
+  componentModel,
+  EBB_COMPONENTS,
+  EBB_MODEL_NAME,
+  fieldComponent,
+  isEbbComponent,
+  type Entity,
+  type FieldValue,
+} from "@ebbjs/core";
+
+import type {
+  ComponentWrite,
+  EntityStore,
+  MembershipLink,
+  RelationshipIndexQuery,
+  RowMeta,
+} from "../types/entity-store";
 import type { ActionLog } from "../types/action-log";
 import type { DirtyTracker } from "../types/dirty-tracker";
-import { componentsOf } from "../internal/component-index";
+import {
+  componentOfWrite,
+  entityOfRowState,
+  indexDeltaFor,
+  indexNeedFor,
+  metaFromEntity,
+  planComponentWrite,
+  type StoredRowState,
+} from "../internal/component-store";
 import { foldEntityActions } from "../internal/materialize";
 import {
   addIndexRow,
@@ -15,100 +38,128 @@ import {
   removeIndexRow,
   reverseIndexDelta,
   reverseIndexKey,
-  type IndexEntry,
-  type IndexRows,
+  type IndexDelta,
 } from "../internal/reverse-index";
-import type { EbbDBSchema, StoredEntity } from "./schema";
+import type { EbbDBSchema } from "./schema";
+
+type Tx<M extends IDBTransactionMode> = IDBPTransaction<EbbDBSchema, StoreNames<EbbDBSchema>[], M>;
+
+/** The `[id, ...]` range covering every component of row `id`. */
+const rowComponentsRange = (id: string): IDBKeyRange =>
+  IDBKeyRange.bound([id], [id, []], false, false);
+
+const readComponentsIn = async <M extends IDBTransactionMode>(
+  tx: Tx<M>,
+  id: string,
+): Promise<Map<string, FieldValue>> => {
+  const stored = await tx.objectStore("components").getAll(rowComponentsRange(id));
+  const components = new Map<string, FieldValue>();
+  for (const record of stored) components.set(record.component, record.value);
+  return components;
+};
+
+const readRowIn = async <M extends IDBTransactionMode>(
+  tx: Tx<M>,
+  id: string,
+): Promise<StoredRowState | null> => {
+  const meta = await tx.objectStore("rows").get(id);
+  if (meta === undefined) return null;
+  return { meta, components: await readComponentsIn(tx, id) };
+};
+
+const applyIndexDeltaIn = async (tx: Tx<"readwrite">, delta: IndexDelta): Promise<void> => {
+  const store = tx.objectStore("relationships");
+  for (const entry of delta.remove) {
+    const record = await store.get(entry.key);
+    const rows = removeIndexRow(record?.rows, entry);
+    if (rows === null) await store.delete(entry.key);
+    else await store.put({ key: entry.key, rows });
+  }
+  for (const entry of delta.add) {
+    const record = await store.get(entry.key);
+    await store.put({ key: entry.key, rows: addIndexRow(record?.rows, entry) });
+  }
+};
 
 /**
- * IndexedDBEntityStore — IndexedDB implementation of EntityStore.
+ * Write a whole row (materialization, `set`) and reconcile every index in the
+ * same transaction. Used only where the call is row-shaped by definition; the
+ * per-component path below never reads or writes sibling values.
+ */
+const setRowIn = async (tx: Tx<"readwrite">, entity: Entity): Promise<void> => {
+  const previous = await readRowIn(tx, entity.id);
+  const nextComponents = new Map<string, FieldValue>();
+  for (const [field, value] of Object.entries(entity.data.fields)) {
+    nextComponents.set(fieldComponent(entity.model, field), value);
+  }
+
+  const rows = tx.objectStore("rows");
+  const components = tx.objectStore("components");
+  await rows.put(metaFromEntity(entity));
+  for (const component of previous?.components.keys() ?? []) {
+    if (!nextComponents.has(component)) await components.delete([entity.id, component]);
+  }
+  for (const [component, value] of nextComponents) {
+    await components.put({ id: entity.id, component, value });
+  }
+
+  const previousEntity = previous === null ? undefined : entityOfRowState(previous);
+  await applyIndexDeltaIn(tx, reverseIndexDelta(previousEntity, entity));
+  await applyIndexDeltaIn(tx, forwardIndexDelta(previousEntity, entity));
+};
+
+/**
+ * IndexedDB per-component entity store.
  *
- * Stores materialized entities in the `entities` object store, keyed by
- * entityId, with an index on `type` for O(log n) type queries and a
- * multiEntry index on the row's denormalized component names for O(log n)
- * component existence reads. The `entities` store is the materialized cache;
- * the `actions` store holds the source-of-truth log. Materialization is
- * driven by the same DirtyTracker that drives the in-memory adapter.
+ * `rows` holds one row envelope per id with a `model` index; `components`
+ * holds one value per `(id, component)` with a `component` index. Both indexes
+ * are maintained by IndexedDB in the same transaction as the row/component
+ * write, and the `relationships` adjacency index is reconciled in that same
+ * transaction, so one writer cannot fail between a row write and an index
+ * write (#272).
  *
- * The `relationships` object store is the shared adjacency index: one
- * record per composite key mapping each live entry to its yielded id.
- * It serves the reverse direction of `ebb/link` edges — keyed by
- * `(field, type, target_id)`, each entry the source row carrying the edge —
- * and `ebb/membership` rows in both directions, keyed by the synthetic
- * `groups` accessor (by group or by member entity). The index is derived and,
- * following #248, is not backfilled, so it is rewritten alongside the entity
- * store on every materialization.
+ * A per-component read reads one record and never loads the row; it is
+ * read-only, so a non-writer instance can call it against the shared database
+ * without writing or materializing anything.
  *
- * ## Materialization Flow
- * 1. Caller invokes `append()` on ActionLog
- * 2. Caller invokes `mark()` on DirtyTracker for affected entities
- * 3. Caller invokes `get()` or `query()` on EntityStore
- * 4. If entity is dirty, materialize() replays all actions for that entity
- * 5. Dirty flag is cleared
- *
- * Merge logic is identical to the in-memory adapter (see
- * `../internal/materialize`). All public methods return copies via
- * `structuredClone` to prevent external mutation.
+ * Materialization still follows the legacy dirty flow: a dirty row is folded
+ * from the action log and written whole on `get`/`query` (the dirty tracker is
+ * removed by #1038). Action appends write their components eagerly through
+ * `writeComponents`, so the per-component store is current before a revision
+ * is published.
  */
 export const createIndexedDBEntityStore = (
   db: IDBPDatabase<EbbDBSchema>,
   actionLog: ActionLog,
   dirtyTracker: DirtyTracker,
 ): EntityStore => {
-  /**
-   * The stored row is the in-memory row plus the component names the
-   * multiEntry index reads; the property never survives a read, so the row
-   * shape every caller sees is unchanged.
-   */
-  const storedEntity = (entity: Entity): StoredEntity => ({
-    ...structuredClone(entity),
-    components: componentsOf(entity),
-  });
-
-  const readEntity = (stored: StoredEntity): Entity => {
-    const { components: _components, ...entity } = stored;
-    return entity;
+  /** A readwrite transaction over the row, component and adjacency stores. */
+  const writeTx = () => {
+    const tx = db.transaction(["rows", "components", "relationships"], "readwrite");
+    // Observe an abort rejection here too, so a failed write surfaces its own
+    // error rather than leaving a second unhandled rejection.
+    void tx.done.catch(() => {});
+    return tx;
   };
 
-  /** The stored row with its denormalized property stripped, or undefined. */
-  const previousRow = async (id: string): Promise<Entity | undefined> => {
-    const stored = await db.get("entities", id);
-    return stored === undefined ? undefined : readEntity(stored);
-  };
-
-  const writeRows = async (key: string, rows: IndexRows | null): Promise<void> => {
-    if (rows === null) await db.delete("relationships", key);
-    else await db.put("relationships", { key, rows });
-  };
-
-  /**
-   * Read-modify-write one entry into the `relationships` store. An entry is
-   * keyed by its own id, so a tombstone or a dropped key removes only that
-   * entry and leaves its siblings on the same index key intact.
-   */
-  const addIndexEntry = async (entry: IndexEntry): Promise<void> => {
-    const record = await db.get("relationships", entry.key);
-    await writeRows(entry.key, addIndexRow(record?.rows, entry));
-  };
-
-  const removeIndexEntry = async (entry: IndexEntry): Promise<void> => {
-    const record = await db.get("relationships", entry.key);
-    await writeRows(entry.key, removeIndexRow(record?.rows, entry));
-  };
-
-  const updateIndex = async (
-    previous: Entity | undefined,
-    next: Entity | undefined,
-  ): Promise<void> => {
-    // Reverse then forward: the same physical store keeps the two
-    // directions under distinct key prefixes.
-    for (const delta of [reverseIndexDelta(previous, next), forwardIndexDelta(previous, next)]) {
-      for (const entry of delta.remove) await removeIndexEntry(entry);
-      for (const entry of delta.add) await addIndexEntry(entry);
+  /** Run one readwrite unit, aborting it together when any write fails. */
+  const withWriteTx = async <T>(run: (tx: Tx<"readwrite">) => Promise<T>): Promise<T> => {
+    const tx = writeTx();
+    try {
+      const result = await run(tx);
+      await tx.done;
+      return result;
+    } catch (error) {
+      try {
+        tx.abort();
+      } catch {
+        // Already finished; surface the original failure.
+      }
+      throw error;
     }
   };
 
-  /** Replay the log for `entityId` into the cache and clear its dirty flag. */
+  /** Replay the log for `entityId` into the store and clear its dirty flag. */
   const replay = async (entityId: string): Promise<void> => {
     const isEntityDirty = await dirtyTracker.isDirty(entityId);
     if (!isEntityDirty) return;
@@ -117,13 +168,9 @@ export const createIndexedDBEntityStore = (
     if (actions.length === 0) return;
 
     const entity = foldEntityActions(actions, entityId);
-
     if (entity === null) return;
 
-    const previous = await previousRow(entityId);
-    await db.put("entities", storedEntity(entity));
-    await updateIndex(previous, entity);
-
+    await writeWholeRow(entity);
     await dirtyTracker.clear(entityId);
   };
 
@@ -134,41 +181,143 @@ export const createIndexedDBEntityStore = (
     }
   };
 
-  /**
-   * Materialize every dirty row, whatever model it belongs to, before a read
-   * whose rows may carry the component under any model.
-   */
+  /** Materialize every dirty row before a read over a model-agnostic index. */
   const materializeDirty = async (): Promise<void> => {
     for (const id of await dirtyTracker.getDirty()) {
       await replay(id);
     }
   };
 
-  const readIndex = async (key: string): Promise<readonly string[]> => {
-    const record = await db.get("relationships", key);
-    return liveSourceIds(record?.rows);
+  const writeWholeRow = async (entity: Entity): Promise<void> => {
+    await withWriteTx((tx) => setRowIn(tx, entity));
+  };
+
+  const writeComponentWrites = async (writes: readonly ComponentWrite[]): Promise<void> => {
+    if (writes.length === 0) return;
+    await withWriteTx(async (tx) => {
+      const rows = tx.objectStore("rows");
+      const components = tx.objectStore("components");
+
+      // Group by row so one batch page reads each row envelope and component
+      // once and writes its final state once, rather than paying a round trip
+      // per Update. Observers only ever see the state before or after the
+      // batch; a row's final index movement is its initial→final diff.
+      const order: string[] = [];
+      const byRow = new Map<string, ComponentWrite[]>();
+      for (const write of writes) {
+        const id = write.update.subject_id;
+        const group = byRow.get(id);
+        if (group === undefined) {
+          byRow.set(id, [write]);
+          order.push(id);
+        } else {
+          group.push(write);
+        }
+      }
+
+      for (const id of order) {
+        const group = byRow.get(id) as ComponentWrite[];
+        const touched = new Set<string>();
+        for (const write of group) {
+          const named = componentOfWrite(write.update);
+          if (named !== null) touched.add(named);
+        }
+
+        const initialMeta = (await rows.get(id)) ?? null;
+        let currentMeta: RowMeta | null = initialMeta;
+        const initialComponents = new Map<string, FieldValue | undefined>();
+        const currentComponents = new Map<string, FieldValue | undefined>();
+        for (const component of touched) {
+          const record = await components.get([id, component]);
+          initialComponents.set(component, record?.value);
+          currentComponents.set(component, record?.value);
+        }
+
+        let changed = false;
+        for (const write of group) {
+          const named = componentOfWrite(write.update);
+          const previousValue = named === null ? undefined : currentComponents.get(named);
+          const planned = planComponentWrite(currentMeta, named, previousValue, write);
+          if (planned === null) continue;
+          changed = true;
+          currentMeta = planned.meta;
+          if (planned.component !== null) {
+            currentComponents.set(
+              planned.component,
+              planned.value === null ? undefined : planned.value,
+            );
+          }
+        }
+        if (!changed || currentMeta === null) continue;
+
+        const need = indexNeedFor(initialMeta, currentMeta, touched);
+        for (const [component, needed] of [
+          [EBB_COMPONENTS.link, need.link],
+          [EBB_COMPONENTS.membership, need.membership],
+        ] as const) {
+          if (!needed || currentComponents.has(component)) continue;
+          const record = await components.get([id, component]);
+          initialComponents.set(component, record?.value);
+          currentComponents.set(component, record?.value);
+        }
+
+        const indexDelta = need.needed
+          ? indexDeltaFor(
+              id,
+              currentMeta.model,
+              {
+                deletedHlc: initialMeta?.deleted_hlc ?? null,
+                link: initialComponents.get(EBB_COMPONENTS.link),
+                membership: initialComponents.get(EBB_COMPONENTS.membership),
+              },
+              {
+                deletedHlc: currentMeta.deleted_hlc,
+                link: currentComponents.get(EBB_COMPONENTS.link),
+                membership: currentComponents.get(EBB_COMPONENTS.membership),
+              },
+            )
+          : null;
+
+        await rows.put(currentMeta);
+        for (const component of touched) {
+          const before = initialComponents.get(component);
+          const after = currentComponents.get(component);
+          if (before === after) continue;
+          if (after === undefined) await components.delete([id, component]);
+          else await components.put({ id, component, value: after });
+        }
+        if (indexDelta !== null) {
+          await applyIndexDeltaIn(tx, indexDelta.reverse);
+          await applyIndexDeltaIn(tx, indexDelta.forward);
+        }
+      }
+    });
   };
 
   const store: EntityStore = {
     async get(id: string): Promise<Entity | null> {
       await replay(id);
-      const stored = await db.get("entities", id);
-
-      return stored === undefined ? null : readEntity(stored);
+      const tx = db.transaction(["rows", "components"], "readonly");
+      const row = await readRowIn(tx, id);
+      await tx.done;
+      return row === null ? null : entityOfRowState(row);
     },
 
     async set(entity: Entity): Promise<void> {
-      const previous = await previousRow(entity.id);
-      await db.put("entities", storedEntity(entity));
-      await updateIndex(previous, entity);
+      await writeWholeRow(entity);
     },
 
     async query(model: string): Promise<readonly Entity[]> {
       await materializeDirtyModel(model);
 
-      const entities = await db.getAllFromIndex("entities", "model", model);
-
-      return entities.map(readEntity);
+      const tx = db.transaction(["rows", "components"], "readonly");
+      const metas = await tx.objectStore("rows").index("model").getAll(model);
+      const entities: Entity[] = [];
+      for (const meta of metas) {
+        entities.push(entityOfRowState({ meta, components: await readComponentsIn(tx, meta.id) }));
+      }
+      await tx.done;
+      return entities;
     },
 
     async queryByComponent(component: string): Promise<readonly string[]> {
@@ -177,14 +326,21 @@ export const createIndexedDBEntityStore = (
       if (isEbbComponent(component)) await materializeDirty();
       else await materializeDirtyModel(componentModel(component));
 
-      const rows = await db.getAllFromIndex("entities", "components", component);
-
-      // A tombstoned row keeps its fields, so its index entries outlive its
-      // liveness: existence is only ever a question about live rows.
-      return rows
-        .filter((row) => row.deleted_hlc === null)
-        .map((row) => row.id)
-        .sort();
+      const tx = db.transaction(["components", "rows"], "readonly");
+      const keys = (await tx
+        .objectStore("components")
+        .index("component")
+        .getAllKeys(component)) as [string, string][];
+      const unique = [...new Set(keys.map(([id]) => id))];
+      const live: string[] = [];
+      for (const id of unique) {
+        const meta = await tx.objectStore("rows").get(id);
+        // A tombstoned row keeps its fields, so its index entries outlive its
+        // liveness: existence is only ever a question about live rows.
+        if (meta !== undefined && meta.deleted_hlc === null) live.push(id);
+      }
+      await tx.done;
+      return live.sort();
     },
 
     async queryByRelationship({
@@ -194,12 +350,14 @@ export const createIndexedDBEntityStore = (
     }: RelationshipIndexQuery): Promise<readonly string[]> {
       // The source row carrying the edge may be any model's.
       await materializeDirty();
-      return readIndex(reverseIndexKey(as, type, targetId));
+      const record = await db.get("relationships", reverseIndexKey(as, type, targetId));
+      return liveSourceIds(record?.rows);
     },
 
     async queryByMembership(groupId: string): Promise<readonly string[]> {
       await materializeDirtyModel(EBB_MODEL_NAME);
-      return readIndex(membershipIndexKey(groupId));
+      const record = await db.get("relationships", membershipIndexKey(groupId));
+      return liveSourceIds(record?.rows);
     },
 
     async queryByMembershipEntity(entityId: string): Promise<readonly MembershipLink[]> {
@@ -209,8 +367,43 @@ export const createIndexedDBEntityStore = (
     },
 
     async reset(): Promise<void> {
-      await db.clear("relationships");
-      await db.clear("entities");
+      await withWriteTx(async (tx) => {
+        await tx.objectStore("rows").clear();
+        await tx.objectStore("components").clear();
+        await tx.objectStore("relationships").clear();
+      });
+    },
+
+    async readComponent(id: string, component: string): Promise<FieldValue | undefined> {
+      const record = await db.get("components", [id, component]);
+      return record?.value;
+    },
+
+    async rowMeta(id: string): Promise<RowMeta | null> {
+      return (await db.get("rows", id)) ?? null;
+    },
+
+    async componentsOf(id: string): Promise<readonly string[]> {
+      const tx = db.transaction("components", "readonly");
+      const keys = (await tx.objectStore("components").getAllKeys(rowComponentsRange(id))) as [
+        string,
+        string,
+      ][];
+      await tx.done;
+      return keys.map(([, component]) => component).sort();
+    },
+
+    async idsByModel(model: string): Promise<readonly string[]> {
+      const keys = (await db.getAllKeysFromIndex("rows", "model", model)) as string[];
+      return [...keys].sort();
+    },
+
+    async writeComponent(write: ComponentWrite): Promise<void> {
+      await writeComponentWrites([write]);
+    },
+
+    async writeComponents(writes: readonly ComponentWrite[]): Promise<void> {
+      await writeComponentWrites(writes);
     },
   };
 
