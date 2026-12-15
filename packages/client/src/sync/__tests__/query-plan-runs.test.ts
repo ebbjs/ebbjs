@@ -81,7 +81,7 @@ const coldPageRow = (index: number): Entity => {
 
 /**
  * The record these rows would leave behind: the row list a hydrated client
- * holds. Built by folding the rows through `ingest` and reading `toRecord()`,
+ * holds. Built by applying the rows through `ingest` and reading `toRecord()`,
  * because a record carries entries rather than rows now (#977).
  */
 const record = (rows: readonly Entity[]): ReplicaRecord => {

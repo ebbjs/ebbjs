@@ -13,7 +13,7 @@
  */
 
 import type { Action, Entity, Update } from "@ebbjs/core";
-import { foldEntityAction } from "@ebbjs/storage/replica";
+import { applyEntityAction } from "@ebbjs/storage/replica";
 import type { ActionLog } from "@ebbjs/storage/types";
 import { diffEntity, type EntityDiff } from "@ebbjs/write";
 
@@ -46,7 +46,7 @@ export interface HistoryEvent {
   /**
    * The methods of this Action's Updates addressed to the entity, each once
    * and in first-seen order. A create-plus-patch Action reports both. The
-   * method is what the Action attempted: a patch the fold rejected (a
+   * method is what the Action attempted: a patch the apply rejected (a
    * tombstoned or absent row) still appears here with no `changes`.
    */
   readonly methods: readonly Update["method"][];
@@ -57,7 +57,7 @@ export interface HistoryEvent {
 /** Which entity to project, and the Action to project it at. */
 export interface ReplayOptions {
   readonly entityId: string;
-  /** Fold through and including this Action. */
+  /** Apply through and including this Action. */
   readonly at: { readonly actionId: string };
 }
 
@@ -73,16 +73,16 @@ const entityMethods = (action: Action, entityId: string): readonly Update["metho
 };
 
 /**
- * One event per Action, folding the log forward so each event's diff reads
- * the row before and after that Action — the same fold rule the entity
- * stores apply, so a position cannot be reported differently here than the
+ * One event per Action, applying the log forward so each event's diff reads
+ * the row before and after that Action — the same apply rule the entity
+ * stores run, so a position cannot be reported differently here than the
  * read model materializes it.
  */
-const foldEvents = (entityId: string, actions: readonly Action[]): readonly HistoryEvent[] => {
+const applyEvents = (entityId: string, actions: readonly Action[]): readonly HistoryEvent[] => {
   const events: HistoryEvent[] = [];
   let before: Entity | null = null;
   for (const action of actions) {
-    const after = foldEntityAction(before, entityId, action);
+    const after = applyEntityAction(before, entityId, action);
     events.push({
       actionId: action.id,
       actorId: action.actor_id,
@@ -99,8 +99,8 @@ const foldEvents = (entityId: string, actions: readonly Action[]): readonly Hist
 /**
  * Read the entity's events, newest first.
  *
- * `getForEntity` orders by GSN and the fold follows that order, including a
- * backfill Action with `gsn: 0` folding first even though it was delivered
+ * `getForEntity` orders by GSN and the apply follows that order, including a
+ * backfill Action with `gsn: 0` applying first even though it was delivered
  * later. Reads whatever the local log holds. A just-saved local edit is
  * absent until its echo lands: local Actions are applied to the replica
  * optimistically but are not appended to the log until the server returns
@@ -121,7 +121,7 @@ export const readEntityHistory = async (
   const limit = options.limit ?? DEFAULT_HISTORY_LIMIT;
   if (limit <= 0) return [];
 
-  const events = foldEvents(options.entityId, await log.getForEntity(options.entityId));
+  const events = applyEvents(options.entityId, await log.getForEntity(options.entityId));
   const { beforeGsn } = options;
   const older = beforeGsn === undefined ? events : events.filter((event) => event.gsn < beforeGsn);
 
@@ -129,10 +129,10 @@ export const readEntityHistory = async (
 };
 
 /**
- * The row as of an Action, folding through and including it.
+ * The row as of an Action, applying through and including it.
  *
  * Returns `null` when the entity's local log holds no such Action — a
- * compacted id, or one that belongs to another entity — or when the fold
+ * compacted id, or one that belongs to another entity — or when the apply
  * never materialized a row at that point (a `patch` or `delete` with no
  * earlier base, as a compacted log can leave). A tombstoned row keeps its
  * fields and its `deleted_hlc`: this is the row the log materializes, not a
@@ -144,7 +144,7 @@ export const replayEntity = async (
 ): Promise<Entity | null> => {
   let row: Entity | null = null;
   for (const action of await log.getForEntity(options.entityId)) {
-    row = foldEntityAction(row, options.entityId, action);
+    row = applyEntityAction(row, options.entityId, action);
     if (action.id === options.at.actionId) return row;
   }
   return null;

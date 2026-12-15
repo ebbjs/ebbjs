@@ -48,7 +48,7 @@ const buildAction = (id: number, entityId: string, gsn: number): Action => {
   const hlc = makeHlc(1_700_000_000_000 + id);
   const updates: Update[] = [];
 
-  // A row exists because its create was folded; the component write alone
+  // A row exists because its create was applied; the component write alone
   // materializes a placeholder, which is not the wire that ships.
   if (opensRow(id)) {
     updates.push({

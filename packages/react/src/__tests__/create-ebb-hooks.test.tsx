@@ -61,7 +61,7 @@ const writeTitle = (args: {
 
 let seedPosition = 0;
 
-/** Fold a todo into the replica the way a real write does. */
+/** Apply a todo to the replica the way a real write does. */
 async function seedTodo(client: Client, id: string, title: string): Promise<void> {
   seedPosition += 1;
   const hlc = String(BigInt(seedPosition) << 16n);

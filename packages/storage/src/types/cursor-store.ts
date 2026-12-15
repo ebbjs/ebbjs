@@ -13,7 +13,7 @@
  * - `getRecord(groupId)` — the whole resume record (`{cursor?, seed?}`)
  * - `setRecord(groupId, record)` — replaces the record; omitting `seed`
  *   clears the marker, which is how the final seed page commits, and
- *   `through` records how far the seed's base folded
+ *   `through` records how far the seed's base applied
  * - `records()` — every group's record, for the handshake's cursor map
  * - `clear()` — drops every group's resume state (a full local sync reset)
  */
@@ -43,10 +43,10 @@ export interface CursorRecord {
   /** Present while a listing seed is in flight. */
   readonly seed?: SeedMarker;
   /**
-   * Highest entity log position the group's seeded base folded. A row's
+   * Highest entity log position the group's seeded base applied. A row's
    * `last_gsn` at or below it is the server's own state, so a re-delivered
    * `put` / `delete` inside that window is already reflected and must not be
-   * folded again (#476). Absent until a listing seed completes; it outlives
+   * applied again (#476). Absent until a listing seed completes; it outlives
    * the marker because the tail re-delivers after the seed finishes.
    */
   readonly through?: number;

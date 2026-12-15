@@ -87,10 +87,10 @@ export const callApplyAction = (
 let seedPosition = 0;
 
 /**
- * Fold a seeded row into the replica through the same durable
+ * Apply a seeded row to the replica through the same durable
  * Action / Update path the client uses. The replica is the client's
  * read path, so a row a test writes with `storage.entities.set` is
- * invisible to a query unless it is folded here too.
+ * invisible to a query unless it is applied here too.
  *
  * Call this before the shim write: production ingests the Action (which
  * advances the replica revision) before the shim is materialized.

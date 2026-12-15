@@ -34,7 +34,7 @@ import { fieldComponent } from "@ebbjs/core";
 import { entityRow, linkRow, platformEntity } from "../test-utils";
 import { traversalCounter } from "../traversal-counter";
 
-/** Fold one materialized row into the replica the way hydrate would. */
+/** Apply one materialized row to the replica the way hydrate would. */
 const ingestRow = (replica: ReturnType<typeof createReplica>, entity: Entity, position: number) => {
   const hlc = makeHlc(position);
   const action: Action = {

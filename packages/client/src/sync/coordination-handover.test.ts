@@ -325,7 +325,7 @@ describe("A promotion is a reconnect with a different reason", () => {
     // `storage.entities`, the durable thing both instances point at — where the
     // writer published the row. Its own *replica* was never fed: the writer's
     // live Action reached the store and the reader's replica only through the
-    // shared log its hydration folds, and the promotion does not replay one into
+    // shared log its hydration applies, and the promotion does not replay one into
     // the other. Feeding the replica from the writer is #986.
     reader.subscribe(["grp_1"], 0, () => {});
     await waitFor(() => reader.state === "connecting");

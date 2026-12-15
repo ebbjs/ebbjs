@@ -27,7 +27,7 @@ import {
   planComponentWrite,
   type StoredRowState,
 } from "../internal/component-store";
-import { foldEntityActions } from "../internal/materialize";
+import { applyEntityActions } from "../internal/materialize";
 import {
   addIndexRow,
   forwardIndexDelta,
@@ -122,7 +122,7 @@ const setRowIn = async (tx: Tx<"readwrite">, entity: Entity): Promise<void> => {
  * read-only, so a non-writer instance can call it against the shared database
  * without writing or materializing anything.
  *
- * Materialization still follows the legacy dirty flow: a dirty row is folded
+ * Materialization still follows the legacy dirty flow: a dirty row is applied
  * from the action log and written whole on `get`/`query` (the dirty tracker is
  * removed by #1038). Action appends write their components eagerly through
  * `writeComponents`, so the per-component store is current before a revision
@@ -167,7 +167,7 @@ export const createIndexedDBEntityStore = (
     const actions = await actionLog.getForEntity(entityId);
     if (actions.length === 0) return;
 
-    const entity = foldEntityActions(actions, entityId);
+    const entity = applyEntityActions(actions, entityId);
     if (entity === null) return;
 
     await writeWholeRow(entity);

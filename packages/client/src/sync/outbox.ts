@@ -66,7 +66,7 @@ import {
   actionWrites,
   coarsestScope,
   conflictSlot,
-  foldInboundWindow,
+  reduceInboundWindow,
   inboundSubjects,
   overlappingPaths,
   slotKey,
@@ -460,7 +460,7 @@ export interface Outbox {
    */
   matchEcho(action: Action): Promise<boolean>;
   /**
-   * Fold the accumulated missed catch-up window against the buffer and
+   * Reduce the accumulated missed catch-up window against the buffer and
    * stamp every losing local Action `conflicted`, in the one durable
    * write that both holds it and records the conflict. Runs once per
    * reconnect, before the flush gate reopens.
@@ -864,9 +864,9 @@ export function createOutbox(deps: OutboxDependencies): Outbox {
     // can still be held off the wire, so only they are candidates.
     const candidates = entries.filter((entry) => entry.status === "pending");
     if (candidates.length === 0) return [];
-    const folded = foldInboundWindow(actions);
-    if (folded.size === 0) return [];
-    // Fold every missed Action once; concurrency is judged per entry.
+    const reduced = reduceInboundWindow(actions);
+    if (reduced.size === 0) return [];
+    // Reduce every missed Action once; concurrency is judged per entry.
     const window = actions.map((action) => ({ action, subjects: inboundSubjects(action) }));
 
     // Classify each loser first, then group. Every losing Action in one
@@ -884,10 +884,10 @@ export function createOutbox(deps: OutboxDependencies): Outbox {
       const seen = new Set<string>();
       const scopes: ConflictScope[] = [];
       for (const [subjectId, pending] of actionWrites(entry.action)) {
-        const inbound = folded.get(subjectId);
+        const inbound = reduced.get(subjectId);
         if (inbound === undefined) continue;
         // A subject is at risk only when an Action that out-dates this
-        // write touches it. `folded` covers the whole window, including a
+        // write touches it. `reduced` covers the whole window, including a
         // touch already applied at authoring time (`gsn <= basedOnGsn`),
         // which is a deliberate override rather than a conflict.
         const concurrent: InboundSubject[] = [];

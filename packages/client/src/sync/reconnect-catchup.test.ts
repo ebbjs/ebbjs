@@ -269,7 +269,7 @@ describe("SyncClient rebase phase (#309)", () => {
       }),
     );
 
-    // One end-of-window pass folds both pages and detects the write that
+    // One end-of-window pass reduces both pages and detects the write that
     // was authored mid-pagination against page two's concurrent Action.
     await waitFor(async () => (await client.conflicts.list()).length > 0);
     expect(posted).toBe(0);

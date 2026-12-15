@@ -284,7 +284,7 @@ type RuleDecision =
 
 /**
  * The lookups the rule table needs to resolve one subject. Both the
- * write path (over a wire Action's folded row) and the query path (over a
+ * write path (over a wire Action's applied row) and the query path (over a
  * materialized row) supply these.
  */
 interface RuleInputs {

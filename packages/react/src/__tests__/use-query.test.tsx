@@ -52,7 +52,7 @@ type Schema = typeof schema;
 
 type Client = NamespacedClient<Schema>;
 
-/** A replica row: what the client's own writes fold into the replica. */
+/** A replica row: what the client's own writes apply to the replica. */
 type ReplicaRow = {
   readonly id: string;
   readonly model: string;
@@ -106,8 +106,8 @@ const mkUser = (id: string, name: string): ReplicaRow => mkRow(id, "user", { nam
 let seedPosition = 0;
 
 /**
- * Fold a row into the client's replica, then write it to the shim.
- * `useQuery` reads the replica, so a shim-only row is invisible; the fold uses
+ * Apply a row to the client's replica, then write it to the shim.
+ * `useQuery` reads the replica, so a shim-only row is invisible; the apply uses
  * the same Action / Update path the client's writes do.
  *
  * `@ebbjs/client`'s sync tests have the same helper (`seedReplicaRow`), but the

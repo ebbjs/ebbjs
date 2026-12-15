@@ -1,5 +1,5 @@
 export { entityFromMeta } from "../internal/component-store";
-export { applyUpdate, foldEntityAction } from "../internal/materialize";
+export { applyUpdate, applyEntityAction } from "../internal/materialize";
 export { REPLICA_RECORD_FORMAT } from "../internal/replica-record";
 export { contentChanged } from "./content-changed";
 export { MissingComponentError } from "./missing-component-error";

@@ -24,7 +24,7 @@ const schema = defineSchema({
   version: 1,
 });
 
-/** Write `row` to the shim and fold it into the replica the queries read (#520). */
+/** Write `row` to the shim and apply it to the replica the queries read (#520). */
 const seedRow = async (
   storage: ReturnType<typeof createMemoryAdapter>,
   replica: Replica,

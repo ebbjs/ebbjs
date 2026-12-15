@@ -127,7 +127,7 @@ const refusalOf = async (harness: Harness, action: Action): Promise<unknown> => 
   }
 };
 
-/** Fold an Action into the client's replica the way an inbound delivery does. */
+/** Apply an Action to the client's replica the way an inbound delivery does. */
 const seedReplica = async (
   harness: Harness,
   args: { field: string; entries: Record<string, FieldValue>; subjectId?: string },

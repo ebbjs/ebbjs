@@ -19,7 +19,7 @@ import type { Replica } from "./types";
  * Dual-run oracle for the replica: drive the memory adapter and a replica in
  * lockstep and assert the replica's composed reads equal the adapter's
  * materialized rows. The adapter sorts an entity's log by gsn on read; the
- * replica folds in delivery order. The fixtures below keep delivery order and
+ * replica applies in delivery order. The fixtures below keep delivery order and
  * gsn order consistent except where the orphan path deliberately diverges.
  */
 
@@ -378,7 +378,7 @@ describe("replica/memory dual-run", () => {
     await equivalent(hydrated, adapter, "e_1", "todo");
   });
 
-  it("folds a #473 per-group delivery once", async () => {
+  it("applies a #473 per-group delivery once", async () => {
     const { adapter, replica, durable } = openRun();
     const first = put({
       actionId: "a_multi",

@@ -11,7 +11,7 @@
  * ## The seed
  *
  * One page becomes one batch of synthetic snapshot `put`s, appended in a
- * single action-log write and folded into the live replica by the caller's
+ * single action-log write and applied to the live replica by the caller's
  * `onAppended` (the same seam #475's backfill uses). Each snapshot opens with
  * the row's create, so a page row with no components seeds as a live row. The
  * Action id is derived from `(group, entity)`, so redoing a page merges into
@@ -103,7 +103,7 @@ export interface GroupListingResult {
   /** False when the server does not serve the listing endpoint. */
   readonly supported: boolean;
   /**
-   * Highest entity log position this group's seeded base folded, `0` when
+   * Highest entity log position this group's seeded base applied, `0` when
    * nothing was seeded. The caller bounds its tail re-delivery guard with it.
    */
   readonly through: number;
@@ -118,7 +118,7 @@ export interface GroupListingOptions {
   readonly pageLimit?: number;
   /**
    * Called with a page's log entries once they are durable, so the caller's
-   * live replica folds the seeded base without replaying the log.
+   * live replica applies the seeded base without replaying the log.
    */
   readonly onAppended?: (entries: readonly LoggedAction[]) => void;
   /** Called when a page read fails in a way the caller should see. */
@@ -191,7 +191,7 @@ export const createGroupListing = (opts: GroupListingOptions): GroupListing => {
 
   /**
    * Append one page's synthetic bases and return the highest log position it
-   * folded. Positions are the server's own row positions, so the caller can
+   * applied. Positions are the server's own row positions, so the caller can
    * bound the tail guard with them.
    */
   const seedPage = async (groupId: string, page: GroupListingResponse): Promise<number> => {
@@ -266,9 +266,9 @@ export const createGroupListing = (opts: GroupListingOptions): GroupListing => {
 
       const page = read.page;
       if (watermark === undefined) watermark = page.watermark;
-      const folded = await seedPage(groupId, page);
-      through = Math.max(through, folded);
-      seeded = folded > 0 || seeded;
+      const applied = await seedPage(groupId, page);
+      through = Math.max(through, applied);
+      seeded = applied > 0 || seeded;
       // Pin W as soon as the first page has landed, and advance the resume
       // token with it, so a crash redoes at this W. A token that does not
       // advance ends the listing instead of re-requesting the same page.

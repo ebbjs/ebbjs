@@ -1066,7 +1066,7 @@ const spliceMs = (() => {
 })();
 
 // ---------------------------------------------------------------------------
-// 1c. Bodies: a row in the record, a value only when the log folds one
+// 1c. Bodies: a row in the record, a value only when the log applies one
 // ---------------------------------------------------------------------------
 
 /** What one body case holds: rows in the row list, and the value bytes in memory. */
@@ -1084,7 +1084,7 @@ const bodyEntries = (): readonly RowEntry[] =>
 
 /**
  * What a replica holds of the fixture's bodies, read the way memory shows it:
- * the row is there, and the value is there only if a fold installed it.
+ * the row is there, and the value is there only if an apply installed it.
  */
 const heldBodies = (probe: Replica): BodyHolding => {
   let residentValues = 0;
@@ -1187,7 +1187,7 @@ const createManualClock = (): {
  * so the replica applies the value. No hold owns it, so the grace period
  * takes it back and the row stays (#972 closes the #957 gap).
  */
-const measureFoldedBodies = (): BodyHolding & {
+const measureAppliedBodies = (): BodyHolding & {
   readonly preGrace: BodyHolding;
   readonly replicaBytes: ReplicaBytes;
 } => {
@@ -1198,7 +1198,7 @@ const measureFoldedBodies = (): BodyHolding & {
   if (bodies.length === 0) throw new Error("applied-body measurement: no body rows");
 
   const clock = createManualClock();
-  const folded = createReplica({
+  const applied = createReplica({
     residencyTtlMs: 1_000,
     timers: clock.timers,
     now: clock.now,
@@ -1228,14 +1228,14 @@ const measureFoldedBodies = (): BodyHolding & {
         data: content,
       },
     ];
-    folded.ingest(
+    applied.ingest(
       { id: `a_body_${position}`, actor_id: "bench", hlc, gsn: position, updates: [] },
       updates,
       position,
     );
   }
 
-  const preGrace = heldBodies(folded);
+  const preGrace = heldBodies(applied);
   if (preGrace.rows !== bodies.length) {
     throw new Error(
       `applied-body measurement: ${preGrace.rows} of ${bodies.length} body rows are resident`,
@@ -1246,14 +1246,14 @@ const measureFoldedBodies = (): BodyHolding & {
       `applied-body measurement: ${preGrace.residentValues} of ${bodies.length} applied body values are resident before grace`,
     );
   }
-  const before = folded.stats().residency;
+  const before = applied.stats().residency;
   if (before.held !== 0 || before.inGrace !== bodies.length || before.timers !== bodies.length) {
     throw new Error("applied-body measurement: an applied map body did not enter grace");
   }
 
   clock.advance(1_000);
 
-  const held = heldBodies(folded);
+  const held = heldBodies(applied);
   if (held.rows !== bodies.length) {
     throw new Error(
       `applied-body measurement: ${held.rows} of ${bodies.length} body rows stayed after grace`,
@@ -1264,7 +1264,7 @@ const measureFoldedBodies = (): BodyHolding & {
       `applied-body measurement: ${held.residentValues} of ${bodies.length} applied body values survived grace`,
     );
   }
-  const stats = folded.stats();
+  const stats = applied.stats();
   if (
     stats.residency.held !== 0 ||
     stats.residency.inGrace !== 0 ||
@@ -1273,11 +1273,11 @@ const measureFoldedBodies = (): BodyHolding & {
   ) {
     throw new Error("applied-body measurement: residency counters did not clear after grace");
   }
-  return { ...held, preGrace, replicaBytes: folded.bytes() };
+  return { ...held, preGrace, replicaBytes: applied.bytes() };
 };
 
 const recordBodies = measureRecordBodies();
-const foldedBodies = measureFoldedBodies();
+const appliedBodies = measureAppliedBodies();
 
 // ---------------------------------------------------------------------------
 // 7. Change dispatch (#938)
@@ -2133,9 +2133,9 @@ push(
   `carries no value, so loading it retains ${grouped(recordBodies.rows)} body rows in`,
   `\`stats().byModel[\`${BODY_TYPE}\`]\` and ${grouped(recordBodies.valueBytes)} bytes of body JSON (section 1c).`,
   "A synced map body is applied by a live `ingest` and enters grace with no hold. After the",
-  `grace period **${grouped(foldedBodies.residentValues)} applied body values stay resident`,
-  `(${mb(foldedBodies.valueBytes)} of body JSON; ${grouped(foldedBodies.preGrace.residentValues)}`,
-  `values, ${mb(foldedBodies.preGrace.valueBytes)} before grace)** — the row stays and the value`,
+  `grace period **${grouped(appliedBodies.residentValues)} applied body values stay resident`,
+  `(${mb(appliedBodies.valueBytes)} of body JSON; ${grouped(appliedBodies.preGrace.residentValues)}`,
+  `values, ${mb(appliedBodies.preGrace.valueBytes)} before grace)** — the row stays and the value`,
   "leaves (#972 closes the #957 gap). #957 measured 500 bodies × 64 KiB ≈ 63.4 MiB retained with",
   "every subscription ended before this fix.",
   "The totals run ~14% above the #495 spike's 15.1 MB for the same 50,000 rows because every",
@@ -2237,7 +2237,7 @@ push(
   "| case | body rows held | body values resident | body value JSON | replica JSON (rows + values + index) |",
   "| --- | ---: | ---: | ---: | ---: |",
   `| body rows in the record, \`load\`ed | ${grouped(recordBodies.rows)} | ${grouped(recordBodies.residentValues)} | ${bytes(recordBodies.valueBytes)} | ${mb(recordBodies.replicaBytes.total)} (rows ${kb(recordBodies.replicaBytes.rows)}, values ${kb(recordBodies.replicaBytes.values)}, index ${mb(recordBodies.replicaBytes.index)}) |`,
-  `| body rows applied by a live \`ingest\`, after grace | ${grouped(foldedBodies.rows)} | ${grouped(foldedBodies.residentValues)} | ${mb(foldedBodies.valueBytes)} | ${mb(foldedBodies.replicaBytes.total)} (rows ${kb(foldedBodies.replicaBytes.rows)}, values ${mb(foldedBodies.replicaBytes.values)}, index ${kb(foldedBodies.replicaBytes.index)}) |`,
+  `| body rows applied by a live \`ingest\`, after grace | ${grouped(appliedBodies.rows)} | ${grouped(appliedBodies.residentValues)} | ${mb(appliedBodies.valueBytes)} | ${mb(appliedBodies.replicaBytes.total)} (rows ${kb(appliedBodies.replicaBytes.rows)}, values ${mb(appliedBodies.replicaBytes.values)}, index ${kb(appliedBodies.replicaBytes.index)}) |`,
   "",
   `**${grouped(recordBodies.rows)} body rows in the record, ${grouped(recordBodies.residentValues)} body values resident, ${grouped(recordBodies.valueBytes)} bytes of body JSON.**`,
   "That is the row list working: the entry names `page_content/content`, the row is findable in",
@@ -2250,7 +2250,7 @@ push(
     bodyJson,
   )} below if every body were held whole.`,
   "",
-  `**After its grace period, an applied map body leaves: ${mb(foldedBodies.valueBytes)} of body JSON remains (was ${mb(foldedBodies.preGrace.valueBytes)} before grace).**`,
+  `**After its grace period, an applied map body leaves: ${mb(appliedBodies.valueBytes)} of body JSON remains (was ${mb(appliedBodies.preGrace.valueBytes)} before grace).**`,
   "A map-shaped value follows holds and grace whether a read installed it or an Action applied it,",
   "and the row stays while its value leaves (#972, #957). The values were never in the snapshot",
   "under either shape — under the old one because the fixture left the body rows out, under this",

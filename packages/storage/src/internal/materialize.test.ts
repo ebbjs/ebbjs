@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { componentName, type Action, type Entity, type FieldValue, type Update } from "@ebbjs/core";
-import { applyUpdate, foldEntityAction, foldEntityActions } from "./materialize";
+import { applyUpdate, applyEntityAction, applyEntityActions } from "./materialize";
 
 const leaf = (value: unknown, hlc: string, updateId: string): FieldValue => ({
   value,
@@ -80,8 +80,8 @@ const action = (gsn: number, updates: readonly Update[]): Action => ({
   updates: [...updates],
 });
 
-const fold = (actions: readonly Action[], initial: Entity | null = null): Entity | null =>
-  actions.reduce((row, next) => foldEntityAction(row, "doc_1", next), initial);
+const applyAll = (actions: readonly Action[], initial: Entity | null = null): Entity | null =>
+  actions.reduce((row, next) => applyEntityAction(row, "doc_1", next), initial);
 
 /**
  * A patch that changes nothing must not allocate a new field map, so the
@@ -179,7 +179,7 @@ describe("the row create", () => {
   });
 
   it("keeps a live row alive when its last component is dropped", () => {
-    const row = fold([
+    const row = applyAll([
       action(1, [create("doc_1", "doc", "1"), update("replace", { title: leaf("t", "1", "u_t") })]),
       action(2, [drop()]),
     ]);
@@ -223,9 +223,9 @@ describe("a component write with no create", () => {
   });
 });
 
-describe("foldEntityAction", () => {
-  it("folds only this subject's updates, in order", () => {
-    const folded = foldEntityAction(
+describe("applyEntityAction", () => {
+  it("applies only this subject's updates, in order", () => {
+    const applied = applyEntityAction(
       null,
       "doc_1",
       action(12, [
@@ -236,7 +236,7 @@ describe("foldEntityAction", () => {
       ]),
     );
 
-    expect(folded).toEqual({
+    expect(applied).toEqual({
       id: "doc_1",
       model: "doc",
       data: {
@@ -251,17 +251,17 @@ describe("foldEntityAction", () => {
   });
 
   it("keeps a null row when no update matches the subject", () => {
-    const folded = foldEntityAction(
+    const applied = applyEntityAction(
       null,
       "doc_1",
       action(4, [update("replace", { content: leaf("other", "1", "u_other") }, "doc_2")]),
     );
 
-    expect(folded).toBeNull();
+    expect(applied).toBeNull();
   });
 
   it("tombstones the row after create, merge and delete", () => {
-    const folded = fold([
+    const applied = applyAll([
       action(3, [
         create("doc_1", "doc", "2"),
         update("replace", { title: leaf("first", "3", "u_put") }),
@@ -270,7 +270,7 @@ describe("foldEntityAction", () => {
       action(9, [remove()]),
     ]);
 
-    expect(folded).toEqual({
+    expect(applied).toEqual({
       id: "doc_1",
       model: "doc",
       data: { fields: { title: leaf("second", "7", "u_patch") } },
@@ -283,7 +283,7 @@ describe("foldEntityAction", () => {
   });
 
   it("a drop after a delete leaves the tombstone alone", () => {
-    const folded = fold([
+    const applied = applyAll([
       action(3, [
         create("doc_1", "doc", "2"),
         update("replace", { title: leaf("first", "3", "u_put") }),
@@ -294,7 +294,7 @@ describe("foldEntityAction", () => {
 
     // Detaching a component is not a resurrection: the row stays tombstoned,
     // which is what the server's materialization does too.
-    expect(folded).toEqual({
+    expect(applied).toEqual({
       id: "doc_1",
       model: "doc",
       data: { fields: {} },
@@ -308,12 +308,12 @@ describe("foldEntityAction", () => {
 });
 
 /**
- * The whole-read fold both entity stores replay: the same per-subject fold,
- * applied across the Actions `getForEntity` returned.
+ * The whole-read replay both entity stores run: the same per-subject apply,
+ * across the Actions `getForEntity` returned.
  */
-describe("foldEntityActions", () => {
-  it("folds a whole read for one subject in the given order", () => {
-    const folded = foldEntityActions(
+describe("applyEntityActions", () => {
+  it("applies a whole read for one subject in the given order", () => {
+    const applied = applyEntityActions(
       [
         action(3, [
           create("doc_1", "doc", "1"),
@@ -325,7 +325,7 @@ describe("foldEntityActions", () => {
       "doc_1",
     );
 
-    expect(folded).toEqual({
+    expect(applied).toEqual({
       id: "doc_1",
       model: "doc",
       data: { fields: { title: leaf("third", "7", "u_patch") } },

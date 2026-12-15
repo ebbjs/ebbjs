@@ -148,7 +148,7 @@ const mkClient = (storage: ReturnType<typeof createMemoryAdapter>) =>
       new Response(JSON.stringify({ rejected: [] }), { status: 200 })) as unknown as typeof fetch,
   });
 
-/** Fold `actions` into a replica, as hydration would from the log. */
+/** Apply `actions` to a replica, as hydration would from the log. */
 const seedReplica = (actions: readonly Action[]) => {
   const replica = createReplica();
   actions.forEach((a, i) => replica.ingest(a, a.updates, i + 1));
