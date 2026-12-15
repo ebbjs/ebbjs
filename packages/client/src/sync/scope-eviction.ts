@@ -12,12 +12,12 @@
  * which groups a row is in.
  *
  * The functions are pure over the replica's current index. The caller applies
- * the result with {@link Replica.evict} and owns the durable base.
+ * the result with {@link Replica.evict}; the durable store is unscoped and
+ * holds every applied row, so a later rejoin rebuilds from it.
  */
 
 import { systemValueString } from "@ebbjs/core";
 import type { Replica } from "@ebbjs/storage/replica";
-import type { ReplicaRecord } from "@ebbjs/storage/types";
 
 interface GrantRow {
   readonly grantId: string;
@@ -87,30 +87,4 @@ export const scopeEvictedGroupIds = (
     ...grantRows(replica).map((grant) => grant.groupId),
   ]);
   return [...present].filter((groupId) => !subscribed.has(groupId)).sort();
-};
-
-/**
- * Fold `extra`'s row list into `base` by id, `base` winning an overlap.
- *
- * A record is its entries (ADR 0007 decision 6): each one carries its own
- * component set and versions, so rows merge by id and nothing else needs
- * merging with them.
- */
-export const mergeReplicaRecords = (
-  extra: ReplicaRecord | null,
-  base: ReplicaRecord,
-): ReplicaRecord => {
-  if (extra === null) return base;
-  const entries = new Map(base.entries.map((entry) => [entry.id, entry]));
-  for (const entry of extra.entries) {
-    if (!entries.has(entry.id)) entries.set(entry.id, entry);
-  }
-  return { ...base, entries: [...entries.values()] };
-};
-
-/** Keep the rows the resident record no longer carries, preferring its current row. */
-export const withRetainedRows = (record: ReplicaRecord, durable: ReplicaRecord): ReplicaRecord => {
-  const current = new Set(record.entries.map((entry) => entry.id));
-  const retained = durable.entries.filter((entry) => !current.has(entry.id));
-  return { ...record, entries: [...record.entries, ...retained] };
 };

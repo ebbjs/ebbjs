@@ -4,9 +4,9 @@
 
 import { describe, it, expect, vi } from "vitest";
 import { type Static } from "@sinclair/typebox/type";
-import { EBB_MODEL_NAME, makeHlc, type Action } from "@ebbjs/core";
+import { EBB_MODEL_NAME, fieldComponent, isFieldMap, makeHlc, type Action } from "@ebbjs/core";
 import type { Entity } from "@ebbjs/core";
-import type { Replica, StorageAdapter } from "@ebbjs/storage/types";
+import type { ComponentWrite, Replica, StorageAdapter } from "@ebbjs/storage/types";
 
 import { defineComponent, defineModel, e } from "@ebbjs/schema";
 import { defineSchema } from "@ebbjs/schema";
@@ -365,10 +365,60 @@ const schemaWithRels = defineSchema({
   version: 1,
 });
 
+let storeSeed = 0;
+
+/** The durable component writes a seeded row carries: its create, then one update per field. */
+const storeWritesFor = (row: Entity): ComponentWrite[] => {
+  storeSeed += 1;
+  const hlc = row.updated_hlc;
+  if (row.deleted_hlc !== null) {
+    return [
+      {
+        update: {
+          id: `u_store_${storeSeed}`,
+          subject_id: row.id,
+          method: "delete",
+          data: null,
+        },
+        gsn: row.last_gsn,
+        hlc,
+      },
+    ];
+  }
+  const writes: ComponentWrite[] = [
+    {
+      update: {
+        id: `u_store_${storeSeed}_create`,
+        subject_id: row.id,
+        model: row.model,
+        method: "create",
+        hlc: row.created_hlc ?? hlc,
+        data: null,
+      },
+      gsn: row.last_gsn,
+      hlc,
+    },
+  ];
+  for (const [field, value] of Object.entries(row.data.fields)) {
+    writes.push({
+      update: {
+        id: `u_store_${storeSeed}_${field}`,
+        subject_id: row.id,
+        component: fieldComponent(row.model, field),
+        method: isFieldMap(value) ? "merge" : "replace",
+        data: value,
+      },
+      gsn: row.last_gsn,
+      hlc,
+    });
+  }
+  return writes;
+};
+
 /**
- * Write `row` to the shim and apply it to the replica the query
- * reads. The apply runs first so the replica is current when the shim
- * read happens, matching `applyLocalAction`.
+ * Write `row` to the durable store and apply it to the replica the query
+ * reads. The apply runs first so the replica is current when the store write
+ * happens, matching `applyLocalAction`.
  */
 const seedQueryRow = async (
   storage: StorageAdapter,
@@ -376,20 +426,9 @@ const seedQueryRow = async (
   row: Entity,
 ): Promise<void> => {
   seedReplicaRow(replica, row);
-  // A write carries components, not whole rows: a later seed of the same row
-  // adds its fields to the ones already there.
-  const existing = await storage.entities.get(row.id);
-  await storage.entities.set(
-    existing === null
-      ? row
-      : {
-          ...existing,
-          data: { fields: { ...existing.data.fields, ...row.data.fields } },
-          updated_hlc: row.updated_hlc,
-          deleted_hlc: row.deleted_hlc,
-          last_gsn: row.last_gsn,
-        },
-  );
+  // Component writes merge a later seed's keyed fields into the ones already
+  // stored, instead of replacing a whole-row field map.
+  await storage.entities.writeComponents(storeWritesFor(row));
 };
 
 /**

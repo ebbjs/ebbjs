@@ -9,6 +9,7 @@ import {
   localPut as put,
   openSseResponse,
   pendingUntilAborted,
+  platformEntity,
   requestUrl,
   waitFor,
 } from "./test-utils";
@@ -265,18 +266,20 @@ describe("SyncClient.close with requests in flight", () => {
 
   it("makes backfill a no-op after close", async () => {
     const storage = createMemoryAdapter();
+    // A membership naming an entity the store lacks is a real backfill
+    // candidate, so a pass that ran after teardown would fetch and append it.
+    await storage.entities.set(
+      platformEntity("eg_1", "membership", { entity_id: "post_1", group_id: "g_1" }),
+    );
     const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init: RequestInit = {}) =>
       jsonResponse({}),
     ) as unknown as typeof fetch;
-    const saved = vi.spyOn(storage.replica, "save");
-
     const client = createClient({ serverUrl: SERVER_URL, actorId: ACTOR_ID, fetchImpl, storage });
     client.close();
-    const savesAtClose = saved.mock.calls.length;
 
-    // A pass entered after teardown can only write through a closed adapter.
     await client.backfill();
 
-    expect(saved.mock.calls.length).toBe(savesAtClose);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(await storage.actions.getAll()).toEqual([]);
   });
 });

@@ -1,9 +1,9 @@
 import type { Action, Entity, Update } from "@ebbjs/core";
 
 import type { ResidencyStats, ResidencyTimers, Release } from "./residency";
-import type { MembershipRow } from "./row-index";
+import { type MembershipRow } from "./row-index";
 import type { MembershipLink } from "../types/entity-store";
-import type { ReplicaRecord } from "../types/replica-store";
+import type { ReplicaRecord } from "../types/replica-record";
 
 /**
  * A monotonic counter over the replica's observable content. It bumps once
@@ -138,7 +138,7 @@ export interface ComponentVersionPolicy {
 export interface ReplicaOptions {
   /**
    * Declared component versions. A write stamps its component at the declared
-   * version; a loaded record keeps the stamps it persisted. Without it every
+   * version; a loaded entry keeps the stamps it carries. Without it every
    * component is version 1.
    */
   readonly versions?: ComponentVersionPolicy;

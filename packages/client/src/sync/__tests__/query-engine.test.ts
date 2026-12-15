@@ -103,6 +103,7 @@ const shimIssue = (id: string, title: string): Entity => ({
 describe("client.<entity>.query() — replica read path", () => {
   it("reads the replica: a shim-only row is invisible, the funneled row is returned", async () => {
     const client = makeClient();
+    await client.hydrateReplica();
     await client.storage.entities.set(shimIssue("issue_shim", "Shim only"));
 
     expect(await client.issue.query()).toEqual([]);

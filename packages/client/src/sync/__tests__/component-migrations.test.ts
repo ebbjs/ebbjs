@@ -6,13 +6,12 @@
 import { describe, expect, it } from "vitest";
 import { makeHlc, type Action, type FieldValue, type Entity } from "@ebbjs/core";
 import { createMemoryAdapter } from "@ebbjs/storage/memory";
-import type { ReplicaRecord } from "@ebbjs/storage/types";
-import { createReplica } from "@ebbjs/storage/replica";
+import type { ComponentWrite } from "@ebbjs/storage/types";
 import { defineComponent, defineMigration, defineModel, defineSchema, e } from "@ebbjs/schema";
 
 import { createClient } from "../client";
 import { ComponentVersionAheadError } from "../migrations";
-import { callApplyAction, seedReplicaRow } from "../test-utils";
+import { callApplyAction } from "../test-utils";
 
 const SERVER_URL = "http://localhost:4000";
 const ACTOR_ID = "actor_1";
@@ -66,15 +65,9 @@ const noteRow = (labelValue: FieldValue): Entity => ({
 });
 
 /**
- * Seed the three durable facts a cold start reads: the store's row, the replica
- * record's row list, and nothing in the log tail.
- *
- * The record is a row list (#977), so its entry — the carried components, their
- * versions and the always-resident fields — is built by applying the row through
- * `ingest` rather than written in the old full-row shape. The store holds the
- * row whole, which is where a map-shaped component's value comes from: the
- * entry names `note/label` and carries no value, because ADR 0007 makes a
- * map-shaped value removable.
+ * Seed the durable facts a cold start reads: the row with its component values
+ * and the version stamp each was written under on the row record itself. There
+ * is no saved replica record; the store is the one durable source.
  */
 const seedNote = async (
   storage: ReturnType<typeof createMemoryAdapter>,
@@ -82,15 +75,46 @@ const seedNote = async (
   storedVersion: number,
 ): Promise<void> => {
   const row = noteRow(labelValue);
-  await storage.entities.set(row);
-  const seeded = createReplica({
-    versions: {
-      declared: (component) => (component === "note/label" ? storedVersion : 1),
+  const hlc = makeHlc(1);
+  const writes: readonly ComponentWrite[] = [
+    {
+      update: {
+        id: "u_create",
+        subject_id: "note_1",
+        model: "note",
+        method: "create",
+        hlc,
+        data: null,
+      },
+      gsn: 1,
+      hlc,
     },
+    {
+      update: {
+        id: "u_label",
+        subject_id: "note_1",
+        component: "note/label",
+        method: "merge",
+        data: labelValue,
+      },
+      gsn: 1,
+      hlc,
+    },
+    {
+      update: {
+        id: "u_status",
+        subject_id: "note_1",
+        component: "note/status",
+        method: "replace",
+        data: row.data.fields.status,
+      },
+      gsn: 1,
+      hlc,
+    },
+  ];
+  await storage.entities.writeComponents(writes, {
+    versionOf: (component) => (component === "note/label" ? storedVersion : 1),
   });
-  seedReplicaRow(seeded, row);
-  const record: ReplicaRecord = { ...seeded.toRecord(), position: 1, revision: 1 };
-  await storage.replica.save(record);
 };
 
 const mkClient = (storage: ReturnType<typeof createMemoryAdapter>, schema: TestSchema) =>
@@ -123,6 +147,12 @@ describe("component read migrations (#804)", () => {
   it("migrates one component without touching its sibling", async () => {
     const storage = createMemoryAdapter();
     await seedNote(storage, { map: { name: leaf("Old", "u_label", 1) } }, 1);
+    // The stamp lives on the durable row record, where a cold start can read it
+    // without loading the map-shaped label value it describes.
+    expect((await storage.entities.rowMeta("note_1"))?.versions).toEqual({
+      "note/label": 1,
+      "note/status": 1,
+    });
     const client = mkClient(storage, noteSchema(2));
 
     const [row] = await client.note.query();

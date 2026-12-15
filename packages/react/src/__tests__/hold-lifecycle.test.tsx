@@ -87,12 +87,16 @@ const applyUpdates = (client: Client, updates: readonly Update[]): void => {
  * A row the replica files under its model but holds little of: its `tag` is
  * applied so a predicate can match it, and the projected values are the entity
  * store's to serve. That is what a read installs, and what a hold then keeps.
+ *
+ * Hydrate first: a cold start rebuilds the row list from the store, so the
+ * store-only fields have to land after the rebuild to stay store-backed.
  */
 const storeBacked = async (
   client: Client,
   id: string,
   fields: Record<string, string>,
 ): Promise<void> => {
+  await client.hydrateReplica();
   seedPosition += 1;
   applyUpdates(client, [
     {

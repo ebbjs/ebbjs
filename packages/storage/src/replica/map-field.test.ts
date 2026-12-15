@@ -161,27 +161,30 @@ describe("replica map fields over the flip point", () => {
     expect(replica.revision).toBeGreaterThan(revision);
   });
 
-  it("writes only the flat wire shape into the persisted row list", () => {
+  it("keeps the resident container in the in-memory record", () => {
     const replica = createReplica();
     const put = putGrant(1000);
     replica.ingest(put, put.updates, 1);
     const patch = patchGrant("run_0", "edited", 2, 2);
     replica.ingest(patch, patch.updates, 2);
 
-    // The replica itself holds the wide value as a resident container ...
+    // The replica holds the wide value as a resident container ...
     const resident = grantOf(replica.get("grant_1"));
     expect(resident !== undefined && isShardedMapField(resident)).toBe(true);
 
-    // ... and its row list carries the plain wire shape, not the container: a
-    // record is plain data wherever it goes (a store, or the feed of #986).
+    // ... and its in-memory record shares the resident field value: there is
+    // no store or wire boundary to flatten it at.
     const record = replica.toRecord();
     const persisted = record.entries[0]?.fields.grant as FieldValue;
 
-    expect(isShardedMapField(persisted)).toBe(false);
-    expect(persisted).toEqual({ map: { ...content(1000), run_0: leaf("edited", 2) } });
+    expect(isShardedMapField(persisted)).toBe(true);
+    expect((persisted as { map: Record<string, FieldValue> }).map).toEqual({
+      ...content(1000),
+      run_0: leaf("edited", 2),
+    });
   });
 
-  it("re-adopts the container when the record is loaded back", () => {
+  it("keeps the container when the record is loaded back", () => {
     const replica = createReplica();
     const put = putGrant(1000);
     replica.ingest(put, put.updates, 1);

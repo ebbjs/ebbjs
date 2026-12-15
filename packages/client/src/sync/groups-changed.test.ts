@@ -191,7 +191,6 @@ const mkClient = (server: ReturnType<typeof mkServer>) =>
     fetchImpl: server.fetchImpl,
     reconnectInitialMs: 1,
     reconnectMaxMs: 5,
-    replicaSaveIntervalMs: 0,
   });
 
 const activeGroups = (client: ReturnType<typeof createClient>): string[] =>

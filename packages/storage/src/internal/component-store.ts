@@ -2,12 +2,15 @@ import {
   componentField,
   EBB_COMPONENTS,
   isComponentUpdate,
+  linkEdges,
+  systemValueString,
   type Entity,
   type FieldValue,
   type Update,
 } from "@ebbjs/core";
 
-import type { ComponentWrite, RowMeta } from "../types/entity-store";
+import { isRemovable, type RowEntry } from "../replica/row-index";
+import type { ComponentWrite, RowMeta, VersionOf } from "../types/entity-store";
 import { applyUpdate } from "./materialize";
 import { forwardIndexDelta, reverseIndexDelta, type IndexDelta } from "./reverse-index";
 
@@ -19,7 +22,10 @@ import { forwardIndexDelta, reverseIndexDelta, type IndexDelta } from "./reverse
  */
 
 /** The row envelope of a materialized entity. */
-export const metaFromEntity = (entity: Entity): RowMeta => ({
+export const metaFromEntity = (
+  entity: Entity,
+  versions: Readonly<Record<string, number>> = {},
+): RowMeta => ({
   id: entity.id,
   model: entity.model,
   exists: entity.exists,
@@ -27,6 +33,7 @@ export const metaFromEntity = (entity: Entity): RowMeta => ({
   updated_hlc: entity.updated_hlc,
   deleted_hlc: entity.deleted_hlc,
   last_gsn: entity.last_gsn,
+  versions,
 });
 
 /** A materialized row from its envelope and field values. */
@@ -94,14 +101,25 @@ export const planComponentWrite = (
   component: string | null,
   previousValue: FieldValue | undefined,
   write: ComponentWrite,
+  versionOf?: VersionOf,
 ): PlannedWrite | null => {
   const row = minimalRow(previousMeta, component, previousValue);
   const next = applyUpdate(row, write.update, write.gsn, write.hlc);
   if (next === null) return null;
-  const meta = metaFromEntity(next);
-  if (component === null) return { meta, component: null, value: null };
-  const value = next.data.fields[componentField(component)];
-  return { meta, component, value: value ?? null };
+  const versions: Record<string, number> =
+    previousMeta === null ? {} : { ...previousMeta.versions };
+  if (component === null) {
+    return { meta: metaFromEntity(next, versions), component: null, value: null };
+  }
+  const value = next.data.fields[componentField(component)] ?? null;
+  if (value === null) {
+    delete versions[component];
+  } else if (versionOf !== undefined) {
+    const version = versionOf(component);
+    if (version === undefined) delete versions[component];
+    else versions[component] = version;
+  }
+  return { meta: metaFromEntity(next, versions), component, value };
 };
 
 /** Both directions of the edge/membership index a row contributes. */
@@ -171,6 +189,7 @@ export const indexDeltaFor = (
         updated_hlc: "",
         deleted_hlc: side.deletedHlc,
         last_gsn: 0,
+        versions: {},
       },
       fields,
     );
@@ -178,4 +197,52 @@ export const indexDeltaFor = (
   const before = rowOf(previous);
   const after = rowOf(next);
   return { reverse: reverseIndexDelta(before, after), forward: forwardIndexDelta(before, after) };
+};
+
+/** The version stamps `versions` keeps for the components `carried` names. */
+export const retainedVersions = (
+  versions: Readonly<Record<string, number>>,
+  carried: readonly string[],
+): Readonly<Record<string, number>> => {
+  const named = new Set(carried);
+  const retained: Record<string, number> = {};
+  for (const [component, version] of Object.entries(versions)) {
+    if (named.has(component)) retained[component] = version;
+  }
+  return retained;
+};
+
+/**
+ * One row's index entry rebuilt from stored rows: its envelope, carried set,
+ * version stamps and the adjacency derived from the values the caller read.
+ */
+export const entryFromStoredRow = (
+  meta: RowMeta,
+  carried: readonly string[],
+  values: ReadonlyMap<string, FieldValue>,
+): RowEntry => {
+  const fields: Record<string, FieldValue> = {};
+  for (const [component, value] of values) {
+    if (isRemovable(component, value)) continue;
+    fields[componentField(component)] = value;
+  }
+  const row = entityFromMeta(meta, fields);
+  const deleted = meta.deleted_hlc !== null;
+  const groupId = deleted ? null : systemValueString(row, "membership", "group_id");
+  const entityId = deleted ? null : systemValueString(row, "membership", "entity_id");
+  return {
+    id: meta.id,
+    model: meta.model,
+    exists: meta.exists,
+    deleted,
+    deletedHlc: meta.deleted_hlc,
+    createdHlc: meta.created_hlc,
+    updatedHlc: meta.updated_hlc,
+    lastGsn: meta.last_gsn,
+    components: carried,
+    versions: meta.versions,
+    edges: deleted ? [] : linkEdges(row),
+    membership: groupId === null || entityId === null ? null : { groupId, entityId },
+    fields,
+  };
 };

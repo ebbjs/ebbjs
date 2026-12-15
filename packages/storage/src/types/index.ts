@@ -5,17 +5,20 @@
  * has no runtime surface (every export is a TypeScript type), so
  * importing from it adds zero bytes to a consumer's bundle.
  */
-export type { ActionLog, LoggedAction } from "./action-log";
+export type { ActionLog, AppendOptions, LoggedAction } from "./action-log";
 export type {
   ComponentWrite,
   EntityStore,
   MembershipLink,
+  RebuildRowsOptions,
+  RebuiltRows,
   RelationshipIndexQuery,
   RowMeta,
+  VersionOf,
   WriteComponentsOptions,
 } from "./entity-store";
 export type { CursorRecord, CursorStore, SeedMarker } from "./cursor-store";
-export type { ReplicaRecord, ReplicaStore } from "./replica-store";
+export type { ReplicaRecord } from "./replica-record";
 export type {
   ChangeDelta,
   ChangeEdge,

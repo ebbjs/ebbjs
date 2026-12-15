@@ -202,10 +202,11 @@ One row's place in the _Row index_: its id, model, row existence and tombstone,
 the components it carries with the version each was materialized at, its live
 edges, its membership pair, and the leaf and `ebb/*` values that never leave
 memory. A removable component is named in the entry but its value is not. The
-entry is the unit that crosses from the writer to a reader and the element of
-the saved row-list snapshot; the writer derives it from a materialized row
-(`entryOf`), and the index diffs it against the previous entry to move every
-lookup. Not a row: it has no removable values.
+entry is the unit that crosses from the writer to a reader and the element of a
+`ReplicaRecord`; a cold start rebuilds one per row from the durable store
+(`rebuildRows`), and the writer derives it from a materialized row (`entryOf`),
+and the index diffs it against the previous entry to move every lookup. Not a
+row: it has no removable values.
 _Avoid_: row record, index row, row summary
 
 **Existence**:

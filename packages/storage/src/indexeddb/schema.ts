@@ -10,7 +10,6 @@ import type { OutboxEntry } from "../types/outbox-store";
 import type { SeedMarker } from "../types/cursor-store";
 import type { RowMeta } from "../types/entity-store";
 import type { IndexRows } from "../internal/reverse-index";
-import type { RowEntry } from "../replica/row-index";
 
 /**
  * Schema version for the IndexedDB adapter. The production adapter and
@@ -80,12 +79,16 @@ import type { RowEntry } from "../replica/row-index";
  * and adds the durable `appliedPosition` counter in `sequence` (issue #1038):
  * a per-row dirty flag cannot describe a store that is current at append, and
  * a database without the counters cannot repair a log tail past what it has
- * applied. None of these shapes can be read out of the previous one, so a
- * database below any of them is discarded at open.
+ * applied. Version 21 puts the per-row component version stamps on the `rows`
+ * record and deletes the `replica` / `replicaCursor` snapshot stores (issue
+ * #1038): a row written before the stamp home cannot answer the versions a
+ * cold start needs without reading map-valued bodies, and the saved snapshot
+ * is no longer read. None of these shapes can be read out of the previous one,
+ * so a database below any of them is discarded at open.
  * Bump this when adding or changing object stores, or when a persisted row
  * shape changes.
  */
-export const EBB_SCHEMA_VERSION = 20;
+export const EBB_SCHEMA_VERSION = 21;
 
 /**
  * The IndexedDB database name an adapter opens when the caller passes none.
@@ -175,6 +178,14 @@ export const RESET_VERSIONS: readonly ResetGate[] = Object.freeze([
       "the `dirty` store cannot describe a store that is current at append, and a database " +
       "without `appliedPosition` cannot repair the log tail it has not applied (issue #1038)",
   },
+  {
+    version: 21,
+    reason:
+      "the per-row component version stamps moved onto the `rows` record and the `replica` / " +
+      "`replicaCursor` snapshot stores were deleted: a stored row without the versions cannot " +
+      "answer a cold start without reading map-valued bodies, and the saved snapshot is no " +
+      "longer read (issue #1038)",
+  },
 ]);
 
 /**
@@ -189,13 +200,6 @@ export const ACTION_POSITION_SEQUENCE_ID = "actionPosition";
  * `writeComponents` and cleared to 0 by a reset.
  */
 export const APPLIED_POSITION_SEQUENCE_ID = "appliedPosition";
-
-/**
- * The `replicaCursor` row that holds the replica's `position` / `revision`
- * watermark. The replica's entries live in the `replica` store; the cursor is
- * single-slot and shares the `id` key with the sequence rows' shape.
- */
-export const REPLICA_CURSOR_ID = "replica";
 
 /**
  * Stored Action shape: the public Action plus a denormalized
@@ -292,30 +296,6 @@ export interface EbbDBSchema extends DBSchema {
     key: string;
     value: { id: string; value: number };
   };
-  /**
-   * The persisted materialized replica: one row index entry per row, keyed by
-   * `[model, id]` so entries keep the key pair that identifies a row and a full
-   * `getAll` read is append-order independent. The entry already carries both
-   * key fields, so the key path is the entry's own.
-   */
-  replica: {
-    key: [string, string];
-    value: RowEntry;
-  };
-  /**
-   * The replica's single watermark row — the log position and revision
-   * the `replica` entries were taken at. An absent or corrupt row makes
-   * `load()` return null so the caller replays the full log.
-   */
-  replicaCursor: {
-    key: string;
-    value: {
-      id: string;
-      format: number;
-      position: number;
-      revision: number;
-    };
-  };
 }
 
 /**
@@ -388,12 +368,6 @@ export const createEbbStores = (
   }
   if (!database.objectStoreNames.contains("sequence")) {
     database.createObjectStore("sequence", { keyPath: "id" });
-  }
-  if (!database.objectStoreNames.contains("replica")) {
-    database.createObjectStore("replica", { keyPath: ["model", "id"] });
-  }
-  if (!database.objectStoreNames.contains("replicaCursor")) {
-    database.createObjectStore("replicaCursor", { keyPath: "id" });
   }
 
   if (reset) {

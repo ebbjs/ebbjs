@@ -116,6 +116,8 @@ export interface GroupListingOptions {
   readonly storage: StorageAdapter;
   /** Rows per page to ask the server for; its default when omitted. */
   readonly pageLimit?: number;
+  /** The component version declaration passed to the seeded synthetic bases. */
+  readonly versionOf?: (component: string) => number | undefined;
   /**
    * Called with a page's log entries once they are durable, so the caller's
    * live replica applies the seeded base without replaying the log.
@@ -199,6 +201,7 @@ export const createGroupListing = (opts: GroupListingOptions): GroupListing => {
     if (entities.length === 0) return 0;
     const entries = await storage.actions.appendMany(
       entities.map((entity) => listingSeedAction(groupId, entity)),
+      opts.versionOf === undefined ? undefined : { versionOf: opts.versionOf },
     );
     opts.onAppended?.(entries);
     return entities.reduce(

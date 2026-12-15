@@ -8,7 +8,6 @@ import {
   APPLIED_POSITION_SEQUENCE_ID,
   createEbbStores,
   EBB_SCHEMA_VERSION,
-  REPLICA_CURSOR_ID,
   type EbbDBSchema,
 } from "./schema";
 
@@ -26,6 +25,7 @@ const PRE_SYSTEM_COMPONENT_SCHEMA_VERSION = 12;
 const PRE_ROW_LIST_SCHEMA_VERSION = 17;
 const PRE_COMPONENT_STORE_SCHEMA_VERSION = 18;
 const PRE_DIRTY_TRACKER_SCHEMA_VERSION = 19;
+const PRE_SNAPSHOT_REMOVAL_SCHEMA_VERSION = 20;
 
 interface LegacyStoredAction extends Action {
   subject_ids: readonly string[];
@@ -57,6 +57,7 @@ interface LegacyDBSchema extends DBSchema {
     key: string;
     value: { id: string; format: number; position: number; revision: number };
   };
+  rows: { key: string; value: unknown };
 }
 
 const createLegacyStores = (
@@ -78,6 +79,7 @@ const createLegacyStores = (
     database.createObjectStore("replica", { keyPath: ["type", "id"] });
     database.createObjectStore("replicaCursor", { keyPath: "id" });
   }
+  if (version >= 20) database.createObjectStore("rows", { keyPath: "id" });
 };
 
 /** Every store the current version opens with. */
@@ -89,8 +91,6 @@ const CURRENT_STORES = [
   "cursors",
   "outbox",
   "sequence",
-  "replica",
-  "replicaCursor",
 ] as const;
 
 /**
@@ -293,8 +293,8 @@ describe("IndexedDB v17 → v18 row-list snapshot reset", () => {
     });
 
     await expectEmptyCurrentSchema(upgraded);
-    expect(await upgraded.count("replica")).toBe(0);
-    expect(await upgraded.get("replicaCursor", REPLICA_CURSOR_ID)).toBeUndefined();
+    expect(await upgraded.count("rows")).toBe(0);
+    expect(await upgraded.count("components")).toBe(0);
   });
 });
 
@@ -318,6 +318,43 @@ describe("IndexedDB v18 → v19 per-component access reset", () => {
     });
     expect(await v18.count("entities")).toBe(1);
     v18.close();
+
+    const upgraded = await openDB<EbbDBSchema>(dbName, EBB_SCHEMA_VERSION, {
+      upgrade: createEbbStores,
+    });
+
+    await expectEmptyCurrentSchema(upgraded);
+    expect(await upgraded.count("rows")).toBe(0);
+    expect(await upgraded.count("components")).toBe(0);
+  });
+});
+
+describe("IndexedDB v20 → v21 snapshot removal reset", () => {
+  it("discards a v20 database rather than reading rows without version stamps or stale replica stores", async () => {
+    const dbName = legacyDbName();
+    const action = buildPutAction();
+
+    const v20 = await openDB<LegacyDBSchema>(dbName, PRE_SNAPSHOT_REMOVAL_SCHEMA_VERSION, {
+      upgrade: createLegacyStores,
+    });
+    await v20.put("rows", {
+      id: "todo_1",
+      model: "todo",
+      exists: true,
+      created_hlc: null,
+      updated_hlc: action.hlc,
+      deleted_hlc: null,
+      last_gsn: 1,
+    });
+    await v20.put("replicaCursor", {
+      id: "replica",
+      format: 8,
+      position: 1,
+      revision: 1,
+    });
+    expect(await v20.count("rows")).toBe(1);
+    expect(await v20.count("replicaCursor")).toBe(1);
+    v20.close();
 
     const upgraded = await openDB<EbbDBSchema>(dbName, EBB_SCHEMA_VERSION, {
       upgrade: createEbbStores,

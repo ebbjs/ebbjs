@@ -240,10 +240,6 @@ describe("the lifecycle interface", () => {
         calls.push("flush");
         return Promise.resolve();
       },
-      persist: () => {
-        calls.push("persist");
-        return Promise.resolve();
-      },
       stillParked: () => {
         calls.push("stillParked");
         return true;
@@ -258,17 +254,14 @@ describe("the lifecycle interface", () => {
     expect(calls).toEqual([
       "park",
       "flush",
-      "persist",
       "stillParked",
       "sleep",
       "park",
       "flush",
-      "persist",
       "stillParked",
       "sleep",
       "park",
       "flush",
-      "persist",
       "stillParked",
       "sleep",
     ]);
@@ -287,11 +280,7 @@ describe("the lifecycle interface", () => {
       },
       flush: () => {
         calls.push("flush");
-        return Promise.resolve();
-      },
-      persist: () => {
-        calls.push("persist");
-        // The app comes back between the save and the sleep.
+        // The app comes back between the flush and the sleep.
         parked = false;
         return Promise.resolve();
       },
@@ -301,7 +290,7 @@ describe("the lifecycle interface", () => {
     };
 
     await applyLifecycleEvent("suspend", actions);
-    expect(calls).toEqual(["flush", "persist"]);
+    expect(calls).toEqual(["flush"]);
   });
 
   it("maps resume, foreground and online onto one wake", async () => {
@@ -309,7 +298,6 @@ describe("the lifecycle interface", () => {
     const actions: LifecycleActions = {
       park: () => {},
       flush: () => Promise.resolve(),
-      persist: () => Promise.resolve(),
       stillParked: () => true,
       sleep: () => {},
       wake: (options) => wakes.push(options),
@@ -332,7 +320,6 @@ describe("the lifecycle interface", () => {
     const actions: LifecycleActions = {
       park: () => {},
       flush: () => Promise.resolve(),
-      persist: () => Promise.resolve(),
       stillParked: () => true,
       sleep: () => {},
       wake: (options) => wakes.push(options),
@@ -353,8 +340,6 @@ describe("a client with no lifecycle option", () => {
       stream: server.factory,
       reconnectInitialMs: 1,
       reconnectMaxMs: 5,
-      replicaSaveIntervalMs: 0,
-      replicaSaveEvery: 0,
     });
 
     const unsubscribe = client.subscribe(["grp_1"], 0, () => {});
@@ -376,7 +361,7 @@ describe("Suspend keeps the writes a suspended process would lose", () => {
    * suspends — the state a backgrounded tab is in when the OS stops running
    * its timers — so the flush has to happen on the suspend, not on a timer.
    */
-  it("flushes a write whose debounce timer has not fired, then saves the replica", async () => {
+  it("flushes a write whose debounce timer has not fired, then parks", async () => {
     const server = stubServer();
     const storage = createMemoryAdapter();
     const lifecycle = controllableLifecycle();
@@ -387,7 +372,6 @@ describe("Suspend keeps the writes a suspended process would lose", () => {
       fetchImpl: server.fetchImpl,
       stream: server.factory,
       lifecycle,
-      replicaSaveIntervalMs: 0,
     });
 
     client.subscribe(["grp_1"], 0, () => {});
@@ -407,19 +391,13 @@ describe("Suspend keeps the writes a suspended process would lose", () => {
     expect(client.outbox.size("pending")).toBe(0);
     expect(client.outbox.size("acknowledged")).toBe(1);
 
-    // The save the suspend awaits is what a suspended process gets to finish.
-    // An unconfirmed write lives in the durable outbox, not the replica
-    // record, so the record proving the save ran is the revision its
-    // optimistic apply moved, and the entry proving the write survived is the
-    // acknowledged row in the store.
-    const record = await storage.replica.load();
-    expect(record).not.toBeNull();
-    expect(record?.revision).toBeGreaterThan(0);
+    // The entry proving the write survived is the acknowledged row in the
+    // durable outbox the flush wrote.
     const [durable] = await storage.outbox.list();
     expect(durable.status).toBe("acknowledged");
     expect(durable.action.id).toBe("act_suspend");
 
-    // The park lands after the flush and the save it awaited, so wait for it.
+    // The park lands after the flush it awaited, so wait for it.
     await waitFor(() => server.streams[0].closed);
     expect(client.state).toBe("reconnecting");
     client.close();
@@ -434,14 +412,13 @@ describe("Suspend keeps the writes a suspended process would lose", () => {
       fetchImpl: server.fetchImpl,
       stream: server.factory,
       lifecycle,
-      replicaSaveIntervalMs: 0,
     });
 
     client.subscribe(["grp_1"], 0, () => {});
     await waitFor(() => client.state === "live");
 
     lifecycle.emit("offline");
-    // Let the park's flush and save settle; the gate is closed either way.
+    // Let the park's flush settle; the gate is closed either way.
     await waitFor(() => client.state === "reconnecting");
     await waitFor(async () => client.outbox.size("pending") === 0);
 
@@ -472,7 +449,6 @@ describe("Suspend keeps the writes a suspended process would lose", () => {
       fetchImpl: server.fetchImpl,
       stream: server.factory,
       lifecycle,
-      replicaSaveIntervalMs: 0,
     });
 
     client.subscribe(["grp_1"], 0, () => {});
@@ -507,7 +483,6 @@ describe("Resume is a reconnect with a different reason", () => {
       lifecycle,
       reconnectInitialMs: 1,
       reconnectMaxMs: 5,
-      replicaSaveIntervalMs: 0,
     });
 
     const events: SSEEvent[] = [];
@@ -578,7 +553,6 @@ describe("Resume is a reconnect with a different reason", () => {
       fetchImpl,
       stream: server.factory,
       lifecycle,
-      replicaSaveIntervalMs: 0,
     });
 
     await client.handshake();
@@ -620,7 +594,6 @@ describe("Resume is a reconnect with a different reason", () => {
       lifecycle,
       reconnectInitialMs: 1,
       reconnectMaxMs: 1,
-      replicaSaveIntervalMs: 0,
     });
     const warnings: string[] = [];
     vi.spyOn(console, "warn").mockImplementation((message: string) => {
@@ -673,7 +646,6 @@ describe("Resume is a reconnect with a different reason", () => {
         },
       },
       lifecycle,
-      replicaSaveIntervalMs: 0,
     });
 
     client.subscribe(["grp_1"], 0, () => {});
@@ -752,7 +724,6 @@ describe("A parked client's timers", () => {
         },
       },
       lifecycle,
-      replicaSaveIntervalMs: 0,
       reconnectInitialMs: 5,
       reconnectMaxMs: 5,
     });
@@ -793,7 +764,6 @@ describe("A park races a wake", () => {
       fetchImpl: server.fetchImpl,
       stream: server.factory,
       lifecycle,
-      replicaSaveIntervalMs: 0,
       // Long enough that the park and the wake both land inside the wait.
       reconnectInitialMs: 200,
       reconnectMaxMs: 200,
@@ -831,13 +801,13 @@ describe("A park races a wake", () => {
   }, 20_000);
 
   /**
-   * The park is flush → persist → sleep, and the sleep used to be decided
-   * before those awaits: a wake that landed inside them saw `suspended` false
-   * and returned, and the park then closed the stream the wake had reopened.
-   * The gate stayed held with nothing left to release it, because the host had
-   * already reported `online` and has no reason to report it twice.
+   * The park is flush → sleep, and the sleep used to be decided before those
+   * awaits: a wake that landed inside them saw `suspended` false and returned,
+   * and the park then closed the stream the wake had reopened. The gate stayed
+   * held with nothing left to release it, because the host had already
+   * reported `online` and has no reason to report it twice.
    */
-  it("does not park a client that woke while the flush and the save were in flight", async () => {
+  it("does not park a client that woke while the flush was in flight", async () => {
     let releasePost: (() => void) | null = null;
     const postGate = new Promise<void>((resolve) => {
       releasePost = resolve;
@@ -865,7 +835,6 @@ describe("A park races a wake", () => {
         },
       },
       lifecycle,
-      replicaSaveIntervalMs: 0,
       reconnectInitialMs: 1,
       reconnectMaxMs: 5,
     });
@@ -910,7 +879,6 @@ describe("Offline and online move the state machine by its documented table", ()
       fetchImpl: server.fetchImpl,
       stream: server.factory,
       lifecycle,
-      replicaSaveIntervalMs: 0,
     });
     client.onStateChange((state) => states.push(state));
 

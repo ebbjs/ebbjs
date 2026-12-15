@@ -26,7 +26,6 @@ import { createMemoryAdapter } from "@ebbjs/storage/memory";
 | **EntityStore**    | Durable per-component row store. Handles `get` (by ID), `query` (by model), per-component reads/writes, and rebuilding the replica row list on a cold start.                              |
 | **CursorStore**    | Per-group GSN cursor tracking for sync resumption.                                                                                                                                        |
 | **OutboxStore**    | Durable buffer of locally-authored Actions awaiting acknowledgement, keyed by `action.id`.                                                                                                |
-| **ReplicaStore**   | Single-slot persistence for the replica's row list (`ReplicaRecord`: format, position, revision, `RowEntry[]`). A fast path only — an absent or corrupt record reads as `null`.           |
 | **StorageAdapter** | Unified interface composing all components. `createMemoryAdapter()` returns a full in-memory implementation.                                                                              |
 
 ## Usage

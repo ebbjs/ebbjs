@@ -110,6 +110,22 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
           update_id: "u_2_title",
         });
       });
+
+      it("stamps written components from the append versionOf option", async () => {
+        const adapter = await factory();
+        await adapter.actions.append(buildPutAction(), {
+          versionOf: (component) => (component === "todo/title" ? 3 : 1),
+        });
+        expect((await adapter.entities.rowMeta("todo_1"))?.versions).toEqual({
+          "todo/title": 3,
+        });
+
+        // Absent options leave the stamps alone.
+        await adapter.actions.append(buildPatchAction());
+        expect((await adapter.entities.rowMeta("todo_1"))?.versions).toEqual({
+          "todo/title": 3,
+        });
+      });
     });
 
     describe("entities.get", () => {
@@ -194,6 +210,17 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
           value: "Updated",
           update_id: "u_2_title",
+        });
+      });
+
+      it("stamps written components from the appendMany versionOf option", async () => {
+        const adapter = await factory();
+        await adapter.actions.appendMany([buildPutAction(), buildPatchAction()], {
+          versionOf: () => 5,
+        });
+
+        expect((await adapter.entities.rowMeta("todo_1"))?.versions).toEqual({
+          "todo/title": 5,
         });
       });
     });

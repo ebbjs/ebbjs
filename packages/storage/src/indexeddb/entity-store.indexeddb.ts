@@ -1,10 +1,13 @@
 import type { IDBPTransaction, IDBPDatabase, StoreNames } from "idb";
 import { EBB_COMPONENTS, fieldComponent, type Entity, type FieldValue } from "@ebbjs/core";
 
+import type { RowEntry } from "../replica/row-index";
 import type {
   ComponentWrite,
   EntityStore,
   MembershipLink,
+  RebuildRowsOptions,
+  RebuiltRows,
   RelationshipIndexQuery,
   RowMeta,
   WriteComponentsOptions,
@@ -12,10 +15,12 @@ import type {
 import {
   componentOfWrite,
   entityOfRowState,
+  entryFromStoredRow,
   indexDeltaFor,
   indexNeedFor,
   metaFromEntity,
   planComponentWrite,
+  retainedVersions,
   type StoredRowState,
 } from "../internal/component-store";
 import {
@@ -85,7 +90,12 @@ const setRowIn = async (tx: Tx<"readwrite">, entity: Entity): Promise<void> => {
 
   const rows = tx.objectStore("rows");
   const components = tx.objectStore("components");
-  await rows.put(metaFromEntity(entity));
+  await rows.put(
+    metaFromEntity(
+      entity,
+      retainedVersions(previous?.meta.versions ?? {}, [...nextComponents.keys()]),
+    ),
+  );
   for (const component of previous?.components.keys() ?? []) {
     if (!nextComponents.has(component)) await components.delete([entity.id, component]);
   }
@@ -155,6 +165,7 @@ export const createIndexedDBEntityStore = (db: IDBPDatabase<EbbDBSchema>): Entit
     options?: WriteComponentsOptions,
   ): Promise<void> => {
     const position = options?.appliedPosition;
+    const versionOf = options?.versionOf;
     if (writes.length === 0 && position === undefined) return;
     await withWriteTx(async (tx) => {
       const rows = tx.objectStore("rows");
@@ -199,7 +210,7 @@ export const createIndexedDBEntityStore = (db: IDBPDatabase<EbbDBSchema>): Entit
         for (const write of group) {
           const named = componentOfWrite(write.update);
           const previousValue = named === null ? undefined : currentComponents.get(named);
-          const planned = planComponentWrite(currentMeta, named, previousValue, write);
+          const planned = planComponentWrite(currentMeta, named, previousValue, write, versionOf);
           if (planned === null) continue;
           changed = true;
           currentMeta = planned.meta;
@@ -371,6 +382,49 @@ export const createIndexedDBEntityStore = (db: IDBPDatabase<EbbDBSchema>): Entit
     async appliedPosition(): Promise<number> {
       const row = await db.get("sequence", APPLIED_POSITION_SEQUENCE_ID);
       return row?.value ?? 0;
+    },
+
+    async rebuildRows(options?: RebuildRowsOptions): Promise<RebuiltRows> {
+      const readValue = options?.readValue ?? (() => true);
+      const tx = db.transaction(["rows", "components"], "readonly");
+      const rows = tx.objectStore("rows");
+      const components = tx.objectStore("components");
+      const metas = await rows.getAll();
+      const keys = (await components.getAllKeys()) as [string, string][];
+      const carriedById = new Map<string, string[]>();
+      const names = new Set<string>();
+      for (const [id, component] of keys) {
+        const carried = carriedById.get(id);
+        if (carried === undefined) carriedById.set(id, [component]);
+        else carried.push(component);
+        names.add(component);
+      }
+      const valuesById = new Map<string, Map<string, FieldValue>>();
+      let leafComponentsRead = 0;
+      for (const component of names) {
+        if (!readValue(component)) continue;
+        const records = await components.index("component").getAll(component);
+        for (const record of records) {
+          let values = valuesById.get(record.id);
+          if (values === undefined) valuesById.set(record.id, (values = new Map()));
+          values.set(component, record.value);
+          leafComponentsRead += 1;
+        }
+      }
+      await tx.done;
+      const entries: RowEntry[] = [];
+      for (const meta of metas) {
+        const carried = [...(carriedById.get(meta.id) ?? [])].sort();
+        entries.push(
+          entryFromStoredRow(
+            meta,
+            carried,
+            valuesById.get(meta.id) ?? new Map<string, FieldValue>(),
+          ),
+        );
+      }
+      entries.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+      return { entries, rows: entries.length, leafComponentsRead };
     },
   };
 

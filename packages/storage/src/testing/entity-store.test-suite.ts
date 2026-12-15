@@ -1639,4 +1639,123 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
     });
   });
+
+  describe("row version stamps (#1038)", () => {
+    it("stamps written components on rows and removes a dropped stamp", async () => {
+      const { entityStore } = await factory();
+      await entityStore.writeComponents(writesOf(buildPutAction()));
+      expect((await entityStore.rowMeta("todo_1"))?.versions).toEqual({});
+
+      await entityStore.writeComponents(writesOf(buildPatchAction()), {
+        versionOf: (component) => (component === "todo/title" ? 2 : 1),
+      });
+      expect((await entityStore.rowMeta("todo_1"))?.versions).toEqual({ "todo/title": 2 });
+
+      await entityStore.writeComponents(
+        writesOf(buildRowDropAction("todo_1", "todo", "title", makeHlc(2), 2)),
+        { versionOf: () => 3 },
+      );
+      const meta = await entityStore.rowMeta("todo_1");
+      expect(meta).not.toBeNull();
+      expect(meta?.versions).toEqual({});
+    });
+
+    it("leaves existing stamps alone when versionOf is absent", async () => {
+      const { entityStore } = await factory();
+      await entityStore.writeComponents(writesOf(buildPutAction()), { versionOf: () => 4 });
+      expect((await entityStore.rowMeta("todo_1"))?.versions).toEqual({ "todo/title": 4 });
+
+      await entityStore.writeComponents(writesOf(buildPatchAction()));
+      expect((await entityStore.rowMeta("todo_1"))?.versions).toEqual({ "todo/title": 4 });
+    });
+
+    it("preserves retained stamps on whole-row set and leaves new components unstamped", async () => {
+      const { entityStore } = await factory();
+      await entityStore.writeComponents(writesOf(buildPutAction()), { versionOf: () => 2 });
+      const base = makeEntity({ id: "todo_1", model: "todo" });
+      await entityStore.set(base);
+      expect((await entityStore.rowMeta("todo_1"))?.versions).toEqual({ "todo/title": 2 });
+
+      await entityStore.set({
+        ...base,
+        data: {
+          fields: { ...base.data.fields, draft: leaf("d", "u_draft_draft", makeHlc(1)) },
+        },
+      });
+      expect((await entityStore.rowMeta("todo_1"))?.versions).toEqual({ "todo/title": 2 });
+
+      await entityStore.set({
+        ...base,
+        data: { fields: { draft: leaf("d", "u_draft_draft", makeHlc(1)) } },
+      });
+      expect((await entityStore.rowMeta("todo_1"))?.versions).toEqual({});
+    });
+  });
+
+  describe("rebuildRows (#1038)", () => {
+    it("builds entries from rows, carried sets, stamps and adjacency, reading only allowed values", async () => {
+      const { entityStore } = await factory();
+      await entityStore.writeComponents(writesOf(buildPutAction()), {
+        appliedPosition: 1,
+        versionOf: (component) => (component === "todo/title" ? 2 : 1),
+      });
+      const hlc = makeHlc(HLC_BASE, 5);
+      const body = buildFieldsPatch(
+        "u_body",
+        { body: map({ run_1: leaf("text", "u_body_run", hlc) }) },
+        hlc,
+        2,
+      );
+      await entityStore.writeComponents(writesOf(body), {
+        appliedPosition: 2,
+        versionOf: () => 3,
+      });
+      await entityStore.writeComponents(
+        writesOf(
+          buildLinkAction(
+            {
+              sourceId: "todo_1",
+              model: "todo",
+              present: [{ as: "list", type: "todo_list", targetId: "list_1" }],
+              create: false,
+            },
+            3,
+          ),
+        ),
+        { appliedPosition: 3, versionOf: () => 1 },
+      );
+      const membership = buildMembershipPutAction(
+        { id: "eg_1", entityId: "todo_1", groupId: "group_1" },
+        4,
+      );
+      await entityStore.writeComponents(writesOf(membership), {
+        appliedPosition: 4,
+        versionOf: () => 1,
+      });
+
+      const rebuilt = await entityStore.rebuildRows({
+        readValue: (component) => component !== "todo/body",
+      });
+      expect(rebuilt.rows).toBe(2);
+      // title + link on todo_1, membership on eg_1; the map body is not read.
+      expect(rebuilt.leafComponentsRead).toBe(3);
+      const todo = rebuilt.entries.find((entry) => entry.id === "todo_1");
+      expect(todo?.components).toEqual(["ebb/link", "todo/body", "todo/title"]);
+      expect(todo?.versions).toEqual({ "todo/title": 2, "todo/body": 3, "ebb/link": 1 });
+      expect(todo?.fields.title).toEqual(leaf("Hello", "u_1_title", makeHlc(HLC_BASE, 0)));
+      expect(todo?.fields.body).toBeUndefined();
+      expect(todo?.fields.link).toBeDefined();
+      expect(todo?.edges).toEqual([{ as: "list", type: "todo_list", targetId: "list_1" }]);
+      const eg = rebuilt.entries.find((entry) => entry.id === "eg_1");
+      expect(eg?.membership).toEqual({ groupId: "group_1", entityId: "todo_1" });
+
+      const all = await entityStore.rebuildRows();
+      expect(all.leafComponentsRead).toBe(4);
+      const allTodo = all.entries.find((entry) => entry.id === "todo_1");
+      expect(allTodo?.components).toContain("todo/body");
+      // A map-shaped user component never lives in the entry's fields, even
+      // when the store read its value.
+      expect(allTodo?.fields.body).toBeUndefined();
+    });
+  });
 };

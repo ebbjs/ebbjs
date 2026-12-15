@@ -218,9 +218,10 @@ component is resident, 4/40 at 10% optional-component presence, and 0/40 when
 the component is absent (#942). A change to matching, ordering, limits, joins,
 or row existence re-runs.
 
-The persisted replica record is a snapshot of what memory held, not a durability
-claim: the entity store already has every synced row, so the record only makes a
-cold start cheaper.
+A cold start rebuilds the replica's row list from the durable entity store,
+reading only leaf and `ebb/*` component values: a declared map-shaped user
+component is named on the row entry and its value is never read. The store is
+the one durable source; there is no saved replica record (ADR 0009).
 
 ### Writes — actions
 
