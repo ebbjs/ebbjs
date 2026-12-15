@@ -615,7 +615,7 @@ describe("collectPermissionViolations — link edges", () => {
 
   it("checks a delete that carries an edge write as the row's model delete", async () => {
     // A delete names the row, so the batch's subject is the model whatever
-    // components ride with it — the rule the server applies to the same fold.
+    // components ride with it — the same rule the server applies to that Action.
     const { client } = await mkClient([["g_source", ["todo.delete"]]]);
     await seedSource(client, "g_source");
 
