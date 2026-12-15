@@ -535,6 +535,44 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       ? { row: null, ...NO_CARRIED }
       : { row, ...carriedAfter(carried, row, written, dropped) };
 
+  /**
+   * The component whose value a write defers because the row carries it with
+   * no value in memory. Merging over that absence would answer only the
+   * update's keys, so applying it advances the row facts and leaves the value
+   * to the next materializing read. The carried set is matched by field, not
+   * by component name: a create that renames the row renames its carried
+   * members while an update can still name the model it was written under.
+   */
+  const deferredComponent = (
+    update: Update,
+    carried: readonly string[],
+    row: Entity | null,
+    next: Entity,
+  ): string | null => {
+    if (row === null || !isComponentUpdate(update) || update.method === "drop") return null;
+    const field = componentField(update.component);
+    if (!carried.some((component) => componentField(component) === field)) return null;
+    return row.data.fields[field] === undefined ? fieldComponent(next.model, field) : null;
+  };
+
+  /** Apply one Update to `row`, deferring a carried component with no value. */
+  const applyRowUpdate = (
+    row: Entity | null,
+    update: Update,
+    gsn: number,
+    hlc: string,
+    carried: readonly string[],
+  ): { readonly row: Entity | null; readonly deferred: string | null } => {
+    const next = applyUpdate(row, update, gsn, hlc, RESIDENT_MAP_FIELDS);
+    const deferred =
+      next === null || row === null ? null : deferredComponent(update, carried, row, next);
+    if (next === null || row === null || deferred === null) return { row: next, deferred: null };
+    return { row: { ...next, data: row.data }, deferred };
+  };
+
+  const withDeferred = (hints: readonly string[], component: string | null): readonly string[] =>
+    component === null || hints.includes(component) ? hints : [...hints, component];
+
   /** The components an update sequence stamps at their declaration. */
   const writtenComponents = (updates: readonly Update[]): ReadonlySet<string> => {
     const written = new Set<string>();
@@ -566,22 +604,31 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     return { ...row, data: { fields: { ...extra, ...row.data.fields } } };
   };
 
-  /** Compose the overlay's writes over a base row. */
-  const composeRow = (id: string, base: Entity | null): Entity | null => {
+  /** Compose the overlay's writes over a base row, reporting deferred values. */
+  const composeRow = (
+    id: string,
+    base: Entity | null,
+  ): { readonly row: Entity | null; readonly deferred: readonly string[] } => {
+    let carried = overlaidBase.get(id)?.components ?? [];
     let row = withResidentValues(id, base);
+    let deferred: readonly string[] = [];
     for (const write of overlay.get(id) ?? []) {
-      row = applyUpdate(row, write.update, 0, write.hlc, RESIDENT_MAP_FIELDS);
+      const applied = applyRowUpdate(row, write.update, 0, write.hlc, carried);
+      row = applied.row;
+      deferred = withDeferred(deferred, applied.deferred);
+      carried =
+        row === null ? [] : carriedAfterWrite(carried, row, droppedComponents([write.update]));
     }
-    return row;
+    return { row, deferred };
   };
 
   /** Settle the index on the composed view; the one write path for lookups. */
-  const deriveIndex = (id: string): void => {
+  const deriveIndex = (id: string): readonly string[] => {
     const overlaid = overlaidBase.get(id);
-    if (overlaid === undefined) return;
+    if (overlaid === undefined) return [];
     const writes = overlay.get(id) ?? [];
     const updates = writes.map((write) => write.update);
-    const row = composeRow(id, overlaid.row);
+    const { row, deferred } = composeRow(id, overlaid.row);
     const closing = writes.length === 0;
     if (closing) overlaidBase.delete(id);
     if (row === null) removeRow(id);
@@ -589,6 +636,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     // Closing the overlay re-evaluates the ordinary rule: an unheld removable
     // value enters grace, a non-removable one leaves tracking.
     if (closing) residency.releaseOverlayHold(id);
+    return deferred;
   };
 
   const capture = (id: string): Snapshot => ({
@@ -615,9 +663,15 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   /**
    * Apply one Update to the base. A row with optimistic writes applies into the
    * base snapshot the writes are composed over; every other row applies into
-   * its index entry and value cache.
+   * its index entry and value cache. Returns the component whose value was
+   * deferred, so the journal can name it as touched.
    */
-  const applyToBase = (update: Update, gsn: number, hlc: string, position: number): void => {
+  const applyToBase = (
+    update: Update,
+    gsn: number,
+    hlc: string,
+    position: number,
+  ): string | null => {
     const id = update.subject_id;
 
     // The local store row is read asynchronously; keep updates that land while
@@ -625,32 +679,33 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     // them behind a snapshot taken before they arrived.
     if (hasReadInFlight(id)) {
       bufferUpdate(pendingWrites, { update, gsn, hlc, position });
-      return;
+      return null;
     }
 
     const overlaid = overlaidBase.get(id);
     if (overlaid !== undefined) {
-      const next = applyUpdate(overlaid.row, update, gsn, hlc, RESIDENT_MAP_FIELDS);
+      const applied = applyRowUpdate(overlaid.row, update, gsn, hlc, overlaid.components);
       overlaidBase.set(
         id,
-        baseAfter(overlaid, next, writtenComponents([update]), droppedComponents([update])),
+        baseAfter(overlaid, applied.row, writtenComponents([update]), droppedComponents([update])),
       );
-      return;
+      return applied.deferred;
     }
 
     const entry = index.get(id);
     const previous = entry === undefined ? null : rowFromEntry(entry, values.get(id));
-    const next = applyUpdate(previous, update, gsn, hlc, RESIDENT_MAP_FIELDS);
+    const applied = applyRowUpdate(previous, update, gsn, hlc, entry?.components ?? []);
+    const next = applied.row;
 
     if (next === null) {
       if (previous === null) {
         // A drop for a row this replica has never held: keep the Update so a
         // later base can replay it in gsn order.
         if (update.method === "drop") bufferUpdate(orphans, { update, gsn, hlc, position });
-        return;
+        return null;
       }
       removeRow(id);
-      return;
+      return null;
     }
 
     setIndexedRow(
@@ -660,11 +715,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       writtenComponents([update]),
       droppedComponents([update]),
     );
-  };
-
-  /** Apply one Update to the base; residency follows through the value funnel. */
-  const applyBaseUpdate = (update: Update, gsn: number, hlc: string, position: number): void => {
-    applyToBase(update, gsn, hlc, position);
+    return applied.deferred;
   };
 
   /**
@@ -673,19 +724,24 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
    * older ones are subsumed by it, exactly as the store's gsn-ordered replay
    * would apply them.
    */
-  const replayOrphans = (id: string, baseGsn: number): void => {
+  const replayOrphans = (id: string, baseGsn: number): readonly string[] => {
     const pending = orphans.get(id);
-    if (pending === undefined) return;
+    if (pending === undefined) return [];
     const base = baseStateOf(id)?.row ?? null;
-    if (base === null) return;
+    if (base === null) return [];
     orphans.delete(id);
 
     const survivors = pending
       .filter((orphan) => orphan.gsn > baseGsn)
       .sort((a, b) => a.gsn - b.gsn);
+    let hints: readonly string[] = [];
     for (const orphan of survivors) {
-      applyBaseUpdate(orphan.update, orphan.gsn, orphan.hlc, orphan.position);
+      hints = withDeferred(
+        hints,
+        applyToBase(orphan.update, orphan.gsn, orphan.hlc, orphan.position),
+      );
     }
+    return hints;
   };
 
   /**
@@ -694,8 +750,8 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
    * captured before the change, which is what makes an echo of an
    * already-visible optimistic write a no-op for the revision.
    */
-  const resync = (id: string, previous: Snapshot): void => {
-    deriveIndex(id);
+  const resync = (id: string, previous: Snapshot, deferredHints: readonly string[] = []): void => {
+    const composedHints = deriveIndex(id);
     const view = viewOf(id);
     const components = index.get(id)?.components ?? [];
     // The old side of every index key is only in hand here, so the delta is
@@ -723,8 +779,11 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     // is nothing left to name.
     if (view === null) return;
     const touched = touchedComponentSet(previous.row, previous.components, view, components);
-    if (contentChanged(previous.row, view) || touched.length > 0) {
-      journalContent(id, view.deleted_hlc !== null, touched, delta);
+    const changed = contentChanged(previous.row, view);
+    const hints = changed ? [...composedHints, ...deferredHints] : [];
+    const allTouched = hints.length === 0 ? touched : [...new Set([...touched, ...hints])];
+    if (changed || allTouched.length > 0) {
+      journalContent(id, view.deleted_hlc !== null, allTouched, delta);
     }
   };
 
@@ -759,9 +818,11 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     if (buffered === undefined) return false;
     pendingWrites.delete(id);
     const previous = pending ?? capture(id);
-    for (const entry of buffered)
-      applyBaseUpdate(entry.update, entry.gsn, entry.hlc, entry.position);
-    resync(id, previous);
+    let hints: readonly string[] = [];
+    for (const entry of buffered) {
+      hints = withDeferred(hints, applyToBase(entry.update, entry.gsn, entry.hlc, entry.position));
+    }
+    resync(id, previous, hints);
     return true;
   };
 
@@ -778,13 +839,23 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     // the components delivered with the create.
     const awaitingOrphans = [...orphans.keys()].filter((id) => index.get(id) === undefined);
 
-    for (const update of delta) applyBaseUpdate(update, action.gsn, action.hlc, position);
-    for (const id of awaitingOrphans) replayOrphans(id, action.gsn);
+    const hints = new Map<string, readonly string[]>();
+    const noteDeferred = (id: string, deferred: string | null): void => {
+      hints.set(id, withDeferred(hints.get(id) ?? [], deferred));
+    };
+    for (const update of delta) {
+      noteDeferred(update.subject_id, applyToBase(update, action.gsn, action.hlc, position));
+    }
+    for (const id of awaitingOrphans) {
+      for (const component of replayOrphans(id, action.gsn)) noteDeferred(id, component);
+    }
     if (position > lastPosition) lastPosition = position;
 
     const touched = new Set<string>(delta.map((update) => update.subject_id));
     for (const id of echoed) touched.add(id);
-    for (const id of touched) resync(id, before.get(id) ?? capture(id));
+    for (const id of touched) {
+      resync(id, before.get(id) ?? capture(id), hints.get(id) ?? []);
+    }
     notify();
     return revision;
   };
@@ -1037,11 +1108,21 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
         replayBufferedWrites(id);
         return true;
       }
-      const previousResidency = residencyViewOf(id);
-      const current = values.get(id) ?? {};
-      values.set(id, { ...current, [field]: value });
-      composedRows.delete(id);
-      syncRowResidency(id, previousResidency);
+      // A loaded value can be a map or, after a shape-changing write, a leaf.
+      // Rebuilding the base row from the loaded field lets each land where its
+      // shape says it belongs, and keeps an open overlay's base in step.
+      const base = baseStateOf(id);
+      const current = base?.row ?? rowFromEntry(entry, values.get(id));
+      const row: Entity = {
+        ...current,
+        data: { fields: { ...current.data.fields, [field]: value } },
+      };
+      if (overlaidBase.has(id)) {
+        overlaidBase.set(id, baseAfter(base ?? NO_CARRIED, row, NO_WRITTEN, []));
+        deriveIndex(id);
+      } else {
+        setIndexedRow(id, row, base ?? NO_CARRIED);
+      }
       replayBufferedWrites(id);
       notify();
       return true;

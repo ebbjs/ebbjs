@@ -4838,3 +4838,560 @@ describe("replica: a read returns every selected component or fails (#974)", () 
     expect(replica.stats().residency.held).toBe(0);
   });
 });
+
+describe("replica: a write to a value not in memory (#976)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const docPut = (body: FieldValue, ms = 10): Action =>
+    put({
+      actionId: `a_doc_${ms}`,
+      updateId: `u_doc_${ms}`,
+      entityId: "doc_1",
+      model: "document",
+      gsn: 1,
+      ms,
+      fields: {
+        title: leaf("Doc", "u_doc_title", ms),
+        body,
+      },
+    });
+
+  const mergeBody = (
+    entries: Record<string, FieldValue>,
+    ms = 40,
+    gsn = 2,
+    actionId = "a_merge",
+    updateId = "u_merge",
+  ): Action =>
+    patch({
+      actionId,
+      updateId,
+      entityId: "doc_1",
+      model: "document",
+      gsn,
+      ms,
+      fields: { body: map(entries) },
+    });
+
+  const replaceBodyWithLeaf = (value: string, ms = 40, gsn = 2): Action => ({
+    id: "a_replace_body",
+    actor_id: "user_1",
+    hlc: makeHlc(ms),
+    gsn,
+    updates: [
+      {
+        id: "u_replace_body",
+        subject_id: "doc_1",
+        component: componentName("document", "body"),
+        method: "replace",
+        data: leaf(value, "u_replace_body", ms),
+      },
+    ],
+  });
+
+  interface Twins {
+    readonly store: Replica;
+    readonly resident: Replica;
+    readonly cold: Replica;
+  }
+
+  /**
+   * The same initial log into an oracle store, a resident twin (expiry
+   * disabled) and a cold twin whose removable body has left memory. The store
+   * keeps the complete body every read must answer with.
+   */
+  const openTwins = async (initial: Action): Promise<Twins> => {
+    const store = createReplica({ residencyTtlMs: 0 });
+    const readComponent: ReplicaOptions["readComponent"] = async (id) => store.get(id) ?? null;
+    const resident = createReplica({ residencyTtlMs: 0, readComponent });
+    const cold = createReplica({ residencyTtlMs: 1_000, readComponent });
+    ingest(store, initial, 1);
+    ingest(resident, initial, 1);
+    ingest(cold, initial, 1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(cold.isComponentResident("doc_1", "document/body")).toBe(false);
+    return { store, resident, cold };
+  };
+
+  const applyToTwins = (twins: Twins, action: Action, position: number): void => {
+    ingest(twins.store, action, position);
+    ingest(twins.resident, action, position);
+    ingest(twins.cold, action, position);
+  };
+
+  const loadBody = async (replica: Replica): Promise<void> => {
+    await replica.read("doc_1", ["document/body"]);
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(true);
+  };
+
+  const bodyOf = (replica: Replica): FieldValue | undefined =>
+    replica.get("doc_1")?.data.fields.body;
+
+  const expectTwinsAgree = (
+    resident: Replica,
+    cold: Replica,
+    from: { readonly resident: number; readonly cold: number } = { resident: 0, cold: 0 },
+    component = "document/body",
+  ): void => {
+    expect(cold.toRecord().entries).toEqual(resident.toRecord().entries);
+    expect(cold.get("doc_1")).toEqual(resident.get("doc_1"));
+    expect(cold.components(component)).toEqual(resident.components(component));
+    const residentChanges = resident.changesSince(from.resident);
+    const coldChanges = cold.changesSince(from.cold);
+    expect(coldChanges).toHaveLength(residentChanges.length);
+    for (const [index, expected] of residentChanges.entries()) {
+      const actual = coldChanges[index];
+      expect(actual.kind).toBe(expected.kind);
+      expect(actual.id).toBe(expected.id);
+      expect(actual.deleted).toBe(expected.deleted);
+      expect(actual.delta).toEqual(expected.delta);
+      if (expected.kind === "content" && actual.kind === "content") {
+        for (const component of expected.components) {
+          expect(actual.components).toContain(component);
+        }
+      } else if (expected.kind === "membership" && actual.kind === "membership") {
+        expect(actual.membership).toBe(expected.membership);
+        expect(actual.models).toEqual(expected.models);
+      }
+    }
+  };
+
+  it("defers a disjoint-key merge until the value loads", async () => {
+    const twins = await openTwins(
+      docPut(map({ a: leaf("a", "u_a", 10), b: leaf("b", "u_b", 10) })),
+    );
+    const from = { resident: twins.resident.revision, cold: twins.cold.revision };
+
+    applyToTwins(twins, mergeBody({ c: leaf("c", "u_c", 40) }), 2);
+
+    expect(twins.cold.get("doc_1")?.updated_hlc).toBe(makeHlc(40));
+    expect(twins.cold.isComponentResident("doc_1", "document/body")).toBe(false);
+    expect(twins.cold.get("doc_1")?.data.fields.body).toBeUndefined();
+    expect(twins.cold.components("document/body")).toEqual(["doc_1"]);
+    expect(twins.cold.changesSince(from.cold)).toHaveLength(1);
+    expect(twins.cold.changesSince(from.cold)[0]).toMatchObject({
+      kind: "content",
+      components: ["document/body"],
+    });
+
+    await loadBody(twins.cold);
+    expect(twins.cold.get("doc_1")?.data.fields.body).toEqual(
+      map({
+        a: leaf("a", "u_a", 10),
+        b: leaf("b", "u_b", 10),
+        c: leaf("c", "u_c", 40),
+      }),
+    );
+    expectTwinsAgree(twins.resident, twins.cold, from);
+  });
+
+  it("does not journal or load a merge whose leaf loses on LWW", async () => {
+    const winner = leaf("new", "u_a", 50);
+    const twins = await openTwins(docPut(map({ a: winner }), 50));
+    const from = { resident: twins.resident.revision, cold: twins.cold.revision };
+
+    applyToTwins(twins, mergeBody({ a: leaf("old", "u_a_old", 30) }, 30), 2);
+
+    expect(twins.resident.revision).toBe(from.resident);
+    expect(twins.cold.revision).toBe(from.cold);
+    expect(twins.cold.get("doc_1")?.updated_hlc).toBe(makeHlc(50));
+    expect(twins.cold.isComponentResident("doc_1", "document/body")).toBe(false);
+
+    await loadBody(twins.cold);
+    expect(twins.cold.get("doc_1")?.data.fields.body).toEqual(map({ a: winner }));
+    expectTwinsAgree(twins.resident, twins.cold, from);
+  });
+
+  it("loads a leaf replace over a map into the entry's resident fields", async () => {
+    const twins = await openTwins(docPut(map({ a: leaf("a", "u_a", 10) })));
+    const from = { resident: twins.resident.revision, cold: twins.cold.revision };
+
+    applyToTwins(twins, replaceBodyWithLeaf("plain", 40), 2);
+
+    expect(twins.cold.isComponentResident("doc_1", "document/body")).toBe(false);
+    await loadBody(twins.cold);
+    expect(twins.cold.get("doc_1")?.data.fields.body).toEqual(leaf("plain", "u_replace_body", 40));
+    expect(twins.cold.iterate("document")[0]?.data.fields.body).toEqual(
+      leaf("plain", "u_replace_body", 40),
+    );
+    expectTwinsAgree(twins.resident, twins.cold, from);
+  });
+
+  it("keeps a loaded leaf in the base under an optimistic overlay", async () => {
+    const twins = await openTwins(docPut(map({ a: leaf("a", "u_a", 10) })));
+    applyToTwins(twins, replaceBodyWithLeaf("plain", 40), 2);
+    const local = patch({
+      actionId: "a_local",
+      updateId: "u_local_title",
+      entityId: "doc_1",
+      model: "document",
+      gsn: 0,
+      ms: 50,
+      fields: { title: leaf("Local", "u_local_title", 50) },
+    });
+
+    twins.cold.optimistic(local);
+    await loadBody(twins.cold);
+    expect(twins.cold.base("doc_1")?.data.fields.body).toEqual(leaf("plain", "u_replace_body", 40));
+    expect(twins.cold.toRecord().entries.find((entry) => entry.id === "doc_1")?.fields).toEqual({
+      title: leaf("Doc", "u_doc_title", 10),
+      body: leaf("plain", "u_replace_body", 40),
+    });
+
+    twins.cold.discard(local.id);
+    expect(twins.cold.get("doc_1")?.data.fields.body).toEqual(leaf("plain", "u_replace_body", 40));
+    expect(twins.cold.base("doc_1")?.data.fields.body).toEqual(leaf("plain", "u_replace_body", 40));
+    expectTwinsAgree(twins.resident, twins.cold, {
+      resident: twins.resident.revision,
+      cold: twins.cold.revision,
+    });
+  });
+
+  it("drops a deferred component and makes a later write fresh", async () => {
+    const twins = await openTwins(
+      docPut(map({ a: leaf("a", "u_a", 10), b: leaf("b", "u_b", 10) })),
+    );
+    const from = { resident: twins.resident.revision, cold: twins.cold.revision };
+
+    applyToTwins(
+      twins,
+      drop({
+        actionId: "a_drop",
+        updateId: "u_drop",
+        entityId: "doc_1",
+        model: "document",
+        gsn: 2,
+        ms: 40,
+        fields: { body: leaf(null, "u_drop", 40) },
+      }),
+      2,
+    );
+    expect(twins.cold.components("document/body")).toEqual([]);
+    expect(twins.cold.componentVersion("doc_1", "document/body")).toBeUndefined();
+
+    applyToTwins(twins, mergeBody({ c: leaf("c", "u_c", 60) }, 60, 3, "a_rewrite", "u_rewrite"), 3);
+    expect(twins.cold.isComponentResident("doc_1", "document/body")).toBe(true);
+    expect(twins.cold.get("doc_1")?.data.fields.body).toEqual(map({ c: leaf("c", "u_c", 60) }));
+    expectTwinsAgree(twins.resident, twins.cold, from);
+  });
+
+  it("keeps a deferred merge when the row is deleted before the value loads", async () => {
+    const twins = await openTwins(
+      docPut(map({ a: leaf("a", "u_a", 10), b: leaf("b", "u_b", 10) })),
+    );
+    const from = { resident: twins.resident.revision, cold: twins.cold.revision };
+
+    applyToTwins(twins, mergeBody({ c: leaf("c", "u_c", 40) }), 2);
+    applyToTwins(
+      twins,
+      remove({
+        actionId: "a_remove",
+        updateId: "u_remove",
+        entityId: "doc_1",
+        gsn: 3,
+        ms: 50,
+      }),
+      3,
+    );
+
+    expect(twins.cold.get("doc_1")?.deleted_hlc).toBe(makeHlc(50));
+    expect(twins.cold.isComponentResident("doc_1", "document/body")).toBe(false);
+    expect(twins.cold.components("document/body")).toEqual(["doc_1"]);
+
+    await loadBody(twins.cold);
+    expect(twins.cold.get("doc_1")?.deleted_hlc).toBe(makeHlc(50));
+    expect(twins.cold.get("doc_1")?.data.fields.body).toEqual(
+      map({
+        a: leaf("a", "u_a", 10),
+        b: leaf("b", "u_b", 10),
+        c: leaf("c", "u_c", 40),
+      }),
+    );
+    expectTwinsAgree(twins.resident, twins.cold, from);
+  });
+
+  it("resurrects a deleted row on a deferred merge and loads the merged body", async () => {
+    const twins = await openTwins(
+      docPut(map({ a: leaf("a", "u_a", 10), b: leaf("b", "u_b", 10) })),
+    );
+    const from = { resident: twins.resident.revision, cold: twins.cold.revision };
+
+    applyToTwins(
+      twins,
+      remove({
+        actionId: "a_remove",
+        updateId: "u_remove",
+        entityId: "doc_1",
+        gsn: 2,
+        ms: 40,
+      }),
+      2,
+    );
+    applyToTwins(
+      twins,
+      mergeBody({ c: leaf("c", "u_c", 50) }, 50, 3, "a_resurrect", "u_resurrect"),
+      3,
+    );
+
+    expect(twins.cold.get("doc_1")?.deleted_hlc).toBeNull();
+    expect(twins.cold.get("doc_1")?.updated_hlc).toBe(makeHlc(50));
+    expect(twins.cold.isComponentResident("doc_1", "document/body")).toBe(false);
+
+    await loadBody(twins.cold);
+    expect(twins.cold.get("doc_1")?.data.fields.body).toEqual(
+      map({
+        a: leaf("a", "u_a", 10),
+        b: leaf("b", "u_b", 10),
+        c: leaf("c", "u_c", 50),
+      }),
+    );
+    expectTwinsAgree(twins.resident, twins.cold, from);
+  });
+
+  it("defers a merge into a placeholder until the value loads, then adopts the create", async () => {
+    const store = createReplica({ residencyTtlMs: 0 });
+    const readComponent: ReplicaOptions["readComponent"] = async (id) => store.get(id) ?? null;
+    const resident = createReplica({ residencyTtlMs: 0, readComponent });
+    const cold = createReplica({ residencyTtlMs: 1_000, readComponent });
+
+    const first = mergeBody({ a: leaf("a", "u_a", 10) }, 10, 1, "a_first", "u_first");
+    ingest(store, first, 1);
+    ingest(resident, first, 1);
+    cold.load(resident.toRecord());
+    const from = { resident: resident.revision, cold: cold.revision };
+
+    const second = mergeBody({ b: leaf("b", "u_b", 20) }, 20, 2, "a_second", "u_second");
+    ingest(store, second, 2);
+    ingest(resident, second, 2);
+    ingest(cold, second, 2);
+
+    expect(cold.get("doc_1")?.exists).toBe(false);
+    expect(cold.isComponentResident("doc_1", "document/body")).toBe(false);
+
+    const created = create({
+      actionId: "a_create",
+      updateId: "u_create",
+      entityId: "doc_1",
+      model: "document",
+      gsn: 3,
+      ms: 30,
+    });
+    ingest(store, created, 3);
+    ingest(resident, created, 3);
+    ingest(cold, created, 3);
+
+    expect(cold.get("doc_1")).toMatchObject({ exists: true, created_hlc: makeHlc(30) });
+    expect(cold.isComponentResident("doc_1", "document/body")).toBe(false);
+
+    await loadBody(cold);
+    expect(cold.get("doc_1")?.data.fields.body).toEqual(
+      map({ a: leaf("a", "u_a", 10), b: leaf("b", "u_b", 20) }),
+    );
+    expectTwinsAgree(resident, cold, from);
+  });
+
+  it("defers a merge naming the old model after a create renames the row", async () => {
+    const store = createReplica({ residencyTtlMs: 0 });
+    const readComponent: ReplicaOptions["readComponent"] = async (id) => store.get(id) ?? null;
+    const resident = createReplica({ residencyTtlMs: 0, readComponent });
+    const cold = createReplica({ residencyTtlMs: 1_000, readComponent });
+
+    const first = patch({
+      actionId: "a_first",
+      updateId: "u_first",
+      entityId: "doc_1",
+      model: "note",
+      gsn: 1,
+      ms: 10,
+      fields: { body: map({ a: leaf("a", "u_a", 10) }) },
+    });
+    ingest(store, first, 1);
+    ingest(resident, first, 1);
+    ingest(cold, first, 1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(cold.isComponentResident("doc_1", "note/body")).toBe(false);
+
+    const renamed = create({
+      actionId: "a_create",
+      updateId: "u_create",
+      entityId: "doc_1",
+      model: "todo",
+      gsn: 2,
+      ms: 20,
+    });
+    ingest(store, renamed, 2);
+    ingest(resident, renamed, 2);
+    ingest(cold, renamed, 2);
+    expect(cold.get("doc_1")).toMatchObject({ model: "todo", exists: true });
+    expect(cold.components("todo/body")).toEqual(["doc_1"]);
+    expect(cold.isComponentResident("doc_1", "todo/body")).toBe(false);
+
+    const from = { resident: resident.revision, cold: cold.revision };
+    const stale = patch({
+      actionId: "a_stale",
+      updateId: "u_stale",
+      entityId: "doc_1",
+      model: "note",
+      gsn: 3,
+      ms: 30,
+      fields: { body: map({ c: leaf("c", "u_c", 30) }) },
+    });
+    ingest(store, stale, 3);
+    ingest(resident, stale, 3);
+    ingest(cold, stale, 3);
+
+    expect(cold.isComponentResident("doc_1", "todo/body")).toBe(false);
+    expect(cold.get("doc_1")?.data.fields.body).toBeUndefined();
+    expect(cold.changesSince(from.cold)[0]).toMatchObject({
+      kind: "content",
+      components: ["todo/body"],
+    });
+
+    await cold.read("doc_1", ["todo/body"]);
+    expect(cold.isComponentResident("doc_1", "todo/body")).toBe(true);
+    expect(cold.get("doc_1")?.data.fields.body).toEqual(
+      map({ a: leaf("a", "u_a", 10), c: leaf("c", "u_c", 30) }),
+    );
+    expectTwinsAgree(resident, cold, from, "todo/body");
+  });
+
+  it("evicts a row whose deferred value never arrived", async () => {
+    const twins = await openTwins(docPut(map({ a: leaf("a", "u_a", 10) })));
+
+    applyToTwins(twins, mergeBody({ b: leaf("b", "u_b", 40) }), 2);
+    twins.cold.evict(["doc_1"]);
+
+    expect(twins.cold.get("doc_1")).toBeUndefined();
+    expect(twins.cold.components("document/body")).toEqual([]);
+
+    const fresh = mergeBody({ c: leaf("c", "u_c", 60) }, 60, 3, "a_fresh", "u_fresh");
+    ingest(twins.cold, fresh, 3);
+    expect(twins.cold.get("doc_1")?.exists).toBe(false);
+    expect(twins.cold.get("doc_1")?.data.fields.body).toEqual(map({ c: leaf("c", "u_c", 60) }));
+  });
+
+  it("load replaces a row whose deferred value never arrived", async () => {
+    const twins = await openTwins(docPut(map({ a: leaf("a", "u_a", 10) })));
+
+    applyToTwins(twins, mergeBody({ b: leaf("b", "u_b", 40) }), 2);
+    twins.cold.load(twins.resident.toRecord());
+
+    expect(twins.cold.isComponentResident("doc_1", "document/body")).toBe(false);
+    expect(twins.cold.components("document/body")).toEqual(["doc_1"]);
+
+    await loadBody(twins.cold);
+    expect(twins.cold.get("doc_1")?.data.fields.body).toEqual(
+      map({ a: leaf("a", "u_a", 10), b: leaf("b", "u_b", 40) }),
+    );
+    expectTwinsAgree(twins.resident, twins.cold, {
+      resident: twins.resident.revision,
+      cold: twins.cold.revision,
+    });
+  });
+
+  it("defers across two grace cycles", async () => {
+    const twins = await openTwins(docPut(map({ a: leaf("a", "u_a", 10) })));
+    const from = { resident: twins.resident.revision, cold: twins.cold.revision };
+
+    applyToTwins(twins, mergeBody({ b: leaf("b", "u_b", 20) }, 20, 2), 2);
+    expect(twins.cold.isComponentResident("doc_1", "document/body")).toBe(false);
+    await loadBody(twins.cold);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(twins.cold.isComponentResident("doc_1", "document/body")).toBe(false);
+
+    applyToTwins(twins, mergeBody({ c: leaf("c", "u_c", 30) }, 30, 3, "a_merge2", "u_merge2"), 3);
+    expect(twins.cold.isComponentResident("doc_1", "document/body")).toBe(false);
+    await loadBody(twins.cold);
+    expect(twins.cold.get("doc_1")?.data.fields.body).toEqual(
+      map({
+        a: leaf("a", "u_a", 10),
+        b: leaf("b", "u_b", 20),
+        c: leaf("c", "u_c", 30),
+      }),
+    );
+    expectTwinsAgree(twins.resident, twins.cold, from);
+  });
+
+  it("defers a write that lands behind a cold read", async () => {
+    const store = createReplica({ residencyTtlMs: 0 });
+    const resident = createReplica({ residencyTtlMs: 0 });
+    let releaseFirstRead: (row: Entity | null) => void = () => {};
+    let reads = 0;
+    const readComponent: ReplicaOptions["readComponent"] = (id) => {
+      reads += 1;
+      if (reads === 1) {
+        return new Promise<Entity | null>((resolve) => {
+          releaseFirstRead = resolve;
+        });
+      }
+      return Promise.resolve(store.get(id) ?? null);
+    };
+    const cold = createReplica({ residencyTtlMs: 1_000, readComponent });
+    const initial = docPut(map({ a: leaf("a", "u_a", 10) }));
+    ingest(store, initial, 1);
+    ingest(resident, initial, 1);
+    ingest(cold, initial, 1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const from = { resident: resident.revision, cold: cold.revision };
+
+    const pendingRead = cold.read("doc_1", ["document/body"]);
+    const merge = mergeBody({ b: leaf("b", "u_b", 40) });
+    ingest(store, merge, 2);
+    ingest(resident, merge, 2);
+    ingest(cold, merge, 2);
+
+    releaseFirstRead(null);
+    await expect(pendingRead).rejects.toBeInstanceOf(MissingComponentError);
+
+    expect(bodyOf(cold)).toBeUndefined();
+    expect(cold.isComponentResident("doc_1", "document/body")).toBe(false);
+    expect(cold.components("document/body")).toEqual(["doc_1"]);
+    expect(cold.get("doc_1")?.updated_hlc).toBe(makeHlc(40));
+
+    await loadBody(cold);
+    expect(bodyOf(cold)).toEqual(map({ a: leaf("a", "u_a", 10), b: leaf("b", "u_b", 40) }));
+    expectTwinsAgree(resident, cold, from);
+  });
+
+  it("does not apply an optimistic write over an absent value, so the mirror guard is not fooled", async () => {
+    const twins = await openTwins(
+      docPut(map({ a: leaf("a", "u_a", 10), b: leaf("b", "u_b", 10) })),
+    );
+    const from = { resident: twins.resident.revision, cold: twins.cold.revision };
+    const local = mergeBody({ c: leaf("c", "u_c", 40) }, 40, 0, "a_local", "u_local");
+
+    twins.cold.optimistic(local);
+
+    expect(twins.cold.get("doc_1")?.updated_hlc).toBe(makeHlc(40));
+    expect(twins.cold.isComponentResident("doc_1", "document/body")).toBe(false);
+    expect(twins.cold.get("doc_1")?.data.fields.body).toBeUndefined();
+    const storeRow = twins.store.get("doc_1");
+    expect(storeRow).toBeDefined();
+    expect(twins.cold.fullyResident(storeRow!)).toBe(false);
+    expect(twins.cold.changesSince(from.cold)[0]).toMatchObject({
+      kind: "content",
+      components: ["document/body"],
+    });
+
+    ingest(twins.store, local, 2);
+    ingest(twins.resident, local, 2);
+    ingest(twins.cold, local, 2);
+    expect(twins.cold.isComponentResident("doc_1", "document/body")).toBe(false);
+
+    await loadBody(twins.cold);
+    expect(twins.cold.get("doc_1")?.data.fields.body).toEqual(
+      map({
+        a: leaf("a", "u_a", 10),
+        b: leaf("b", "u_b", 10),
+        c: leaf("c", "u_c", 40),
+      }),
+    );
+    expectTwinsAgree(twins.resident, twins.cold, from);
+  });
+});

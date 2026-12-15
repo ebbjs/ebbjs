@@ -147,6 +147,12 @@ export interface ReplicaOptions {
    * returned row carries the component's value and the row metadata; the
    * replica adopts the row, keeping any value it already holds for itself.
    * Without it a read stays a miss.
+   *
+   * The read must answer at least as current as every Action the replica has
+   * ingested: an Update for a component the row carries but whose value is
+   * not resident advances the row's facts now and leaves the value to the next
+   * materializing read (the store applies components before publishing the
+   * Action, ADR 0008 decision 4).
    */
   readonly readComponent?: (id: string, component: string) => Promise<Entity | null>;
   /**
