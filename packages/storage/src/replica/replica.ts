@@ -21,6 +21,7 @@ import type { ReplicaRecord } from "../types/replica-store";
 
 import { changeDeltaOf } from "./change-delta";
 import { contentChanged } from "./content-changed";
+import { MissingComponentError } from "./missing-component-error";
 import { createResidency, type Release, type ResidencyKey } from "./residency";
 import {
   carriedAfterWrite,
@@ -1141,9 +1142,28 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     return row === null ? [] : componentsOf(row);
   };
 
+  /**
+   * The selected components the row carries but holds no value for. A selected
+   * component the row does not carry is not missing: it has no value to supply.
+   */
+  const carriedButAbsent = (id: string, components: readonly string[]): readonly string[] => {
+    const carried = index.get(id)?.components ?? [];
+    return [...new Set(components)].filter(
+      (component) => carried.includes(component) && !isComponentResident(id, component),
+    );
+  };
+
+  const throwIfMissing = (id: string, components: readonly string[]): void => {
+    const missing = carriedButAbsent(id, components);
+    if (missing.length > 0) throw new MissingComponentError(id, missing);
+  };
+
   const read = async (id: string, components: readonly string[]): Promise<Entity | null> => {
     await Promise.all(components.map((component) => materialize(id, component)));
-    return get(id) ?? null;
+    const row = get(id) ?? null;
+    if (row === null) return null;
+    throwIfMissing(id, components);
+    return row;
   };
 
   /**
@@ -1165,6 +1185,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     }
     try {
       await Promise.all(holds.map(({ component }) => materialize(id, component)));
+      throwIfMissing(id, components);
     } catch (thrown) {
       for (const { component, release } of holds) {
         release();

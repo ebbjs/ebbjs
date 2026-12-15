@@ -7,7 +7,8 @@ import { describe, expect, it } from "vitest";
  *
  *   @ebbjs/storage/memory     — createMemoryAdapter
  *   @ebbjs/storage/indexeddb  — createIndexedDBAdapter, IndexedDBAdapterOptions
- *   @ebbjs/storage/replica    — createReplica, createResidency, contentChanged
+ *   @ebbjs/storage/replica    — createReplica, createResidency, contentChanged,
+ *                                MissingComponentError
  *   @ebbjs/storage/types      — ActionLog, DirtyTracker, EntityStore, CursorStore, StorageAdapter, OutboxStore
  */
 
@@ -34,6 +35,7 @@ describe("@ebbjs/storage subpaths", () => {
     expect(Object.keys(mod).sort()).toEqual([
       "DEFAULT_JOURNAL_CAPACITY",
       "DEFAULT_RESIDENCY_TTL_MS",
+      "MissingComponentError",
       "REPLICA_RECORD_FORMAT",
       "applyUpdate",
       "contentChanged",
