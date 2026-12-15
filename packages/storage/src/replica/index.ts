@@ -2,6 +2,7 @@ export { entityFromMeta } from "../internal/component-store";
 export { applyUpdate, foldEntityAction } from "../internal/materialize";
 export { REPLICA_RECORD_FORMAT } from "../internal/replica-record";
 export { contentChanged } from "./content-changed";
+export { MissingComponentError } from "./missing-component-error";
 export { createResidency, DEFAULT_RESIDENCY_TTL_MS, residencyTtlOf, unrefTimer } from "./residency";
 export type {
   ComponentResidencyStats,

@@ -322,7 +322,9 @@ export interface Replica {
    * is not re-read, and a concurrent read of the same component shares the
    * in-flight one. Reading never releases another component: there is no cap.
    * Resolves to the composed row, or `null` when the row is not resident and
-   * every read misses.
+   * every read misses. Rejects with `MissingComponentError` when the row
+   * exists and carries a requested component no load could supply; a component
+   * the row does not carry has no value to supply and is not an error.
    */
   read(id: string, components: readonly string[]): Promise<Entity | null>;
   /**
@@ -333,6 +335,9 @@ export interface Replica {
    * that elapses. A non-removable leaf or `ebb/*` value never enters grace,
    * and a component the row does not carry is not held. Holds are shared: two
    * callers on one value share one read and one residency entry.
+   *
+   * Rejects with `MissingComponentError`, releasing the holds it took, when the
+   * row exists and carries a held component no load could supply.
    *
    * A long-lived reader (a subscription) holds a value for its lifetime; a
    * one-shot read takes a hold for the duration of the read instead (see

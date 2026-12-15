@@ -60,7 +60,7 @@ import type { ComponentMigrations } from "./migrations";
 import type { SubscriptionRegistry } from "./subscriptions";
 import { selectionFieldKeys, type Selection } from "./selection";
 import { recordResultRows } from "./traversal-counter";
-import { entityFromMeta } from "@ebbjs/storage/replica";
+import { entityFromMeta, MissingComponentError } from "@ebbjs/storage/replica";
 import {
   type AdjacencyReader,
   forwardMany,
@@ -865,6 +865,25 @@ export function createEntityNamespace<
   };
 
   /**
+   * Throw when a component the row carries is missing from its fields. A
+   * selected component the row does not carry is legitimately absent; one it
+   * carries that no load could install is a short read (#974).
+   */
+  const assertCarriedSupplied = (
+    row: Entity,
+    wanted: readonly string[],
+    carried: readonly string[],
+  ): Entity => {
+    const carriedSet = new Set(carried);
+    const missing = [...new Set(wanted)].filter(
+      (component) =>
+        carriedSet.has(component) && row.data.fields[componentField(component)] === undefined,
+    );
+    if (missing.length > 0) throw new MissingComponentError(row.id, missing);
+    return row;
+  };
+
+  /**
    * Read one stored row from its envelope and the components asked for. Used by
    * the dual read path when a row is only in the durable store (a direct
    * adapter-backed namespace, or a row not yet mirrored into the replica).
@@ -881,7 +900,7 @@ export function createEntityNamespace<
       const value = await storage.entities.readComponent(id, component);
       if (value !== undefined) fields[componentField(component)] = value;
     }
-    return entityFromMeta(meta, fields);
+    return assertCarriedSupplied(entityFromMeta(meta, fields), wanted, carried);
   };
 
   /**
@@ -889,9 +908,10 @@ export function createEntityNamespace<
    * components held; without one the read returns every component the stored
    * row carries and holds every one that is not resident.
    *
-   * The carried-set and hold half is transitional: it moves onto the replica
-   * with #1038, which collapses the two read models (`rowMeta` /
-   * `componentsOf` plus the replica index stay separate here only until then).
+   * The carried-set, hold and short-read guard half is transitional: it moves
+   * onto the replica with #1038, which collapses the two read models
+   * (`rowMeta` / `componentsOf` plus the replica index stay separate here only
+   * until then).
    */
   const getRow = async (
     id: string,
@@ -925,7 +945,13 @@ export function createEntityNamespace<
       const release = await replica.replica.hold(id, carried);
       try {
         const row = replica.replica.get(id);
-        if (row !== undefined) return buildRow(row, fields, components);
+        if (row !== undefined) {
+          return buildRow(
+            assertCarriedSupplied(row, components ?? carried, carried),
+            fields,
+            components,
+          );
+        }
         return buildRow(await readStoredRow(id, meta, carried, components), fields, components);
       } finally {
         release();
@@ -953,7 +979,8 @@ export function createEntityNamespace<
     );
     const release = await replica.replica.hold(id, missing);
     try {
-      return buildRow(replica.replica.get(id) ?? mirrored, fields, components);
+      const row = replica.replica.get(id) ?? mirrored;
+      return buildRow(assertCarriedSupplied(row, wanted, carried), fields, components);
     } finally {
       release();
     }

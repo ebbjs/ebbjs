@@ -13,6 +13,7 @@ import {
 
 import { REPLICA_RECORD_FORMAT } from "../internal/replica-record";
 import type { ReplicaRecord } from "../types/replica-store";
+import { MissingComponentError } from "./missing-component-error";
 import { createReplica } from "./replica";
 import { entryOf } from "./row-index";
 import type { ChangeDelta, Replica, ReplicaOptions } from "./types";
@@ -4343,5 +4344,94 @@ describe("replica: the row index owns the query lookups (#971)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("replica: a read returns every selected component or fails (#974)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const body = (): FieldValue => map({ text: leaf("a long body", "u_body", 10) });
+
+  /** A row that carries a removable `doc/body` whose value left memory after grace. */
+  const rowWithBodyGone = async (
+    readComponent: ReplicaOptions["readComponent"],
+  ): Promise<Replica> => {
+    const replica = createReplica({ residencyTtlMs: 1_000, readComponent });
+    ingest(
+      replica,
+      put({
+        actionId: "a_1",
+        updateId: "u_1",
+        entityId: "doc_1",
+        model: "doc",
+        ms: 10,
+        fields: { title: leaf("Title", "u_title", 10), body: body() },
+      }),
+      1,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(replica.isComponentResident("doc_1", "doc/body")).toBe(false);
+    return replica;
+  };
+
+  it("resolves null for a row that does not exist", async () => {
+    const replica = createReplica({ readComponent: async () => null });
+
+    expect(await replica.read("missing_1", ["doc/body"])).toBeNull();
+  });
+
+  it("rejects naming the id and the carried component the store cannot supply", async () => {
+    const replica = await rowWithBodyGone(async () => null);
+
+    const failure = await replica.read("doc_1", ["doc/title", "doc/body"]).catch((e) => e);
+
+    expect(failure).toBeInstanceOf(MissingComponentError);
+    expect(failure).toMatchObject({
+      name: "MissingComponentError",
+      entityId: "doc_1",
+      components: ["doc/body"],
+    });
+    expect(failure.message).toContain("doc_1");
+    expect(failure.message).toContain("doc/body");
+    expect(failure.message).not.toContain("doc/title");
+  });
+
+  it("returns the full row when every carried selected component arrives", async () => {
+    const replica = await rowWithBodyGone(async () =>
+      entity({
+        id: "doc_1",
+        model: "doc",
+        data: { fields: { body: body() } },
+        last_gsn: 1,
+      }),
+    );
+
+    const row = await replica.read("doc_1", ["doc/title", "doc/body"]);
+
+    expect(row?.data.fields).toEqual({ title: leaf("Title", "u_title", 10), body: body() });
+  });
+
+  it("resolves without a selected component the row does not carry", async () => {
+    const replica = await rowWithBodyGone(async () => null);
+
+    const row = await replica.read("doc_1", ["doc/title", "doc/appendix"]);
+
+    expect(row?.data.fields).toEqual({ title: leaf("Title", "u_title", 10) });
+  });
+
+  it("rejects a hold the same way and leaves no hold behind", async () => {
+    const replica = await rowWithBodyGone(async () => null);
+
+    const failure = await replica.hold("doc_1", ["doc/title", "doc/body"]).catch((e) => e);
+
+    expect(failure).toBeInstanceOf(MissingComponentError);
+    expect(failure).toMatchObject({ entityId: "doc_1", components: ["doc/body"] });
+    expect(replica.stats().residency.held).toBe(0);
   });
 });

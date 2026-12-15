@@ -8,7 +8,7 @@
  * read projects and what stays in memory.
  */
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   decodeSync,
   makeHlc,
@@ -34,6 +34,7 @@ import {
 } from "@ebbjs/schema";
 import { defineRelationship, type RelationshipDef } from "@ebbjs/schema";
 import { defineSchema, type Schema } from "@ebbjs/schema";
+import { MissingComponentError } from "../../index";
 import { createClient } from "../client";
 import type { SyncClientOptions } from "../types";
 import {
@@ -759,5 +760,139 @@ describe("a source joining a row the replica does not hold", () => {
     expect(client.replica.changesSince(revision)).toEqual([]);
 
     unsubscribe();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A short read fails loudly (#974)
+// ---------------------------------------------------------------------------
+
+describe("a read that cannot supply a carried component fails loudly (#974)", () => {
+  const note = defineModel("note", {
+    title: e.string(),
+    body: defineComponent("note/body", e.map(e.string())),
+  });
+  const noteSchema = defineSchema({ models: { note }, version: 1 });
+  const bodyComponentName = "note/body";
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** One monotonic gsn for every applied action, so the action log never rewinds. */
+  let gsn = 0;
+
+  /**
+   * A row the replica carries whose removable body left memory after grace and
+   * that the store cannot supply. The store's index still names the component
+   * as carried, so the row exists and the read is short.
+   */
+  const withUnsuppliedBody = async () => {
+    const { client, storage, written } = harness(noteSchema, { residencyTtlMs: 10 });
+    gsn += 1;
+    const before = written.length;
+    await client.actions.run(({ note: notes }) => {
+      notes.create({ title: "One", body: { text: "hello" } }, { groups: ["g_1"] });
+    });
+    const created = written.slice(before);
+    for (const action of created) await callApplyAction(client, { ...action, gsn });
+    const noteId = created[0]!.updates.find((update) => updateModel(update) === "note")!.subject_id;
+
+    client.replica.evict([noteId]);
+    await client.note.get(noteId);
+    await waitFor(() => !client.replica.isComponentResident(noteId, bodyComponentName));
+    expect(client.replica.get(noteId)).toBeDefined();
+
+    const stored = storage.entities.readComponent.bind(storage.entities);
+    vi.spyOn(storage.entities, "readComponent").mockImplementation(async (id, component) =>
+      id === noteId && component === bodyComponentName ? undefined : stored(id, component),
+    );
+    return { client, noteId };
+  };
+
+  // `SelectedEntityRow` over a map-shaped field exceeds TS's instantiation
+  // depth; these reads are runtime assertions.
+  const getSelected = (
+    client: ReturnType<typeof harness<typeof noteSchema>>["client"],
+    id: string,
+    select: Record<string, true>,
+  ): Promise<Record<string, unknown> | null> =>
+    (
+      client.note.get as unknown as (
+        id: string,
+        options: unknown,
+      ) => Promise<Record<string, unknown> | null>
+    )(id, { select });
+
+  it("whole-row get rejects naming the id and the missing components", async () => {
+    const { client, noteId } = await withUnsuppliedBody();
+
+    const failure = await client.note.get(noteId).catch((thrown: unknown) => thrown);
+
+    expect(failure).toBeInstanceOf(MissingComponentError);
+    expect(failure).toMatchObject({
+      name: "MissingComponentError",
+      entityId: noteId,
+      components: [bodyComponentName],
+    });
+  });
+
+  it("a selection of the missing component rejects instead of omitting it", async () => {
+    const { client, noteId } = await withUnsuppliedBody();
+
+    const failure = await getSelected(client, noteId, { body: true }).catch(
+      (thrown: unknown) => thrown,
+    );
+
+    expect(failure).toBeInstanceOf(MissingComponentError);
+    expect(failure).toMatchObject({ entityId: noteId, components: [bodyComponentName] });
+  });
+
+  it("a selection the store can supply ignores an unsupplied unselected component", async () => {
+    const { client, noteId } = await withUnsuppliedBody();
+    client.replica.evict([noteId]);
+
+    const row = await getSelected(client, noteId, { title: true });
+
+    expect(row).toMatchObject({ id: noteId, title: "One" });
+  });
+
+  it("a query projection rejects instead of projecting a partial row", async () => {
+    const { client, noteId } = await withUnsuppliedBody();
+
+    let failure: unknown;
+    try {
+      await client.note.query();
+    } catch (thrown) {
+      failure = thrown;
+    }
+
+    expect(failure).toBeInstanceOf(MissingComponentError);
+    expect(failure).toMatchObject({ entityId: noteId, components: [bodyComponentName] });
+  });
+
+  it("a retained result reports the failure rather than serving a short row", async () => {
+    const { client } = await withUnsuppliedBody();
+
+    const store = client.note.query().result();
+    const detach = store.subscribe(() => {});
+    await waitFor(() => store.getSnapshot().status === "failed");
+
+    expect(store.getSnapshot().error).toBeInstanceOf(MissingComponentError);
+    expect(store.getSnapshot().data).toBeUndefined();
+    detach();
+  });
+
+  it("a row the replica does not hold rejects through the store read too", async () => {
+    const { client, noteId } = await withUnsuppliedBody();
+    // Hydration is memoized, so evicting the row leaves it out of the replica
+    // and the read falls back to the store's component index.
+    client.replica.evict([noteId]);
+    expect(client.replica.get(noteId)).toBeUndefined();
+
+    const failure = await client.note.get(noteId).catch((thrown: unknown) => thrown);
+
+    expect(failure).toBeInstanceOf(MissingComponentError);
+    expect(failure).toMatchObject({ entityId: noteId, components: [bodyComponentName] });
   });
 });

@@ -172,6 +172,7 @@ export {
 export type { EntityDiff, ManyPointerValue } from "@ebbjs/write";
 export { isUnset, unset, type Unset } from "@ebbjs/core";
 export type { ReplicaStats } from "@ebbjs/storage/replica";
+export { MissingComponentError } from "@ebbjs/storage/replica";
 
 export {
   type PlanExecutor,
