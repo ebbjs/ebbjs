@@ -1,16 +1,16 @@
 export { applyUpdate, foldEntityAction } from "../internal/materialize";
 export { REPLICA_RECORD_FORMAT } from "../internal/replica-record";
 export { contentChanged } from "./content-changed";
-export { createLeaseTable, DEFAULT_RESIDENCY_TTL_MS, residencyTtlOf, unrefTimer } from "./leases";
+export { createResidency, DEFAULT_RESIDENCY_TTL_MS, residencyTtlOf, unrefTimer } from "./residency";
 export type {
-  ComponentLeaseStats,
-  LeaseKey,
-  LeaseStats,
-  LeaseTable,
-  LeaseTableOptions,
-  LeaseTimers,
+  ComponentResidencyStats,
+  Residency,
+  ResidencyKey,
+  ResidencyOptions,
+  ResidencyStats,
+  ResidencyTimers,
   Release,
-} from "./leases";
+} from "./residency";
 export { DEFAULT_JOURNAL_CAPACITY, createReplica } from "./replica";
 export type { MembershipRow, RowEntry } from "./row-index";
 export { jsonBytes, utf8Bytes } from "./size";

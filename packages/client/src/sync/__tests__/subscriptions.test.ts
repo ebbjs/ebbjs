@@ -341,39 +341,39 @@ describe("subscription registry: entries", () => {
     expect(entry.refs).toBe(1);
     // The peer's claims survive: releasing one handle twice is not a release
     // of the other's.
-    expect(replica.stats().leases.leased).toBe(2);
+    expect(replica.stats().residency.held).toBe(2);
     writeTitle(replica, "Renamed", 2);
     expect(seen).toEqual([replica.revision]);
 
     second.release();
     expect(subscriptions.stats().live).toBe(0);
-    expect(replica.stats().leases.leased).toBe(0);
+    expect(replica.stats().residency.held).toBe(0);
   });
 
-  it("releases an entry's leases on unsubscribe and starts the inactive TTL", async () => {
+  it("releases an entry's holds on unsubscribe", async () => {
     const { replica, subscriptions } = harness({ residencyTtlMs: 20 });
     await replica.read("doc_1", [LAZY]);
     const row = subscriptions.open({ kind: "row", row: "doc_1" });
     await flushTasks();
-    expect(replica.stats().leases).toMatchObject({
-      leased: 2,
-      inactive: 0,
-      byComponent: { [LAZY]: { leased: 1 } },
+    expect(replica.stats().residency).toMatchObject({
+      held: 2,
+      inGrace: 0,
+      byComponent: { [LAZY]: { held: 1 } },
     });
 
     row.release();
 
     expect(row.state).toBe("terminal");
     expect(subscriptions.stats().live).toBe(0);
-    expect(replica.stats().leases).toMatchObject({
-      leased: 0,
-      inactive: 2,
-      timers: 2,
-      byComponent: { [LAZY]: { leased: 0, inactive: 1 } },
+    // Both components are non-removable leaves, so releasing the holds
+    // discards their residency keys rather than starting grace.
+    expect(replica.stats().residency).toMatchObject({
+      held: 0,
+      inGrace: 0,
+      resident: 0,
+      timers: 0,
+      byComponent: {},
     });
-    // The row is the log's own, so the released claim expires into nothing:
-    // the value was never the claim's to release.
-    await waitFor(() => replica.stats().leases.resident === 0);
     expect(replica.isComponentResident("doc_1", LAZY)).toBe(true);
   });
 
@@ -389,14 +389,15 @@ describe("subscription registry: entries", () => {
     await flushTasks();
 
     // Two subscriptions, one residency entry for the shared value.
-    expect(replica.stats().leases.leased).toBe(2);
-    expect(replica.stats().leases.byComponent[LAZY]).toMatchObject({ leased: 1, inactive: 0 });
+    expect(replica.stats().residency.held).toBe(2);
+    expect(replica.stats().residency.byComponent[LAZY]).toMatchObject({ held: 1, inGrace: 0 });
 
     query.release();
-    expect(replica.stats().leases.byComponent[LAZY]).toMatchObject({ leased: 1, inactive: 0 });
+    expect(replica.stats().residency.byComponent[LAZY]).toMatchObject({ held: 1, inGrace: 0 });
 
     row.release();
-    expect(replica.stats().leases.byComponent[LAZY]).toMatchObject({ leased: 0, inactive: 1 });
+    expect(replica.stats().residency.byComponent[LAZY]).toBeUndefined();
+    expect(replica.isComponentResident("doc_1", LAZY)).toBe(true);
   });
 
   it("releases a claim that resolves after the entry has ended", async () => {
@@ -414,8 +415,8 @@ describe("subscription registry: entries", () => {
 
     expect(query.state).toBe("terminal");
     expect(subscriptions.stats().live).toBe(0);
-    expect(replica.stats().leases.leased).toBe(0);
-    await waitFor(() => replica.stats().leases.resident === 0);
+    expect(replica.stats().residency.held).toBe(0);
+    await waitFor(() => replica.stats().residency.resident === 0);
   });
 });
 
@@ -436,13 +437,13 @@ describe("subscription registry: inactive query results (#941)", () => {
     });
     query.depend([{ id: "doc_1", components: [LAZY] }]);
     await flushTasks();
-    expect(replica.stats().leases).toMatchObject({ leased: 1, inactive: 0 });
+    expect(replica.stats().residency).toMatchObject({ held: 1, inGrace: 0 });
 
     query.release();
 
     // The result still owns the claim, so a remount cannot lose the value.
     expect(subscriptions.stats()).toMatchObject({ live: 0, inactive: 1 });
-    expect(replica.stats().leases).toMatchObject({ leased: 1, inactive: 0 });
+    expect(replica.stats().residency).toMatchObject({ held: 1, inGrace: 0 });
 
     // A remount inside the TTL takes the entry back, with its claims intact.
     const remount = subscriptions.open({
@@ -453,13 +454,13 @@ describe("subscription registry: inactive query results (#941)", () => {
     expect(remount.state).toBe("live");
     expect(remount.refs).toBe(1);
     expect(subscriptions.entries()).toHaveLength(1);
-    expect(replica.stats().leases).toMatchObject({ leased: 1, inactive: 0 });
+    expect(replica.stats().residency).toMatchObject({ held: 1, inGrace: 0 });
 
     // The TTL ends the result; only then do its claims go inactive.
     remount.release();
     await waitFor(() => subscriptions.peek("query", "rows:document") === undefined);
     expect(subscriptions.stats()).toMatchObject({ live: 0, inactive: 0 });
-    expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 1 });
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
   });
 
   it("defaults the inactive lifetime to the one residency TTL", () => {
@@ -533,18 +534,18 @@ describe("subscription registry: inactive query results (#941)", () => {
       });
       query.depend([{ id: "doc_1", components: [LAZY] }]);
       await vi.advanceTimersByTimeAsync(0);
-      expect(replica.stats().leases).toMatchObject({ leased: 1, inactive: 0 });
+      expect(replica.stats().residency).toMatchObject({ held: 1, inGrace: 0 });
 
       query.release();
       expect(subscriptions.stats()).toMatchObject({ live: 0, inactive: 1 });
       // The result still owns the claim while inactive, so the value cannot
       // leave the replica behind it.
-      expect(replica.stats().leases).toMatchObject({ leased: 1, inactive: 0 });
+      expect(replica.stats().residency).toMatchObject({ held: 1, inGrace: 0 });
 
       // No timer was armed, so no amount of time ends it.
       await vi.advanceTimersByTimeAsync(DEFAULT_RESIDENCY_TTL_MS * 10);
       expect(subscriptions.peek("query", "rows:document")).toBeDefined();
-      expect(replica.stats().leases.leased).toBe(1);
+      expect(replica.stats().residency.held).toBe(1);
 
       // Still claimable: a remount takes the same entry, and its claims, back.
       const remount = subscriptions.open({
@@ -559,7 +560,7 @@ describe("subscription registry: inactive query results (#941)", () => {
       subscriptions.close();
       expect(remount.state).toBe("terminal");
       expect(subscriptions.peek("query", "rows:document")).toBeUndefined();
-      expect(replica.stats().leases.leased).toBe(0);
+      expect(replica.stats().residency.held).toBe(0);
     } finally {
       vi.useRealTimers();
     }
@@ -841,13 +842,13 @@ describe("subscription registry: consumer-supplied index keys (#1007)", () => {
     const held = subscriptions.open({ kind: "query", key: "held", reads: ["document/title"] });
     held.depend([{ id: "doc_1", components: [LAZY] }]);
     await flushTasks();
-    const leases = replica.stats().leases;
+    const residency = replica.stats().residency;
     const result = { rows: ["doc_1"] };
     held.publish(result);
     const reflected = held.reflected;
     const seen: string[] = [];
     held.onChange(() => seen.push("held"));
-    const acquire = vi.spyOn(replica, "acquire");
+    const acquire = vi.spyOn(replica, "hold");
 
     held.depend(held.dependencies, [{ index: "membership", key: "doc_1" }]);
     await flushTasks();
@@ -856,7 +857,7 @@ describe("subscription registry: consumer-supplied index keys (#1007)", () => {
     // the entry's lease bookkeeping is what it was: a key-only call is a
     // re-index, never a re-lease.
     expect(acquire).not.toHaveBeenCalled();
-    expect(replica.stats().leases).toEqual(leases);
+    expect(replica.stats().residency).toEqual(residency);
     expect(held.dependencies).toEqual([{ id: "doc_1", components: [LAZY] }]);
     acquire.mockRestore();
 
@@ -874,7 +875,7 @@ describe("subscription registry: consumer-supplied index keys (#1007)", () => {
     expect(seen).toEqual(["held"]);
     expect(held.result).toBe(result);
     expect(held.dependencies).toEqual([{ id: "doc_1", components: [LAZY] }]);
-    expect(replica.stats().leases).toEqual(leases);
+    expect(replica.stats().residency).toEqual(residency);
   });
 
   it("keeps an in-flight acquire when only the key set moves", async () => {
@@ -903,14 +904,14 @@ describe("subscription registry: consumer-supplied index keys (#1007)", () => {
     unblock();
     await flushTasks();
 
-    expect(replica.stats().leases).toMatchObject({ leased: 1 });
+    expect(replica.stats().residency).toMatchObject({ held: 1 });
     expect(held.dependencies).toEqual([{ id: "doc_1", components: [LAZY] }]);
 
     // The key did move: the membership row filing doc_1 reaches the entry
     // through the index while it keeps the claim the acquire took.
     file(replica, "eg_1", "doc_1", "grp_1", 2);
     expect(seen).toEqual(["held"]);
-    expect(replica.stats().leases).toMatchObject({ leased: 1 });
+    expect(replica.stats().residency).toMatchObject({ held: 1 });
     held.release();
   });
 
@@ -974,11 +975,11 @@ describe("subscription registry: consumer-supplied index keys (#1007)", () => {
     expect(seen).toEqual(["row", "row"]);
 
     // A claims-only `depend` still re-leases the row's components.
-    const acquire = vi.spyOn(replica, "acquire");
+    const acquire = vi.spyOn(replica, "hold");
     row.depend([{ id: "doc_1", components: ["document/title"] }]);
     await flushTasks();
     expect(acquire).toHaveBeenCalledTimes(1);
-    expect(replica.stats().leases).toMatchObject({ leased: 1, inactive: 1 });
+    expect(replica.stats().residency).toMatchObject({ held: 1, inGrace: 0 });
     acquire.mockRestore();
 
     // And the row's own membership key is still what dispatch matches on.
@@ -1164,20 +1165,25 @@ describe("subscription registry at the client seam", () => {
     expect(row?.body).toBe("300 KB");
     // The row is fully resident, so the read installed nothing and claimed
     // nothing: there was no value for a lease to keep.
-    expect(client.replicaStats.leases).toMatchObject({ leased: 0, inactive: 0 });
+    expect(client.replicaStats.residency).toMatchObject({ held: 0, inGrace: 0 });
 
     const off = row!.subscribe(() => {});
     await flushTasks();
 
     // The live row subscription owns the body, so nothing can take it away.
-    expect(client.replicaStats.leases).toMatchObject({
-      leased: 2,
-      inactive: 0,
-      byComponent: { "note/body": { leased: 1, inactive: 0 } },
+    expect(client.replicaStats.residency).toMatchObject({
+      held: 2,
+      inGrace: 0,
+      byComponent: { "note/body": { held: 1, inGrace: 0 } },
     });
 
     off();
-    expect(client.replicaStats.leases).toMatchObject({ leased: 0, inactive: 2 });
+    // Both components are leaves, so the release leaves no residency keys.
+    expect(client.replicaStats.residency).toMatchObject({
+      held: 0,
+      inGrace: 0,
+      resident: 0,
+    });
   });
 
   it("uses one residency TTL for a query result and the claims it owns", async () => {
@@ -1476,7 +1482,7 @@ describe("subscription registry: the lease watchdog (#944)", () => {
     });
     const live = subscriptions.open({ kind: "row", row: "doc_1" });
     subscriptions.open({ kind: "query", key: "rows:document", reads: ["document/*"] });
-    expect(replica.stats().leases.leased).toBeGreaterThan(0);
+    expect(replica.stats().residency.held).toBeGreaterThan(0);
 
     expect(() => subscriptions.close()).toThrow("sink failed");
 
@@ -1487,7 +1493,7 @@ describe("subscription registry: the lease watchdog (#944)", () => {
     // What survives is the released values' own residency grace period, not a
     // subscription's claim.
     await vi.advanceTimersByTimeAsync(DEFAULT_RESIDENCY_TTL_MS);
-    expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 0 });
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 0 });
 
     // Closed, so a second teardown neither reports nor throws again.
     expect(() => subscriptions.close()).not.toThrow();

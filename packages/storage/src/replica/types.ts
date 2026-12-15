@@ -1,6 +1,6 @@
 import type { Action, Entity, Update } from "@ebbjs/core";
 
-import type { LeaseStats, LeaseTimers, Release } from "./leases";
+import type { ResidencyStats, ResidencyTimers, Release } from "./residency";
 import type { MembershipRow } from "./row-index";
 import type { MembershipLink } from "../types/entity-store";
 import type { ReplicaRecord } from "../types/replica-store";
@@ -150,10 +150,11 @@ export interface ReplicaOptions {
    */
   readonly readComponent?: (id: string, component: string) => Promise<Entity | null>;
   /**
-   * How long a component's value stays resident after its last lease is
-   * released. Defaults to {@link DEFAULT_RESIDENCY_TTL_MS}. A non-positive or
-   * non-finite value disables expiry, so a released value stays resident until
-   * a later read claims it. A leased value is never released by the TTL.
+   * How long a removable component's value stays resident after its last hold
+   * is released. Defaults to {@link DEFAULT_RESIDENCY_TTL_MS}. A non-positive
+   * or non-finite value disables expiry, so an unheld removable value stays
+   * resident until a later read holds it. A held value is never released by
+   * the TTL.
    */
   readonly residencyTtlMs?: number;
   /**
@@ -172,9 +173,9 @@ export interface ReplicaOptions {
    * for a global. The client passes its `Platform.timers` (#984) so one host
    * answer covers every timer the client and its replica arm.
    */
-  readonly timers?: LeaseTimers;
+  readonly timers?: ResidencyTimers;
   /**
-   * Millisecond clock for a value's inactive age. Defaults to `Date.now`. Read
+   * Millisecond clock for a value's grace age. Defaults to `Date.now`. Read
    * per call rather than captured, so a clock installed after the replica was
    * built is still the one an expiry is measured against.
    */
@@ -188,15 +189,15 @@ export interface ReplicaStats {
   /** Materialized row count per model. */
   readonly byModel: Readonly<Record<string, number>>;
   /**
-   * Lease counts: which `(entity, component)` values are leased, which are
+   * Residency counts: which `(entity, component)` values are held, which are
    * waiting out their grace period, and the age of the longest wait — overall
    * and per component name.
    */
-  readonly leases: LeaseStats;
+  readonly residency: ResidencyStats;
   /** Components carried by resident rows. */
   readonly components: number;
   readonly revision: Revision;
-  /** Append cursor of the last durable position folded into the base. */
+  /** Append cursor of the last durable position applied to the base. */
   readonly position: number;
   /** Retained journal entries. */
   readonly changes: number;
@@ -232,9 +233,9 @@ export interface ReplicaStats {
  *   A server-confirmed Update buffered behind a cold read is not counted: it
  *   belongs to the base's next settle, not to the overlay.
  *
- * Residency bookkeeping (the lease table, the store-row set, reads in flight)
- * is not a category: it holds no row or value, and its size tracks the number
- * of claims rather than the data.
+ * Residency bookkeeping (the residency module, reads in flight) is not a
+ * category: it holds no row or value, and its size tracks the number of holds
+ * rather than the data.
  */
 export interface ReplicaBytes {
   readonly rows: number;
@@ -272,7 +273,7 @@ export interface MembershipQuery {
 
 /**
  * The materialized read path. Writes are synchronous and single-writer: the
- * caller serializes them and folds durable updates in ascending log position.
+ * caller serializes them and applies durable updates in ascending log position.
  * Reads return the replica's own row objects (shared, not cloned), tombstones
  * included; callers must treat them as immutable.
  *
@@ -294,9 +295,9 @@ export interface Replica {
   get(id: string): Entity | undefined;
   /**
    * The durable base row for `id`, without this client's optimistic overlay
-   * writes. A reader judging "has this row already folded a later Action than
+   * writes. A reader judging "has this row already applied a later Action than
    * the one I am delivering" must read the base: an overlay `put` composes
-   * with gsn 0, which would hide the row's folded position.
+   * with gsn 0, which would hide the row's applied position.
    */
   base(id: string): Entity | undefined;
   /**
@@ -314,31 +315,30 @@ export interface Replica {
   fullyResident(row: Entity): boolean;
   /**
    * Read one row for projection: install the named components the replica does
-   * not hold, claiming each for the duration of the read and releasing it
-   * before returning. A released value stays resident for one residency grace
-   * period, so a remount inside it reads nothing, and a leased value is never
-   * released at all. Idempotent and shared: a resident component is not
-   * re-read, and a concurrent read of the same component shares the in-flight
-   * one. Reading never releases another component: there is no cap. Resolves
-   * to the composed row, or `null` when the row is not resident and every read
-   * misses.
+   * not hold, holding each for the duration of the read and releasing it
+   * before returning. A released removable value stays resident for one
+   * residency grace period, so a remount inside it reads nothing, and a held
+   * value is never released at all. Idempotent and shared: a resident component
+   * is not re-read, and a concurrent read of the same component shares the
+   * in-flight one. Reading never releases another component: there is no cap.
+   * Resolves to the composed row, or `null` when the row is not resident and
+   * every read misses.
    */
   read(id: string, components: readonly string[]): Promise<Entity | null>;
   /**
-   * Claim the values of `components` on row `id` for as long as the caller needs
+   * Hold the values of `components` on row `id` for as long as the caller needs
    * them, installing any the replica does not hold. The returned release is
-   * idempotent; releasing the last claim makes the value inactive for one
-   * residency grace period, so it stays warm for a remount and leaves when that
-   * elapses. A value the replica folded itself needs no claim — nothing can
-   * take it away — and a component the row does not carry is not claimed.
-   * Claims are shared: two callers on one value share one read and one
-   * residency entry.
+   * idempotent; releasing the last hold moves a removable value into grace for
+   * one residency grace period, so it stays warm for a remount and leaves when
+   * that elapses. A non-removable leaf or `ebb/*` value never enters grace,
+   * and a component the row does not carry is not held. Holds are shared: two
+   * callers on one value share one read and one residency entry.
    *
-   * A long-lived reader (a subscription) holds a claim for its lifetime; a
-   * one-shot read takes one for the duration of the read instead (see
+   * A long-lived reader (a subscription) holds a value for its lifetime; a
+   * one-shot read takes a hold for the duration of the read instead (see
    * {@link Replica.read}).
    */
-  acquire(id: string, components: readonly string[]): Promise<Release>;
+  hold(id: string, components: readonly string[]): Promise<Release>;
   /** Whether `component`'s value is in the composed view for `id`. */
   isComponentResident(id: string, component: string): boolean;
   /** Component names whose value is resident for `id`, in field order. */
@@ -388,9 +388,9 @@ export interface Replica {
    */
   membershipRows(): readonly MembershipRow[];
 
-  /** Fold one durable Action's `delta` at its log position. */
+  /** Apply one durable Action's `delta` at its log position. */
   ingest(action: Action, delta: readonly Update[], position: number): Revision;
-  /** Fold an unacknowledged local Action into the overlay only. */
+  /** Apply an unacknowledged local Action into the overlay only. */
   optimistic(action: Action): Revision;
   /** Drop an overlay Action's writes, reverting the composed view. */
   discard(actionId: string): Revision;

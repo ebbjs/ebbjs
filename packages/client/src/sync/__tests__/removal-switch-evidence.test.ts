@@ -160,12 +160,12 @@ const ids = async (chain: PromiseLike<readonly { readonly id: string }[]>): Prom
 // ---------------------------------------------------------------------------
 
 /**
- * Reaching a body whose value no claim holds.
+ * Reaching a body whose value no hold or grace covers, installed by a store
+ * read.
  *
- * A value the replica folded is its own data, so nothing may expire it.
- * Evicting the row and reading it back is what makes the body a value the store
- * supplied and a claim owns — the only kind the grace period drops. The read
- * runs on `.select({})` throughout, because a projection would re-claim the body
+ * A map body applied by the log enters grace with no hold, and evicting the row
+ * then reading it back exercises the store-installed path too. The read runs on
+ * `.select({})` throughout, because a projection would take a hold on the body
  * and so re-install the very value under test.
  */
 const evictAndReadBack = async (client: Client, docId: string): Promise<void> => {

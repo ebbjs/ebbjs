@@ -887,15 +887,15 @@ export function createEntityNamespace<
     if (fields === null && replica.replica.fullyResident(entity)) {
       return buildRow(entity, null, null);
     }
-    // The store row is the full row; claim the components this read leases —
+    // The store row is the full row; hold the components this read needs —
     // the selection, or every carried component when it selected nothing — so
-    // a component the replica lacks is installed before projection. The claim
+    // a component the replica lacks is installed before projection. The hold
     // is released once the row is projected: the returned row owns its values.
-    const leased = (
+    const missing = (
       components ??
       Object.keys(entity.data.fields).map((field) => fieldComponent(entity.model, field))
     ).filter((component) => !replica.replica.isComponentResident(id, component));
-    const release = await replica.replica.acquire(id, leased);
+    const release = await replica.replica.hold(id, missing);
     try {
       return buildRow(replica.replica.get(id) ?? entity, fields, components);
     } finally {

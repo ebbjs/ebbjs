@@ -223,9 +223,15 @@ describe("a synced row is resident", () => {
     expect(created?.exists).toBe(true);
     expect(created?.model).toBe(bodyDocModel);
     expect(client.replica.isComponentResident(bodyId, bodyComponent)).toBe(true);
-    // Nothing holds it: the component arrived with the row, so no lease decides
-    // its residency.
-    expect(client.replicaStats.leases.resident).toBe(0);
+    // A map-shaped body applied by the log enters grace directly when no hold
+    // exists; it stays resident until that grace period ends.
+    expect(client.replicaStats.residency).toMatchObject({
+      held: 0,
+      inGrace: 1,
+      resident: 1,
+      timers: 1,
+      byComponent: { "page_body/content": { held: 0, inGrace: 1 } },
+    });
 
     const body = await client.page_body.get(bodyId);
     expect(textOf(body!.content ?? {})).toBe("hello");
@@ -236,7 +242,7 @@ describe("a synced row is resident", () => {
 
   it("leaves a row it installed for a read warm for the grace period", async () => {
     const { client, written } = harness(pageSchema, { residencyTtlMs: 0 });
-    const { bodyId } = await createPage(client, written, { title: "One", body: "hello" });
+    const { bodyId } = await createPage(client, written, { title: "One", body: "hello" }, 1);
     // A row outside the client's subscribed set: the store keeps it, the
     // replica does not hold it.
     client.replica.evict([bodyId]);
@@ -246,13 +252,13 @@ describe("a synced row is resident", () => {
 
     expect(textOf(body!.content ?? {})).toBe("hello");
     expect(client.replica.get(bodyId)).toBeDefined();
-    // The read released its claim before projecting, so nothing holds a lease
-    // and the value stays resident on the grace period alone.
-    expect(client.replicaStats.leases).toMatchObject({
-      leased: 0,
-      inactive: 1,
+    // The read released its hold before projecting, so the map value stays
+    // resident on the grace period alone.
+    expect(client.replicaStats.residency).toMatchObject({
+      held: 0,
+      inGrace: 1,
       resident: 1,
-      byComponent: { "page_body/content": { leased: 0, inactive: 1 } },
+      byComponent: { "page_body/content": { held: 0, inGrace: 1 } },
     });
   });
 
@@ -273,7 +279,7 @@ describe("a synced row is resident", () => {
     expect(client.replica.components(bodyComponent)).toEqual([bodyId]);
     expect(client.replica.revision).toBe(revision);
     expect(client.replica.changesSince(revision)).toEqual([]);
-    expect(client.replicaStats.leases).toMatchObject({ leased: 0, inactive: 0, resident: 0 });
+    expect(client.replicaStats.residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
   });
 
   it("persists the row a read installed, so a remount inside the grace period re-reads nothing", async () => {
@@ -362,7 +368,7 @@ describe("residency per row", () => {
       }),
     );
 
-  it("keeps every component of a row the log folded", async () => {
+  it("keeps every component of a row the log applied", async () => {
     const { client } = harness(noteSchema, { residencyTtlMs: 0 });
     await seedNote(client);
 
@@ -372,11 +378,11 @@ describe("residency per row", () => {
       "title",
       "updated_at",
     ]);
-    expect(client.replicaStats).toMatchObject({ components: 4, leases: { resident: 0 } });
+    expect(client.replicaStats).toMatchObject({ components: 4, residency: { resident: 0 } });
 
     const row = await client.note.get(noteId);
     expect(row?.body).toBe("300 KB body");
-    expect(client.replicaStats.leases.resident).toBe(0);
+    expect(client.replicaStats.residency.resident).toBe(0);
   });
 
   it("keeps a row a read installed instead of losing it", async () => {
@@ -385,7 +391,7 @@ describe("residency per row", () => {
     client.replica.evict([noteId]);
 
     expect(await client.note.get(noteId)).toMatchObject({ body: "300 KB body" });
-    await waitFor(() => client.replicaStats.leases.resident === 0);
+    await waitFor(() => client.replicaStats.residency.resident === 0);
 
     // A leaf value is always resident in the row index, so the row survives
     // the grace period and the next read projects it without a store round
@@ -493,7 +499,7 @@ describe("the store-mirror rule", () => {
     expect(stored?.data.fields.body).toEqual(expect.objectContaining({ value: "300 KB body" }));
   });
 
-  it("mirrors a folded row whole into the store", async () => {
+  it("mirrors an applied row whole into the store", async () => {
     const { client, storage } = harness(noteSchema);
     await callApplyAction(client, put(1, noteId, "note", { title: "One", body: "300 KB body" }));
 
@@ -535,9 +541,9 @@ describe("a row with more components than the old window", () => {
         (field) => !client.replica.isComponentResident(wideNoteId, `wide_note/${field}`),
       ),
     ).toEqual([]);
-    // No cap trimmed the earliest reads, and nothing had to be leased: the row
+    // No cap trimmed the earliest reads, and nothing had to be held: the row
     // arrived whole.
-    expect(client.replicaStats.leases.resident).toBe(0);
+    expect(client.replicaStats.residency.resident).toBe(0);
   });
 
   it("returns every component of a row it reads back from the store", async () => {
@@ -553,7 +559,13 @@ describe("a row with more components than the old window", () => {
         (field) => !client.replica.isComponentResident(wideNoteId, `wide_note/${field}`),
       ),
     ).toEqual([]);
-    expect(client.replicaStats.leases).toMatchObject({ leased: 0, inactive: 20, resident: 20 });
+    // Every component is a leaf, so each stays in its row entry with no
+    // residency key or grace period.
+    expect(client.replicaStats.residency).toMatchObject({
+      held: 0,
+      inGrace: 0,
+      resident: 0,
+    });
   });
 });
 
@@ -591,7 +603,11 @@ describe("a row with three components", () => {
         client.replica.isComponentResident(threeNoteId, `three_note/${field}`),
       ),
     ).toEqual([true, true, true]);
-    expect(client.replicaStats.leases).toMatchObject({ leased: 0, inactive: 3, resident: 3 });
+    expect(client.replicaStats.residency).toMatchObject({
+      held: 0,
+      inGrace: 0,
+      resident: 0,
+    });
   });
 });
 

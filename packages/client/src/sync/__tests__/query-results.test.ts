@@ -917,14 +917,15 @@ describe("query results: one inactive lifetime (#941)", () => {
     const detach = store.subscribe(() => {});
     await waitFor(() => store.getSnapshot().status === "current");
     detach();
-    expect(replica.stats().leases).toMatchObject({ leased: 1, inactive: 0 });
+    expect(replica.stats().residency).toMatchObject({ held: 1, inGrace: 0 });
 
-    // The result's lifetime is the same one the released value gets: when it
-    // ends, the claims go and the value follows after its own grace period.
+    // The result's lifetime is the same one a released value gets: when it
+    // ends, its hold goes. The value is a leaf, so it stays in the row entry
+    // and no residency key or grace timer remains.
     await waitFor(() => registry.peek("query", queryResultKey("rows", todoQuery())) === undefined);
-    expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 1 });
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
     await sleep(40);
-    expect(replica.stats().leases.resident).toBe(0);
+    expect(replica.stats().residency.resident).toBe(0);
 
     const remount = results.watch("rows", todoQuery(), readingSource(replica, counter));
     expect(remount.getSnapshot()).toMatchObject({ data: undefined, status: "unloaded" });
@@ -949,7 +950,7 @@ describe("query results: one inactive lifetime (#941)", () => {
     try {
       expect(armed.mock.calls.filter(([, delay]) => delay === 40)).toHaveLength(1);
       // The result still owns its claim, so the lease table arms nothing.
-      expect(replica.stats().leases.timers).toBe(0);
+      expect(replica.stats().residency.timers).toBe(0);
     } finally {
       armed.mockRestore();
     }
@@ -1071,18 +1072,19 @@ describe("query results: lease ownership (#937)", () => {
 
     // A projected-row result reads its source model whole, so the live entry
     // keeps the row's component resident.
-    expect(replica.stats().leases).toMatchObject({
-      leased: 1,
-      inactive: 0,
-      byComponent: { "todo/title": { leased: 1, inactive: 0 } },
+    expect(replica.stats().residency).toMatchObject({
+      held: 1,
+      inGrace: 0,
+      byComponent: { "todo/title": { held: 1, inGrace: 0 } },
     });
 
-    // The inactive result is the only owner left, so the value stays claimed
-    // for the one residency TTL and is released when the result ends.
+    // The inactive result is the only owner left, so the value stays held for
+    // the one residency TTL and is released when the result ends.
     detach();
-    expect(replica.stats().leases).toMatchObject({ leased: 1, inactive: 0 });
-    await waitFor(() => replica.stats().leases.leased === 0);
-    expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 1 });
+    expect(replica.stats().residency).toMatchObject({ held: 1, inGrace: 0 });
+    await waitFor(() => replica.stats().residency.held === 0);
+    // The component is a leaf, so the release leaves no residency key behind.
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
   });
 
   it("keeps its claims through a failed run and releases them when the result ends", async () => {
@@ -1101,17 +1103,17 @@ describe("query results: lease ownership (#937)", () => {
     const store = results.watch("rows", todoQuery(), source);
     const detach = store.subscribe(() => {});
     await flushTasks();
-    expect(replica.stats().leases.leased).toBe(1);
+    expect(replica.stats().residency.held).toBe(1);
 
     shouldFail = true;
     ingest(replica, "todo", "todo_1");
     await flushTasks();
     expect(store.getSnapshot()).toMatchObject({ status: "failed" });
     // A retry is coming, so a failed entry keeps what it read.
-    expect(replica.stats().leases.leased).toBe(1);
+    expect(replica.stats().residency.held).toBe(1);
 
     detach();
-    await waitFor(() => replica.stats().leases.leased === 0);
+    await waitFor(() => replica.stats().residency.held === 0);
   });
 
   it("keeps its claims through a render throw and releases them when the result ends", async () => {
@@ -1136,8 +1138,9 @@ describe("query results: lease ownership (#937)", () => {
     // when the result ends rather than being handed to a subscriber that never
     // existed.
     await flushTasks();
-    expect(replica.stats().leases).toMatchObject({ leased: 1, inactive: 0 });
-    await waitFor(() => replica.stats().leases.leased === 0);
-    expect(replica.stats().leases.timers).toBe(1);
+    expect(replica.stats().residency).toMatchObject({ held: 1, inGrace: 0 });
+    await waitFor(() => replica.stats().residency.held === 0);
+    // The released leaf never enters grace, so no expiry timer is armed.
+    expect(replica.stats().residency.timers).toBe(0);
   });
 });

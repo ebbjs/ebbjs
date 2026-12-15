@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
  *
  *   @ebbjs/storage/memory     — createMemoryAdapter
  *   @ebbjs/storage/indexeddb  — createIndexedDBAdapter, IndexedDBAdapterOptions
- *   @ebbjs/storage/replica    — createReplica, createLeaseTable, contentChanged
+ *   @ebbjs/storage/replica    — createReplica, createResidency, contentChanged
  *   @ebbjs/storage/types      — ActionLog, DirtyTracker, EntityStore, CursorStore, StorageAdapter, OutboxStore
  */
 
@@ -28,7 +28,7 @@ describe("@ebbjs/storage subpaths", () => {
   it("@ebbjs/storage/replica re-exports the replica runtime", async () => {
     const mod = await import("./replica/index");
     expect(typeof mod.createReplica).toBe("function");
-    expect(typeof mod.createLeaseTable).toBe("function");
+    expect(typeof mod.createResidency).toBe("function");
     expect(typeof mod.contentChanged).toBe("function");
     expect(Object.keys(mod).sort()).toEqual([
       "DEFAULT_JOURNAL_CAPACITY",
@@ -36,8 +36,8 @@ describe("@ebbjs/storage subpaths", () => {
       "REPLICA_RECORD_FORMAT",
       "applyUpdate",
       "contentChanged",
-      "createLeaseTable",
       "createReplica",
+      "createResidency",
       "foldEntityAction",
       "jsonBytes",
       "residencyTtlOf",

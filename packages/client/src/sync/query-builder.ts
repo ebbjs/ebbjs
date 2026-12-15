@@ -873,10 +873,10 @@ const acquirePage = async (
   const releases: Release[] = [];
   try {
     for (const row of rows) {
-      if (source.length > 0) releases.push(await context.replica.acquire(row.id, source));
+      if (source.length > 0) releases.push(await context.replica.hold(row.id, source));
       for (const { join, components } of joins) {
         for (const id of joinIds(row, join, executor)) {
-          releases.push(await context.replica.acquire(id, components));
+          releases.push(await context.replica.hold(id, components));
         }
       }
     }

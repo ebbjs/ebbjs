@@ -346,17 +346,17 @@ describe("replica read-model workspace", () => {
     store.reset();
     await replica.read(body, [`${BODY_TYPE}/content`]);
     expect(store.snapshot().calls).toBe(0);
-    expect(replica.stats().leases).toMatchObject({
-      leased: 0,
-      inactive: 1,
+    expect(replica.stats().residency).toMatchObject({
+      held: 0,
+      inGrace: 1,
       resident: 1,
-      byComponent: { "page_content/content": { leased: 0, inactive: 1 } },
+      byComponent: { "page_content/content": { held: 0, inGrace: 1 } },
     });
   });
 
-  // #975/#977: the record does not retain a body, but a body folded from the
-  // log still is — #972/#976 are what free it.
-  it("keeps a folded body resident with no lease to expire it", async () => {
+  // #972/#957: a map-shaped body applied by the log follows holds and grace,
+  // so with no hold it enters grace directly and drops once the grace ends.
+  it("drops a log-applied map body after its grace period, leaving the row and revision", async () => {
     vi.useFakeTimers();
     try {
       const { workspace } = setup(N);
@@ -366,7 +366,7 @@ describe("replica read-model workspace", () => {
       if (content === undefined) throw new Error("fixture produced a body with no content");
 
       // Synced through the log, not `load`ed: `load` adopts a record whole and
-      // never touches the lease table, so it could not fail this assertion.
+      // never installs a removable value, so it could not exercise this path.
       const folded = createReplica({ residencyTtlMs: 1_000 });
       const action: Action = {
         id: "a_body",
@@ -392,14 +392,33 @@ describe("replica read-model workspace", () => {
         ],
       };
       folded.ingest(action, action.updates, 1);
+      const revision = folded.revision;
 
-      expect(folded.stats().byModel[BODY_TYPE]).toBe(1);
-      expect(folded.stats().leases).toMatchObject({ leased: 0, inactive: 0, resident: 0 });
-
-      // The folded row is nobody's to release, so no grace period takes it.
-      await vi.advanceTimersByTimeAsync(1_000);
       expect(folded.get(body.id)?.data.fields.content).toEqual(content);
-      expect(folded.stats().leases).toMatchObject({ leased: 0, inactive: 0, resident: 0 });
+      expect(folded.stats().byModel[BODY_TYPE]).toBe(1);
+      expect(folded.stats().residency).toMatchObject({
+        held: 0,
+        inGrace: 1,
+        resident: 1,
+        timers: 1,
+        byComponent: { "page_content/content": { held: 0, inGrace: 1 } },
+      });
+
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      // The value left memory; the row, its carried component, the index and
+      // the revision did not move.
+      expect(folded.get(body.id)?.data.fields.content).toBeUndefined();
+      expect(folded.isComponentResident(body.id, componentName(BODY_TYPE, "content"))).toBe(false);
+      expect(folded.stats().byModel[BODY_TYPE]).toBe(1);
+      expect(folded.components(componentName(BODY_TYPE, "content"))).toEqual([body.id]);
+      expect(folded.revision).toBe(revision);
+      expect(folded.stats().residency).toMatchObject({
+        held: 0,
+        inGrace: 0,
+        resident: 0,
+        timers: 0,
+      });
     } finally {
       vi.useRealTimers();
     }

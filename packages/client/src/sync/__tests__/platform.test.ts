@@ -519,7 +519,7 @@ describe("platform: a client built on an injected platform", () => {
    * are the storage package's to test; this pins only that the *timer* is the
    * injected one, which is the seam this slice adds.
    */
-  it("expires a released component through the injected timers", async () => {
+  it("expires a released removable component through the injected timers", async () => {
     const fake = fakeTimers();
     const platform: Platform = {
       dev: false,
@@ -527,7 +527,22 @@ describe("platform: a client built on an injected platform", () => {
       now: () => 0,
       monotonicNow: () => 0,
     };
-    const replica = createReplica({ timers: platform.timers, now: platform.now });
+    const MAP_COMPONENT = "document/content";
+    const mapRow = (): Entity => ({
+      id: "doc_1",
+      model: "document",
+      data: { fields: { content: { map: { text: leaf("doc_1 content") } } } },
+      exists: true,
+      created_hlc: makeHlc(1),
+      updated_hlc: makeHlc(1),
+      deleted_hlc: null,
+      last_gsn: 1,
+    });
+    const replica = createReplica({
+      timers: platform.timers,
+      now: platform.now,
+      readComponent: async (id) => (id === "doc_1" ? mapRow() : null),
+    });
 
     replica.ingest(
       { id: "a_seed", actor_id: "actor_1", hlc: makeHlc(1), gsn: 1, updates: [] },
@@ -541,39 +556,48 @@ describe("platform: a client built on an injected platform", () => {
           data: null,
         },
         {
-          id: "u_seed_title",
+          id: "u_seed_content",
           subject_id: "doc_1",
-          component: COMPONENT,
-          method: "replace",
-          data: leaf("doc_1 title"),
+          component: MAP_COMPONENT,
+          method: "merge",
+          data: { map: { text: leaf("doc_1 content") } },
         },
       ],
       1,
     );
 
-    const release = await replica.acquire("doc_1", [COMPONENT]);
-    // Leased: nothing is armed, because an expired value is never a held one.
+    // The applied map value enters grace directly on the injected seam.
+    expect(fake.armed()).toHaveLength(1);
+    expect(fake.armed()[0].at).toBe(60_000);
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 1, timers: 1 });
+
+    const release = await replica.hold("doc_1", [MAP_COMPONENT]);
+    // Held: nothing is armed, because an expired value is never a held one.
     expect(fake.armed()).toHaveLength(0);
 
     release();
     // The grace period is the injected timers', not the host's global. This is
-    // the assertion the gap left open: before the seam, the lease table armed a
-    // host `setTimeout` here and no caller could observe or replace it.
+    // the assertion the gap left open: before the seam, the residency module
+    // armed a host `setTimeout` here and no caller could observe or replace it.
     expect(fake.armed()).toHaveLength(1);
     expect(fake.armed()[0].at).toBe(60_000);
-    expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 1, timers: 1 });
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 1, timers: 1 });
 
-    // `load` replaces the whole table, and the replacement has to take the same
-    // seam: a load that quietly reverted to the host's timers would leave the
-    // largest population of them outside the host's answer for the rest of the
-    // session.
-    const armedBefore = fake.armed().length;
+    // `load` replaces the residency state and cancels pending timers; the
+    // replacement has to take the same seam: a load that quietly reverted to
+    // the host's timers would leave the largest population of them outside the
+    // host's answer for the rest of the session.
     replica.load(replica.toRecord());
-    const afterLoad = await replica.acquire("doc_1", [COMPONENT]);
+    expect(fake.armed()).toHaveLength(0);
+    await replica.read("doc_1", [MAP_COMPONENT]);
+    expect(fake.armed()).toHaveLength(1);
+    expect(fake.armed()[0].at).toBe(60_000);
+    const afterLoad = await replica.hold("doc_1", [MAP_COMPONENT]);
+    expect(fake.armed()).toHaveLength(0);
     afterLoad();
-    // One more grace period, from the replaced table, on the same seam.
-    expect(fake.armed()).toHaveLength(armedBefore + 1);
-    expect(fake.armed().at(-1)?.at).toBe(60_000);
+    // One more grace period, after the reset, on the same seam.
+    expect(fake.armed()).toHaveLength(1);
+    expect(fake.armed()[0].at).toBe(60_000);
   });
 
   /**
@@ -598,19 +622,21 @@ describe("platform: a client built on an injected platform", () => {
         actor_id: "actor_1",
         hlc: makeHlc(1),
         gsn: 1,
-        updates: rowComponents("todo", { title: "Ship" }).map(([component, value]) => ({
-          id: `u_1_${component}`,
-          subject_id: "todo_1",
-          component,
-          method: "replace" as const,
-          data: { value, update_id: "u_1", hlc: makeHlc(1) },
-        })),
+        updates: [
+          {
+            id: "u_1",
+            subject_id: "todo_1",
+            component: componentName("todo", "body"),
+            method: "merge",
+            data: { map: { text: { value: "Ship", update_id: "u_1", hlc: makeHlc(1) } } },
+          },
+        ],
       },
       "grp_1",
     );
 
     // The replica the client built expires through the client's timers.
-    const release = await client.replica.acquire("todo_1", [componentName("todo", "title")]);
+    const release = await client.replica.hold("todo_1", [componentName("todo", "body")]);
     release();
     expect(fake.armed().some((task) => task.at === 60_000 && !task.interval)).toBe(true);
     client.close();

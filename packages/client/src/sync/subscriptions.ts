@@ -888,7 +888,7 @@ export const createSubscriptionRegistry = (
     let results: PromiseSettledResult<Release>[];
     try {
       results = await Promise.allSettled(
-        dependencies.map((dependency) => replica.acquire(dependency.id, dependency.components)),
+        dependencies.map((dependency) => replica.hold(dependency.id, dependency.components)),
       );
     } finally {
       entry.pending -= 1;
