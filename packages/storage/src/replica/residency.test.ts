@@ -1,6 +1,6 @@
 /**
  * Unit tests for the residency module. The module is pure bookkeeping: these
- * tests inject a manual clock and timer queue so grace, remount, overlay-pin
+ * tests inject a manual clock and timer queue so grace, remount, overlay-hold
  * and stale-timer behaviour are asserted without real time or storage.
  */
 
@@ -389,7 +389,7 @@ describe("createResidency", () => {
     expect(drops).not.toHaveBeenCalled();
   });
 
-  it("holds a row pinned while its overlay is open, then starts grace on unpin", () => {
+  it("takes an overlay hold on a row, then starts grace when it is released", () => {
     const drops = vi.fn();
     const { residency, advance } = mkHarnessWith({ onDrop: drops });
     const key = content();
@@ -398,48 +398,48 @@ describe("createResidency", () => {
     residency.becameResident(key, true);
     expect(residency.stats()).toMatchObject({ held: 0, inGrace: 1, timers: 1 });
 
-    residency.pin(entityId);
+    residency.takeOverlayHold(entityId);
     expect(residency.stats()).toMatchObject({ held: 1, inGrace: 0, timers: 0 });
     advance(DEFAULT_RESIDENCY_TTL_MS * 10);
     expect(residency.stats().resident).toBe(1);
     expect(drops).not.toHaveBeenCalled();
 
-    residency.unpin(entityId);
+    residency.releaseOverlayHold(entityId);
     expect(residency.stats()).toMatchObject({ held: 0, inGrace: 1, timers: 1 });
     advance(DEFAULT_RESIDENCY_TTL_MS);
     expect(drops).toHaveBeenCalledTimes(1);
   });
 
-  it("pins a value that becomes resident while the overlay is already open", () => {
+  it("takes an overlay hold on a value that becomes resident while the overlay is already open", () => {
     const drops = vi.fn();
     const { residency, advance } = mkHarnessWith({ onDrop: drops });
     const key = content();
 
-    residency.pin(key.entityId);
+    residency.takeOverlayHold(key.entityId);
     residency.becameResident(key, true);
     expect(residency.stats()).toMatchObject({ held: 1, inGrace: 0, timers: 0 });
 
     advance(DEFAULT_RESIDENCY_TTL_MS * 10);
     expect(drops).not.toHaveBeenCalled();
 
-    residency.unpin(key.entityId);
+    residency.releaseOverlayHold(key.entityId);
     advance(DEFAULT_RESIDENCY_TTL_MS);
     expect(drops).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps a pin idempotent and makes unpin on an unpinned row a no-op", () => {
+  it("keeps an overlay hold idempotent and makes release on an unheld row a no-op", () => {
     const { residency } = mkHarness();
     const key = content();
 
     residency.becameResident(key, true);
-    residency.unpin(key.entityId);
-    residency.pin(key.entityId);
-    residency.pin(key.entityId);
+    residency.releaseOverlayHold(key.entityId);
+    residency.takeOverlayHold(key.entityId);
+    residency.takeOverlayHold(key.entityId);
     expect(residency.stats()).toMatchObject({ held: 1, resident: 1 });
 
-    residency.unpin(key.entityId);
+    residency.releaseOverlayHold(key.entityId);
     expect(residency.stats()).toMatchObject({ inGrace: 1, resident: 1 });
-    residency.unpin(key.entityId);
+    residency.releaseOverlayHold(key.entityId);
     expect(residency.stats()).toMatchObject({ inGrace: 1, resident: 1 });
   });
 
@@ -492,14 +492,14 @@ describe("createResidency", () => {
     expect(drops).not.toHaveBeenCalled();
   });
 
-  it("resets every key, hold, pin and timer and makes stale releases no-ops", () => {
+  it("resets every key, hold, overlay hold and timer and makes stale releases no-ops", () => {
     const drops = vi.fn();
     const { residency, advance, fireStale, scheduled } = mkHarnessWith({ onDrop: drops });
     const key = content();
     const other = content("n_2");
 
     const staleRelease = residency.hold(key);
-    residency.pin(key.entityId);
+    residency.takeOverlayHold(key.entityId);
     residency.becameResident(other, true);
     expect(scheduled.length).toBeGreaterThan(0);
 

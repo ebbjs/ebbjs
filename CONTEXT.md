@@ -393,6 +393,12 @@ decides only who keeps a value _Resident_: taking or releasing one never
 advances the _Revision_, and a hold never crosses an instance boundary.
 _Avoid_: lease, claim, pin, lock, reference count
 
+**Overlay hold**:
+The temporary row-level hold an open optimistic overlay takes on the resident
+values of its row. It is not a reader's hold and has no release handle; closing
+the overlay releases it and the ordinary holds and grace rule applies again.
+_Avoid_: pin, lock
+
 **Subscription**:
 A live reader of a result or of a row — a mounted screen, a cached query —
 which owns the holds its read needs for as long as it is mounted. The last

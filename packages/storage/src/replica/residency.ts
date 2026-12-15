@@ -56,15 +56,15 @@ export interface ResidencyOptions {
   readonly now?: () => number;
   /**
    * Called with the key when the grace period elapses with no effective hold:
-   * the owner drops the value there. Never called while a hold or row pin is
-   * live, and never for a value whose shape refuses removal.
+   * the owner drops the value there. Never called while a hold or overlay hold
+   * is live, and never for a value whose shape refuses removal.
    */
   readonly onDrop?: (key: ResidencyKey) => void;
 }
 
 /** Residency counts for one component name. */
 export interface ComponentResidencyStats {
-  /** Keys of this component with at least one live hold or row pin. */
+  /** Keys of this component with at least one live hold or overlay hold. */
   readonly held: number;
   /** Keys of this component with no effective hold, waiting out grace. */
   readonly inGrace: number;
@@ -74,7 +74,7 @@ export interface ComponentResidencyStats {
 
 /** Residency counts for leak visibility, overall and per component. */
 export interface ResidencyStats {
-  /** Keys with at least one live hold or row pin. */
+  /** Keys with at least one live hold or overlay hold. */
   readonly held: number;
   /** Keys with no effective hold, waiting out their grace period. */
   readonly inGrace: number;
@@ -110,22 +110,22 @@ export interface Residency {
    * timed.
    */
   becameResident(key: ResidencyKey, removable: boolean): void;
-  /** Pin every value of `entityId` while an optimistic overlay is open. */
-  pin(entityId: string): void;
+  /** Take the row's overlay hold while an optimistic overlay is open. */
+  takeOverlayHold(entityId: string): void;
   /**
-   * Close the overlay pin on `entityId`, re-evaluating the ordinary rule: an
-   * unheld removable value enters grace, a non-removable one leaves tracking.
+   * Release the row's overlay hold, re-evaluating the ordinary rule: an unheld
+   * removable value enters grace, a non-removable one leaves tracking.
    */
-  unpin(entityId: string): void;
+  releaseOverlayHold(entityId: string): void;
   /**
    * Mark `key`'s value absent and cancel its grace period, preserving
    * outstanding holds so later releases stay balanced. The key is discarded
    * once its hold count is zero.
    */
   remove(key: ResidencyKey): void;
-  /** Clear every key, hold, pin and timer; stale releases become no-ops. */
+  /** Clear every key, hold, overlay hold and timer; stale releases become no-ops. */
   reset(): void;
-  /** Live holds on `key`; pins are internal and not counted here. */
+  /** Live holds on `key`; overlay holds are internal and not counted here. */
   holdsOf(key: ResidencyKey): number;
   stats(): ResidencyStats;
 }
@@ -172,7 +172,7 @@ type ResidencyEvent = "arrive" | "reconcile" | "expire";
 interface TransitionInput {
   readonly resident: boolean;
   readonly removable: boolean;
-  /** External holds plus the row's overlay pin. */
+  /** External holds plus the row's overlay hold. */
   readonly effectiveHolds: number;
   readonly event: ResidencyEvent;
 }
@@ -214,7 +214,7 @@ interface MutableResidencyCounts {
 
 interface ResidencyEntry {
   readonly key: ResidencyKey;
-  /** External holds, not counting a row pin. */
+  /** External holds, not counting an overlay hold. */
   holds: number;
   /** Whether the value itself is in memory; holds can outlive presence. */
   resident: boolean;
@@ -233,7 +233,8 @@ interface ResidencyEntry {
   /**
    * Bumped whenever a pending timer is cancelled or re-armed. An expiry carries
    * the generation it was armed for, so a callback that was already dispatched
-   * cannot drop a value that has been re-held, re-pinned, or replaced since.
+   * cannot drop a value that has been re-held, put under an overlay hold, or
+   * replaced since.
    */
   generation: number;
 }
@@ -246,7 +247,7 @@ export const createResidency = (options?: ResidencyOptions): Residency => {
   // grace age would be measured against the wrong one.
   const now = options?.now ?? (() => Date.now());
   const entries = new Map<string, ResidencyEntry>();
-  const pinnedRows = new Set<string>();
+  const overlayHolds = new Set<string>();
 
   /**
    * Generation numbers are unique across the module, not per entry: a callback
@@ -256,7 +257,7 @@ export const createResidency = (options?: ResidencyOptions): Residency => {
   let nextGeneration = 0;
 
   const effectiveHoldsOf = (entry: ResidencyEntry): number =>
-    entry.holds + (pinnedRows.has(entry.key.entityId) ? 1 : 0);
+    entry.holds + (overlayHolds.has(entry.key.entityId) ? 1 : 0);
 
   const clearTimer = (entry: ResidencyEntry): void => {
     if (entry.timer === null) return;
@@ -384,7 +385,7 @@ export const createResidency = (options?: ResidencyOptions): Residency => {
       entry.generation = ++nextGeneration;
     }
     entries.clear();
-    pinnedRows.clear();
+    overlayHolds.clear();
   };
 
   const stats = (): ResidencyStats => {
@@ -425,13 +426,13 @@ export const createResidency = (options?: ResidencyOptions): Residency => {
   return {
     hold,
     becameResident,
-    pin: (entityId) => {
-      if (pinnedRows.has(entityId)) return;
-      pinnedRows.add(entityId);
+    takeOverlayHold: (entityId) => {
+      if (overlayHolds.has(entityId)) return;
+      overlayHolds.add(entityId);
       reconcileRow(entityId);
     },
-    unpin: (entityId) => {
-      if (!pinnedRows.delete(entityId)) return;
+    releaseOverlayHold: (entityId) => {
+      if (!overlayHolds.delete(entityId)) return;
       reconcileRow(entityId);
     },
     remove,

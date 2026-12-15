@@ -211,7 +211,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   const journalCapacity = journalCapacityOf(options?.journalCapacity);
   /**
    * One residency module over the host's timer and clock seam: holds keep a
-   * value resident, removable values wait out grace, and overlay pins hold a
+   * value resident, removable values wait out grace, and overlay holds keep a
    * row's values while unconfirmed writes exist.
    */
   const residency = createResidency({
@@ -479,7 +479,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
         residency.remove({ entityId: id, component });
       }
     }
-    residency.unpin(id);
+    residency.releaseOverlayHold(id);
   };
 
   /** The durable base under a row: the overlaid snapshot, or the index entry. */
@@ -588,7 +588,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     else setIndexedRow(id, row, overlaid, writtenComponents(updates), droppedComponents(updates));
     // Closing the overlay re-evaluates the ordinary rule: an unheld removable
     // value enters grace, a non-removable one leaves tracking.
-    if (closing) residency.unpin(id);
+    if (closing) residency.releaseOverlayHold(id);
   };
 
   const capture = (id: string): Snapshot => ({
@@ -798,7 +798,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       touched.add(id);
       if (!overlaidBase.has(id)) {
         overlaidBase.set(id, baseStateOf(id) ?? { row: null, ...NO_CARRIED });
-        residency.pin(id);
+        residency.takeOverlayHold(id);
       }
       const write: OptimisticWrite = { actionId: action.id, update, hlc: action.hlc };
       const writes = overlay.get(id);
@@ -855,8 +855,8 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     overlay.clear();
     overlaidBase.clear();
     cancelAllReads();
-    // A load replaces the in-memory view, so every hold, pin and pending grace
-    // on the old values goes with it. Reset cancels timers and bumps
+    // A load replaces the in-memory view, so every hold, overlay hold and
+    // pending grace on the old values goes with it. Reset cancels timers and bumps
     // generations, so a stale callback can never drop a value in the new view.
     residency.reset();
     journal.length = 0;

@@ -3946,7 +3946,7 @@ describe("replica: one grace period per value (#943)", () => {
   });
 });
 
-describe("replica: applied map values and overlay pins (#972)", () => {
+describe("replica: applied map values and overlay holds (#972)", () => {
   const createManualClock = (): {
     readonly timers: NonNullable<ReplicaOptions["timers"]>;
     readonly now: () => number;
@@ -4039,7 +4039,7 @@ describe("replica: applied map values and overlay pins (#972)", () => {
     });
   });
 
-  it("pins a removable value while its overlay is open and starts grace when it closes", () => {
+  it("takes an overlay hold on a removable value while its overlay is open and starts grace when it closes", () => {
     const clock = createManualClock();
     const replica = createReplica({
       residencyTtlMs: 1_000,
@@ -4080,7 +4080,7 @@ describe("replica: applied map values and overlay pins (#972)", () => {
       inGrace: 0,
     });
 
-    // The pin, not a hold, keeps the map value resident while the overlay is open.
+    // The overlay hold, not a reader hold, keeps the map value resident while the overlay is open.
     clock.advance(5_000);
     expect(replica.isComponentResident("doc_1", "doc/body")).toBe(true);
 
@@ -4099,7 +4099,7 @@ describe("replica: applied map values and overlay pins (#972)", () => {
     expect(replica.changesSince(revision)).toEqual([]);
   });
 
-  it("pins a value applied into an overlaid row until the overlay closes", () => {
+  it("keeps an applied value under its row's overlay hold until the overlay closes", () => {
     const clock = createManualClock();
     const replica = createReplica({
       residencyTtlMs: 1_000,
