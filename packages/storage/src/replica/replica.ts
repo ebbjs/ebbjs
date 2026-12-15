@@ -1,5 +1,6 @@
 import {
   componentField,
+  fieldComponent,
   isComponentUpdate,
   type Action,
   type Entity,
@@ -20,7 +21,7 @@ import type { ReplicaRecord } from "../types/replica-store";
 
 import { changeDeltaOf } from "./change-delta";
 import { contentChanged } from "./content-changed";
-import { createLeaseTable, type LeaseKey, type LeaseTable, type Release } from "./leases";
+import { createResidency, type Release, type ResidencyKey } from "./residency";
 import {
   carriedAfterWrite,
   createRowIndex,
@@ -203,31 +204,22 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   // composition. `bytes` counts their data, not the caches.
   const entryRows = new Map<string, Entity>();
   const composedRows = new Map<string, Entity>();
-  /** Values a read installed, so a log-folded value can stay resident. */
-  const storeOwned = new Map<string, Set<string>>();
   const overlay = new Map<string, OptimisticWrite[]>();
   /** The durable base under an overlaid row, kept only while writes are pending. */
   const overlaidBase = new Map<string, BaseState>();
   const orphans = new Map<string, OrphanUpdate[]>();
   const journalCapacity = journalCapacityOf(options?.journalCapacity);
   /**
-   * One lease table over the host's timer and clock seam, so the table `load`
-   * builds and the one this replica starts with cannot disagree about either.
+   * One residency module over the host's timer and clock seam: holds keep a
+   * value resident, removable values wait out grace, and overlay holds keep a
+   * row's values while unconfirmed writes exist.
    */
-  const leaseTableFor = (): LeaseTable =>
-    createLeaseTable({
-      residencyTtlMs: options?.residencyTtlMs,
-      timers: options?.timers,
-      now: options?.now,
-      onExpire: (key) => dropResidentValue(key),
-    });
-
-  /**
-   * A read claims the components it materializes, so a value is never dropped
-   * while a caller is installing it, and a released value stays warm for one
-   * grace period. Replaced wholesale by `load`, which drops every value.
-   */
-  let leases: LeaseTable = leaseTableFor();
+  const residency = createResidency({
+    residencyTtlMs: options?.residencyTtlMs,
+    timers: options?.timers,
+    now: options?.now,
+    onDrop: (key) => dropResidentValue(key),
+  });
   /**
    * Cold reads in flight, per row then component, shared by concurrent readers.
    * An entry lives exactly as long as its read: `settleRead` is the only way
@@ -238,7 +230,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   const pendingWrites = new Map<string, OrphanUpdate[]>();
   let journal: ReplicaChange[] = [];
   // Head cursor into `journal`: trimming advances it in O(1), and a later
-  // splice folds the dead prefix away once it dominates the array.
+  // splice drops the dead prefix once it dominates the array.
   let journalStart = 0;
 
   let revision: Revision = 0;
@@ -364,6 +356,49 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   };
 
   /**
+   * The resident components of a row and whether each may leave memory, read
+   * from its index entry and value cache. This is the diff source every
+   * residency report is measured against.
+   */
+  const residencyViewOf = (id: string): Map<string, boolean> => {
+    const view = new Map<string, boolean>();
+    const entry = index.get(id);
+    if (entry === undefined) return view;
+    for (const [field, value] of Object.entries(entry.fields)) {
+      const component = fieldComponent(entry.model, field);
+      view.set(component, isRemovable(component, value));
+    }
+    const extra = values.get(id);
+    if (extra !== undefined) {
+      for (const [field, value] of Object.entries(extra)) {
+        const component = fieldComponent(entry.model, field);
+        view.set(component, isRemovable(component, value));
+      }
+    }
+    return view;
+  };
+
+  /** Tell the residency module which resident components arrived or left. */
+  const syncResidency = (
+    id: string,
+    previous: ReadonlyMap<string, boolean>,
+    next: ReadonlyMap<string, boolean>,
+  ): void => {
+    for (const [component, removable] of next) {
+      if (!previous.has(component) || previous.get(component) !== removable) {
+        residency.becameResident({ entityId: id, component }, removable);
+      }
+    }
+    for (const component of previous.keys()) {
+      if (!next.has(component)) residency.remove({ entityId: id, component });
+    }
+  };
+
+  const syncRowResidency = (id: string, previous: ReadonlyMap<string, boolean>): void => {
+    syncResidency(id, previous, residencyViewOf(id));
+  };
+
+  /**
    * Write the index entry for a settled row, and replace its cached views.
    * `carried` is the set the row carried before the write, which its own fields
    * cannot state once a removable value is out of memory; `written` and
@@ -376,11 +411,13 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     written: ReadonlySet<string> = NO_WRITTEN,
     dropped: readonly string[] = [],
   ): void => {
+    const previousResidency = residencyViewOf(id);
     if (row === null) {
       index.remove(id);
       entryRows.delete(id);
       composedRows.delete(id);
       values.delete(id);
+      syncRowResidency(id, previousResidency);
       return;
     }
     const entry = { ...entryOf(row), ...carriedAfter(carried, row, written, dropped) };
@@ -394,6 +431,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     const extra = extraFieldsOf(row, entry);
     if (Object.keys(extra).length === 0) values.delete(id);
     else values.set(id, extra);
+    syncRowResidency(id, previousResidency);
   };
 
   /**
@@ -425,15 +463,23 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
 
   /** Remove a row's base, overlay, and index traces without journaling. */
   const removeRow = (id: string): void => {
+    const previousResidency = residencyViewOf(id);
+    const carried = index.get(id)?.components ?? [];
     index.remove(id);
     entryRows.delete(id);
     composedRows.delete(id);
     values.delete(id);
-    storeOwned.delete(id);
     overlay.delete(id);
     overlaidBase.delete(id);
     orphans.delete(id);
     cancelReadsFor(id);
+    syncResidency(id, previousResidency, new Map());
+    for (const component of carried) {
+      if (!previousResidency.has(component)) {
+        residency.remove({ entityId: id, component });
+      }
+    }
+    residency.releaseOverlayHold(id);
   };
 
   /** The durable base under a row: the overlaid snapshot, or the index entry. */
@@ -513,7 +559,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     return [...dropped];
   };
 
-  /** Fold the value cache into a base row that holds only durable values. */
+  /** Merge the value cache into a base row that holds only durable values. */
   const withResidentValues = (id: string, row: Entity | null): Entity | null => {
     const extra = values.get(id);
     if (row === null || extra === undefined) return row;
@@ -536,9 +582,13 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     const writes = overlay.get(id) ?? [];
     const updates = writes.map((write) => write.update);
     const row = composeRow(id, overlaid.row);
-    if (writes.length === 0) overlaidBase.delete(id);
+    const closing = writes.length === 0;
+    if (closing) overlaidBase.delete(id);
     if (row === null) removeRow(id);
     else setIndexedRow(id, row, overlaid, writtenComponents(updates), droppedComponents(updates));
+    // Closing the overlay re-evaluates the ordinary rule: an unheld removable
+    // value enters grace, a non-removable one leaves tracking.
+    if (closing) residency.releaseOverlayHold(id);
   };
 
   const capture = (id: string): Snapshot => ({
@@ -563,11 +613,11 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   };
 
   /**
-   * Fold one Update into the base. A row with optimistic writes folds into the
-   * base snapshot the writes are composed over; every other row folds into its
-   * index entry and value cache.
+   * Apply one Update to the base. A row with optimistic writes applies into the
+   * base snapshot the writes are composed over; every other row applies into
+   * its index entry and value cache.
    */
-  const foldIntoBase = (update: Update, gsn: number, hlc: string, position: number): void => {
+  const applyToBase = (update: Update, gsn: number, hlc: string, position: number): void => {
     const id = update.subject_id;
 
     // The local store row is read asynchronously; keep updates that land while
@@ -585,7 +635,6 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
         id,
         baseAfter(overlaid, next, writtenComponents([update]), droppedComponents([update])),
       );
-      storeOwned.delete(id);
       return;
     }
 
@@ -604,9 +653,6 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       return;
     }
 
-    // A write moves the row into the log's own materialized base: its values
-    // are the replica's data now, so no lease expiry may take them away.
-    storeOwned.delete(id);
     setIndexedRow(
       id,
       next,
@@ -616,27 +662,16 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     );
   };
 
-  /**
-   * Fold one Update into the base, then drop the claim a `drop` left dangling:
-   * a claim keeps a value warm, so a component the row no longer carries has
-   * nothing to keep and must not report residency the view does not have. A
-   * live claim stays — it still owns the read that asked for the value.
-   */
+  /** Apply one Update to the base; residency follows through the value funnel. */
   const applyBaseUpdate = (update: Update, gsn: number, hlc: string, position: number): void => {
-    foldIntoBase(update, gsn, hlc, position);
-    if (update.method !== "drop") return;
-    const id = update.subject_id;
-    const component = update.component;
-    if (isComponentResident(id, component)) return;
-    const key = { entityId: id, component };
-    if (leases.refsOf(key) === 0) leases.forget(key);
+    applyToBase(update, gsn, hlc, position);
   };
 
   /**
-   * Fold the writes that arrived before this row had a base into it, now that
+   * Apply the writes that arrived before this row had a base into it, now that
    * one does. Only Updates newer than the Action that opened the row survive;
    * older ones are subsumed by it, exactly as the store's gsn-ordered replay
-   * would fold them.
+   * would apply them.
    */
   const replayOrphans = (id: string, baseGsn: number): void => {
     const pending = orphans.get(id);
@@ -715,7 +750,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   };
 
   /**
-   * Fold the writes that waited behind a cold read, and settle them like any
+   * Apply the writes that waited behind a cold read, and settle them like any
    * other write. Returns whether anything was replayed, so the caller can
    * notify once for the batch.
    */
@@ -738,7 +773,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     const echoed = dropOverlay(action.id, before);
 
     // A create opens the row and the row's components land in the same Action,
-    // so a buffered later write is folded once the whole Action is in — not on
+    // so a buffered later write is applied once the whole Action is in — not on
     // the first Update that makes the row exist, which would order it before
     // the components delivered with the create.
     const awaitingOrphans = [...orphans.keys()].filter((id) => index.get(id) === undefined);
@@ -763,6 +798,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       touched.add(id);
       if (!overlaidBase.has(id)) {
         overlaidBase.set(id, baseStateOf(id) ?? { row: null, ...NO_CARRIED });
+        residency.takeOverlayHold(id);
       }
       const write: OptimisticWrite = { actionId: action.id, update, hlc: action.hlc };
       const writes = overlay.get(id);
@@ -795,7 +831,6 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       seen.add(id);
       const previous = capture(id);
       removeRow(id);
-      for (const component of previous.components) leases.forget({ entityId: id, component });
       if (previous.row === null) continue;
       removed = true;
       const delta = changeDeltaOf(id, previous, { row: null, components: [] });
@@ -816,15 +851,14 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     values.clear();
     entryRows.clear();
     composedRows.clear();
-    storeOwned.clear();
     orphans.clear();
     overlay.clear();
     overlaidBase.clear();
     cancelAllReads();
-    // A load replaces the in-memory view, so every claim on the old values goes
-    // with it. A timer armed by the replaced table can still fire; `dropResidentValue`
-    // checks the live table before dropping anything.
-    leases = leaseTableFor();
+    // A load replaces the in-memory view, so every hold, overlay hold and
+    // pending grace on the old values goes with it. Reset cancels timers and bumps
+    // generations, so a stale callback can never drop a value in the new view.
+    residency.reset();
     journal.length = 0;
     journalStart = 0;
     // A record crosses into the replica as plain data, so its large map fields
@@ -894,7 +928,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     return {
       entities: total,
       byModel,
-      leases: leases.stats(),
+      residency: residency.stats(),
       components,
       revision,
       position: lastPosition,
@@ -973,30 +1007,17 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   };
 
   /**
-   * Expire a value whose claim went inactive past the grace period. Residency,
-   * not content: the index and journal do not move (#936).
+   * Drop a value whose grace period ended. Residency, not content: the index
+   * and journal do not move (#936). The residency module already refused a
+   * non-removable value, so only removable map values reach this effect.
    */
-  const dropResidentValue = (key: LeaseKey): void => {
-    // A timer armed by a table a `load` has since replaced must not drop a value
-    // the live table still claims.
-    if (leases.isResident(key)) return;
+  const dropResidentValue = (key: ResidencyKey): void => {
     const id = key.entityId;
-    const entry = index.get(id);
-    if (entry === undefined) return;
-    if (!storeOwned.get(id)?.has(key.component)) return;
-    // An overlaid row's base is held apart from the value cache; expiring it
-    // would need a base edit that the next derive turns back into an index
-    // change. Leave it resident until the overlay clears.
-    if (overlaidBase.has(id)) return;
     const field = componentField(key.component);
     const extra = values.get(id);
     if (extra === undefined) return;
     const value = extra[field];
     if (value === undefined) return;
-    // ADR 0007: a value only leaves memory when its shape is one no filter or
-    // sort reads. A leaf is what both read, and an `ebb/*` value carries the
-    // index's adjacency, so neither can be dropped from under the entry.
-    if (!isRemovable(key.component, value)) return;
 
     const { [field]: _dropped, ...remaining } = extra;
     if (Object.keys(remaining).length === 0) values.delete(id);
@@ -1008,13 +1029,6 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   /** Read one component through the seam. */
   const readOne = async (id: string, component: string): Promise<Entity | null> =>
     options?.readComponent?.(id, component) ?? null;
-
-  /** Mark the values a store read installed as lease-owned, so they may expire. */
-  const ownFromStore = (id: string, components: readonly string[]): void => {
-    const owned = storeOwned.get(id);
-    if (owned === undefined) storeOwned.set(id, new Set(components));
-    else for (const component of components) owned.add(component);
-  };
 
   /**
    * Install a read. A known component is a residency move; an unknown one is a
@@ -1034,10 +1048,11 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
         replayBufferedWrites(id);
         return true;
       }
+      const previousResidency = residencyViewOf(id);
       const current = values.get(id) ?? {};
       values.set(id, { ...current, [field]: value });
       composedRows.delete(id);
-      ownFromStore(id, [component]);
+      syncRowResidency(id, previousResidency);
       replayBufferedWrites(id);
       notify();
       return true;
@@ -1067,7 +1082,6 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     } else {
       setIndexedRow(id, row, base ?? NO_CARRIED);
     }
-    ownFromStore(id, componentsOf(row));
     replayBufferedWrites(id);
     notify();
     return true;
@@ -1103,14 +1117,14 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   };
 
   /**
-   * Materialize one component under a claim. The claim is taken before the
+   * Materialize one component under a hold. The hold is taken before the
    * store read, so nothing can drop the value between reading and installing
    * it, and it is released by the caller once the read has settled.
    */
   const materialize = async (id: string, component: string): Promise<void> => {
-    const release = leases.acquire({ entityId: id, component });
+    const release = residency.hold({ entityId: id, component });
     try {
-      // A resident value is shared, not re-read; claiming it refreshes its
+      // A resident value is shared, not re-read; holding it refreshes its
       // grace period, which is what makes a remount inside the TTL free.
       if (isComponentResident(id, component)) return;
       let reads = inFlightReads.get(id);
@@ -1120,10 +1134,8 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     } finally {
       release();
       // A read that installed nothing leaves no value to keep, so it leaves no
-      // claim behind either.
-      if (!isComponentResident(id, component) && leases.refsOf({ entityId: id, component }) === 0) {
-        leases.forget({ entityId: id, component });
-      }
+      // residency entry behind either.
+      if (!isComponentResident(id, component)) residency.remove({ entityId: id, component });
     }
   };
 
@@ -1147,48 +1159,45 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   };
 
   /**
-   * Claim every value before reading any of them, so nothing a long-lived reader
-   * depends on can go inactive between the read installing it and the claim
+   * Hold every value before reading any of them, so nothing a long-lived reader
+   * depends on can lose its hold between the read installing it and this hold
    * replacing the read's own one. A component the read installs nothing for
-   * keeps no claim: there is no value to hold.
+   * keeps no hold: there is no value to hold.
    */
-  const acquire = async (id: string, components: readonly string[]): Promise<Release> => {
-    /** A claim on a value that never arrived leaves no residency entry behind. */
-    const dropEmptyClaim = (entityId: string, component: string): void => {
-      if (
-        leases.refsOf({ entityId, component }) === 0 &&
-        !isComponentResident(entityId, component)
-      ) {
-        leases.forget({ entityId, component });
+  const hold = async (id: string, components: readonly string[]): Promise<Release> => {
+    /** A hold on a value that never arrived leaves no residency entry behind. */
+    const dropEmptyHold = (entityId: string, component: string): void => {
+      if (!isComponentResident(entityId, component)) {
+        residency.remove({ entityId, component });
       }
     };
-    const claims: { component: string; release: Release }[] = [];
+    const holds: { component: string; release: Release }[] = [];
     for (const component of new Set(components)) {
-      claims.push({ component, release: leases.acquire({ entityId: id, component }) });
+      holds.push({ component, release: residency.hold({ entityId: id, component }) });
     }
     try {
-      await Promise.all(claims.map(({ component }) => materialize(id, component)));
+      await Promise.all(holds.map(({ component }) => materialize(id, component)));
     } catch (thrown) {
-      for (const { component, release } of claims) {
+      for (const { component, release } of holds) {
         release();
-        dropEmptyClaim(id, component);
+        dropEmptyHold(id, component);
       }
       throw thrown;
     }
-    const claimed: Release[] = [];
-    for (const { component, release } of claims) {
+    const held: Release[] = [];
+    for (const { component, release } of holds) {
       if (isComponentResident(id, component)) {
-        claimed.push(release);
+        held.push(release);
         continue;
       }
       release();
-      dropEmptyClaim(id, component);
+      dropEmptyHold(id, component);
     }
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      for (const release of claimed) release();
+      for (const release of held) release();
     };
   };
 
@@ -1223,7 +1232,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     iterate,
     fullyResident,
     read,
-    acquire,
+    hold,
     isComponentResident,
     residentComponents,
     componentVersion,

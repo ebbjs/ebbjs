@@ -130,11 +130,11 @@ const seed = async (
 
 const flush = () => act(async () => {});
 
-const leases = (client: Client) => client.replicaStats.leases;
+const residency = (client: Client) => client.replicaStats.residency;
 
 /** Wait until the mounted result holds `count` claims. */
 const settled = async (client: Client, count: number): Promise<void> =>
-  waitFor(() => expect(leases(client).leased).toBe(count));
+  waitFor(() => expect(residency(client).held).toBe(count));
 
 /** Projected rows plus the status and loading flag the hook reports. */
 function NoteList({ tag }: { tag?: string } = {}) {
@@ -184,20 +184,20 @@ describe("useQuery lease lifecycle (#944)", () => {
 
   it("leases the components a mounted result read and releases every one on unmount", async () => {
     await storeBacked(client, "note_1", { title: "One", body: "body", tag: "a" });
-    expect(leases(client)).toMatchObject({ leased: 0, inactive: 0, resident: 0 });
+    expect(residency(client)).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
 
     const { unmount } = renderWithClient(client, <NoteList />);
     // Every component the row carries, because an unselected row read reads the
     // model whole: two the store served, one the log had already folded.
     await settled(client, 3);
 
-    expect(leases(client)).toMatchObject({
-      leased: 3,
-      inactive: 0,
+    expect(residency(client)).toMatchObject({
+      held: 3,
+      inGrace: 0,
       byComponent: {
-        "note/title": { leased: 1, inactive: 0 },
-        "note/body": { leased: 1, inactive: 0 },
-        "note/tag": { leased: 1, inactive: 0 },
+        "note/title": { held: 1, inGrace: 0 },
+        "note/body": { held: 1, inGrace: 0 },
+        "note/tag": { held: 1, inGrace: 0 },
       },
     });
     expect(client.subscriptions.stats()).toMatchObject({ live: 1, inactive: 0, dependencies: 3 });
@@ -207,14 +207,12 @@ describe("useQuery lease lifecycle (#944)", () => {
     // Unmount releases the subscriber, not the values: the result goes
     // inactive and keeps its claims while the one residency TTL runs.
     expect(client.subscriptions.stats()).toMatchObject({ live: 0, inactive: 1 });
-    expect(leases(client)).toMatchObject({ leased: 3, inactive: 0 });
+    expect(residency(client)).toMatchObject({ held: 3, inGrace: 0 });
 
-    // The TTL ends the result and its claims together; each value then waits
-    // out its own grace period before it leaves.
+    // The TTL ends the result and its holds together; all three components are
+    // leaves, so releasing the holds leaves no residency keys behind.
     await waitFor(() => expect(client.subscriptions.stats().inactive).toBe(0));
-    expect(leases(client)).toMatchObject({ leased: 0, inactive: 3 });
-    await waitFor(() => expect(leases(client).resident).toBe(0));
-    expect(leases(client)).toMatchObject({ leased: 0, inactive: 0, resident: 0 });
+    expect(residency(client)).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
   });
 
   it("remounts inside the TTL with no store read and no re-run when nothing it read changed", async () => {
@@ -323,10 +321,10 @@ describe("useQuery lease lifecycle (#944)", () => {
 
     expect(screen.getByTestId("fallback").textContent).toBe("failed");
     expect(client.subscriptions.stats()).toMatchObject({ live: 0, inactive: 1 });
-    expect(leases(client)).toMatchObject({ leased: 3, inactive: 0 });
+    expect(residency(client)).toMatchObject({ held: 3, inGrace: 0 });
 
-    await waitFor(() => expect(leases(client).resident).toBe(0));
-    expect(leases(client)).toMatchObject({ leased: 0, inactive: 0, resident: 0 });
+    await waitFor(() => expect(residency(client).resident).toBe(0));
+    expect(residency(client)).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
     consoleError.mockRestore();
   });
 
@@ -350,7 +348,7 @@ describe("useQuery lease lifecycle (#944)", () => {
     await flush();
 
     expect(screen.getByTestId("fallback").textContent).toBe("waiting");
-    expect(leases(client).resident).toBe(0);
+    expect(residency(client).resident).toBe(0);
     expect(client.subscriptions.stats()).toMatchObject({ live: 0, inactive: 0 });
   });
 
@@ -361,10 +359,10 @@ describe("useQuery lease lifecycle (#944)", () => {
       await storeBacked(fresh, "note_1", { title: "One", body: "body", tag: "a" });
       const acquired: number[] = [];
       let releases = 0;
-      const realAcquire = fresh.replica.acquire.bind(fresh.replica);
-      vi.spyOn(fresh.replica, "acquire").mockImplementation(async (id, components) => {
+      const realHold = fresh.replica.hold.bind(fresh.replica);
+      vi.spyOn(fresh.replica, "hold").mockImplementation(async (id, components) => {
         acquired.push(components.length);
-        const release = await realAcquire(id, components);
+        const release = await realHold(id, components);
         return () => {
           releases += 1;
           release();
@@ -374,16 +372,16 @@ describe("useQuery lease lifecycle (#944)", () => {
       const list = <NoteList />;
       const tree = withProvider(fresh, list);
       const { unmount } = render(strict ? <StrictMode>{tree}</StrictMode> : tree);
-      await waitFor(() => expect(leases(fresh).leased).toBe(3));
+      await waitFor(() => expect(residency(fresh).held).toBe(3));
       const mounted = {
         refs: fresh.subscriptions.entries().map((entry) => entry.refs),
-        leased: leases(fresh).leased,
+        held: residency(fresh).held,
         acquired: [...acquired],
         titles: screen.getByTestId("titles").textContent,
       };
 
       unmount();
-      await waitFor(() => expect(leases(fresh).resident).toBe(0));
+      await waitFor(() => expect(residency(fresh).resident).toBe(0));
       return { mounted, acquired, releases };
     };
 
@@ -398,7 +396,7 @@ describe("useQuery lease lifecycle (#944)", () => {
     expect(strict.mounted).toEqual(plain.mounted);
     expect(strict.acquired).toEqual(plain.acquired);
     expect(strict.releases).toBe(plain.releases);
-    expect(plain.mounted).toMatchObject({ refs: [1], leased: 3, acquired: [3, 3], titles: "One" });
+    expect(plain.mounted).toMatchObject({ refs: [1], held: 3, acquired: [3, 3], titles: "One" });
     expect(plain.acquired).toEqual([3, 3]);
     expect(plain.releases).toBe(2);
   });
@@ -433,7 +431,7 @@ describe("useQuery lease lifecycle (#944)", () => {
     unmount();
     expect(client.subscriptions.stats().live).toBe(0);
     await waitFor(() => expect(client.subscriptions.stats().inactive).toBe(0));
-    await waitFor(() => expect(leases(client).resident).toBe(0));
-    expect(leases(client)).toMatchObject({ leased: 0, inactive: 0, resident: 0 });
+    await waitFor(() => expect(residency(client).resident).toBe(0));
+    expect(residency(client)).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
   });
 });

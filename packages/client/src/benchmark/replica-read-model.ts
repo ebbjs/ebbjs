@@ -28,7 +28,7 @@ import { arch, cpus, platform, release } from "node:os";
 import { Type } from "@sinclair/typebox";
 import { EBB_COMPONENTS, EBB_MODEL_NAME, type Entity, type Update } from "@ebbjs/core";
 import { createReplica, DEFAULT_JOURNAL_CAPACITY, jsonBytes } from "@ebbjs/storage/replica";
-import type { Replica, ReplicaBytes, ReplicaStats } from "@ebbjs/storage/replica";
+import type { Replica, ReplicaBytes, ReplicaStats, ResidencyTimers } from "@ebbjs/storage/replica";
 import type { ReplicaRecord } from "@ebbjs/storage/types";
 import { defineModel, e, ModelRegistry, seedRegistry } from "@ebbjs/schema";
 
@@ -595,7 +595,7 @@ for (const searchCase of searchCases) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Leased bodies
+// 5. Held bodies
 // ---------------------------------------------------------------------------
 
 const bodySample = workspace.bodyIds.slice(0, Math.min(100, workspace.bodyIds.length));
@@ -624,8 +624,8 @@ store.reset();
 await replica.read(primaryBody, bodyComponents);
 const warmReads = store.snapshot().calls;
 
-// A remount is the same read again after the projection released its claim;
-// the inactive lease is what makes it free. Count the store reads over several
+// A remount is the same read again after the projection released its hold;
+// the grace period is what makes it free. Count the store reads over several
 // remounts rather than reading one sample as a rate.
 store.reset();
 for (let remount = 0; remount < MOUNT_REMOUNTS; remount += 1) {
@@ -634,15 +634,15 @@ for (let remount = 0; remount < MOUNT_REMOUNTS; remount += 1) {
 }
 const remountReads = store.snapshot().calls / MOUNT_REMOUNTS;
 
-// A mounted row subscription holds the same value under a live lease. The
-// registry is the shipped one; the test is whether a live claim is visible.
+// A mounted row subscription holds the same value under a live hold. The
+// registry is the shipped one; the test is whether a live hold is visible.
 const mounted = createSubscriptionRegistry(replica);
 const mountedBody = mounted.open({ kind: "row", row: primaryBody, components: bodyComponents });
-const mountedLeases = replica.stats().leases;
+const mountedResidency = replica.stats().residency;
 mountedBody.release();
 mounted.close();
 
-// Let the released claims age a little so the oldest-inactive counter has a
+// Let the released holds age a little so the oldest-in-grace counter has a
 // non-zero age to report.
 await new Promise((resolve) => setTimeout(resolve, 20));
 // The row is in the record either way; what the reads install is the value, so
@@ -650,7 +650,7 @@ await new Promise((resolve) => setTimeout(resolve, 20));
 const bodiesResident = bodySample.filter((id) =>
   replica.isComponentResident(id, bodyComponent),
 ).length;
-const bodyLeases = replica.stats().leases;
+const bodyResidency = replica.stats().residency;
 if (coldReads !== 1) {
   throw new Error(`store-backed body self-check: cold read touched ${coldReads} store rows`);
 }
@@ -662,14 +662,14 @@ if (bodiesResident < bodySample.length) {
     `store-backed body self-check: ${bodiesResident} of ${bodySample.length} body values stayed resident`,
   );
 }
-if (bodyLeases.leased !== 0) {
-  throw new Error(`store-backed body self-check: ${bodyLeases.leased} leases outlived their read`);
+if (bodyResidency.held !== 0) {
+  throw new Error(`store-backed body self-check: ${bodyResidency.held} holds outlived their read`);
 }
 if (remountReads !== 0) {
   throw new Error(`store-backed body self-check: a remount read ${remountReads} store rows`);
 }
-if (mountedLeases.leased < 1) {
-  throw new Error("store-backed body self-check: a mounted subscription held no lease");
+if (mountedResidency.held < 1) {
+  throw new Error("store-backed body self-check: a mounted subscription held no hold");
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,27 +1101,73 @@ const measureRecordBodies = (): BodyHolding & { readonly replicaBytes: ReplicaBy
   return { ...held, replicaBytes: fromRecord.bytes() };
 };
 
+/** A manual clock and timer queue, so the benchmark can advance past grace. */
+const createManualClock = (): {
+  readonly timers: ResidencyTimers;
+  readonly now: () => number;
+  advance(ms: number): void;
+} => {
+  let clock = 0;
+  let nextId = 1;
+  const tasks = new Map<number, { at: number; fn: () => void }>();
+  const timers: ResidencyTimers = {
+    setTimeout: (fn, delayMs) => {
+      const id = nextId++;
+      tasks.set(id, { at: clock + delayMs, fn });
+      return id;
+    },
+    clearTimeout: (handle) => {
+      tasks.delete(handle as unknown as number);
+    },
+  };
+  return {
+    timers,
+    now: () => clock,
+    advance: (ms) => {
+      const target = clock + ms;
+      for (;;) {
+        const due = [...tasks.entries()]
+          .filter(([, task]) => task.at <= target)
+          .sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+        if (due === undefined) break;
+        tasks.delete(due[0]);
+        clock = due[1].at;
+        due[1].fn();
+      }
+      clock = target;
+    },
+  };
+};
+
 /**
- * #975's remaining half: a body **folded by a live ingest** is still resident.
- *
- * The same rows arrive the way a synced body does — a create, then one map
- * `merge` carrying the body — so the replica folds the value and owns it. No
- * claim owns a folded value, so no grace period takes it back, and it is not
- * the record's to drop: #972 and #976 are what free it. This figure staying
- * non-zero is correct today, not a regression against the record figure above.
+ * A body **applied by a live ingest** enters grace directly, and after its
+ * grace period no hold is needed for it to leave. The same rows arrive the
+ * way a synced body does — a create, then one map `merge` carrying the body —
+ * so the replica applies the value. No hold owns it, so the grace period
+ * takes it back and the row stays (#972 closes the #957 gap).
  */
-const measureFoldedBodies = (): BodyHolding & { readonly replicaBytes: ReplicaBytes } => {
+const measureFoldedBodies = (): BodyHolding & {
+  readonly preGrace: BodyHolding;
+  readonly replicaBytes: ReplicaBytes;
+} => {
   const bodies = workspace.bodyIds.flatMap((id) => {
     const entity = workspace.rows.get(id);
     return entity === undefined ? [] : [entity];
   });
-  if (bodies.length === 0) throw new Error("folded-body measurement: no body rows");
+  if (bodies.length === 0) throw new Error("applied-body measurement: no body rows");
 
-  const folded = createReplica(loadOptions);
+  const clock = createManualClock();
+  const folded = createReplica({
+    residencyTtlMs: 1_000,
+    timers: clock.timers,
+    now: clock.now,
+  });
   let position = 0;
   for (const body of bodies) {
     const content = body.data.fields["content"];
-    if (content === undefined) throw new Error(`folded-body measurement: ${body.id} has no body`);
+    if (content === undefined) {
+      throw new Error(`applied-body measurement: ${body.id} has no body`);
+    }
     position += 1;
     const hlc = makeHlc(position);
     const updates: readonly Update[] = [
@@ -1148,22 +1194,45 @@ const measureFoldedBodies = (): BodyHolding & { readonly replicaBytes: ReplicaBy
     );
   }
 
+  const preGrace = heldBodies(folded);
+  if (preGrace.rows !== bodies.length) {
+    throw new Error(
+      `applied-body measurement: ${preGrace.rows} of ${bodies.length} body rows are resident`,
+    );
+  }
+  if (preGrace.residentValues !== bodies.length) {
+    throw new Error(
+      `applied-body measurement: ${preGrace.residentValues} of ${bodies.length} applied body values are resident before grace`,
+    );
+  }
+  const before = folded.stats().residency;
+  if (before.held !== 0 || before.inGrace !== bodies.length || before.timers !== bodies.length) {
+    throw new Error("applied-body measurement: an applied map body did not enter grace");
+  }
+
+  clock.advance(1_000);
+
   const held = heldBodies(folded);
   if (held.rows !== bodies.length) {
     throw new Error(
-      `folded-body measurement: ${held.rows} of ${bodies.length} body rows stayed resident`,
+      `applied-body measurement: ${held.rows} of ${bodies.length} body rows stayed after grace`,
     );
   }
-  if (held.residentValues !== bodies.length) {
+  if (held.residentValues !== 0 || held.valueBytes !== 0) {
     throw new Error(
-      `folded-body measurement: ${held.residentValues} of ${bodies.length} folded body values stayed resident`,
+      `applied-body measurement: ${held.residentValues} of ${bodies.length} applied body values survived grace`,
     );
   }
   const stats = folded.stats();
-  if (stats.leases.leased !== 0 || stats.leases.inactive !== 0) {
-    throw new Error("folded-body measurement: a folded row was lease-owned");
+  if (
+    stats.residency.held !== 0 ||
+    stats.residency.inGrace !== 0 ||
+    stats.residency.resident !== 0 ||
+    stats.residency.timers !== 0
+  ) {
+    throw new Error("applied-body measurement: residency counters did not clear after grace");
   }
-  return { ...held, replicaBytes: folded.bytes() };
+  return { ...held, preGrace, replicaBytes: folded.bytes() };
 };
 
 const recordBodies = measureRecordBodies();
@@ -2022,11 +2091,12 @@ push(
   "The record is a row list (#977): each of its body entries names `page_content/content` and",
   `carries no value, so loading it retains ${grouped(recordBodies.rows)} body rows in`,
   `\`stats().byModel[\`${BODY_TYPE}\`]\` and ${grouped(recordBodies.valueBytes)} bytes of body JSON (section 1c).`,
-  "A synced body still folds whole: a live `ingest` leaves its value resident, with no claim",
-  `owning it, so **${grouped(foldedBodies.residentValues)} folded body values stay resident`,
-  `(${mb(foldedBodies.valueBytes)} of body JSON)** until #972/#976 reclaim them. That, not the row`,
-  "list, is why a real client's memory exceeds the metadata totals above. #957 measured 500 bodies",
-  "× 64 KiB ≈ 63.4 MiB retained with every subscription ended.",
+  "A synced map body is applied by a live `ingest` and enters grace with no hold. After the",
+  `grace period **${grouped(foldedBodies.residentValues)} applied body values stay resident`,
+  `(${mb(foldedBodies.valueBytes)} of body JSON; ${grouped(foldedBodies.preGrace.residentValues)}`,
+  `values, ${mb(foldedBodies.preGrace.valueBytes)} before grace)** — the row stays and the value`,
+  "leaves (#972 closes the #957 gap). #957 measured 500 bodies × 64 KiB ≈ 63.4 MiB retained with",
+  "every subscription ended before this fix.",
   "The totals run ~14% above the #495 spike's 15.1 MB for the same 50,000 rows because every",
   "field here carries a per-field `update_id` of realistic length (`u_page_1234_title`, ~20–22",
   "chars, close to a 21-char nanoid) where the spike used short `u_${n}` placeholders, so the",
@@ -2118,14 +2188,14 @@ if (heapAccounts === null) {
 
 // 1c. Bodies: a row in the record, a value in memory
 push(
-  "### Bodies: a row in the record, a value only when the log folds one (#977)",
+  "### Bodies: a row in the record, a value only while held or applied (#977, #972)",
   "",
   "Two different claims, measured separately because they answer different questions.",
   "",
   "| case | body rows held | body values resident | body value JSON | replica JSON (rows + values + index) |",
   "| --- | ---: | ---: | ---: | ---: |",
   `| body rows in the record, \`load\`ed | ${grouped(recordBodies.rows)} | ${grouped(recordBodies.residentValues)} | ${bytes(recordBodies.valueBytes)} | ${mb(recordBodies.replicaBytes.total)} (rows ${kb(recordBodies.replicaBytes.rows)}, values ${kb(recordBodies.replicaBytes.values)}, index ${mb(recordBodies.replicaBytes.index)}) |`,
-  `| body rows folded by a live \`ingest\` | ${grouped(foldedBodies.rows)} | ${grouped(foldedBodies.residentValues)} | ${mb(foldedBodies.valueBytes)} | ${mb(foldedBodies.replicaBytes.total)} (rows ${kb(foldedBodies.replicaBytes.rows)}, values ${mb(foldedBodies.replicaBytes.values)}, index ${kb(foldedBodies.replicaBytes.index)}) |`,
+  `| body rows applied by a live \`ingest\`, after grace | ${grouped(foldedBodies.rows)} | ${grouped(foldedBodies.residentValues)} | ${mb(foldedBodies.valueBytes)} | ${mb(foldedBodies.replicaBytes.total)} (rows ${kb(foldedBodies.replicaBytes.rows)}, values ${mb(foldedBodies.replicaBytes.values)}, index ${kb(foldedBodies.replicaBytes.index)}) |`,
   "",
   `**${grouped(recordBodies.rows)} body rows in the record, ${grouped(recordBodies.residentValues)} body values resident, ${grouped(recordBodies.valueBytes)} bytes of body JSON.**`,
   "That is the row list working: the entry names `page_content/content`, the row is findable in",
@@ -2138,12 +2208,11 @@ push(
     bodyJson,
   )} below if every body were held whole.`,
   "",
-  `**A body folded by a live ingest is still resident: ${mb(foldedBodies.valueBytes)} of body JSON.**`,
-  "That is **not** a regression of the figure above and it is not this slice's to fix: the value",
-  "arrived as a map `merge`, the replica folded it and owns it, and no claim owns a folded value so",
-  "no grace period reclaims it. #972 and #976 are what free it; until then the record is cheap and",
-  "the fold is not. The values were never in the snapshot under either shape — under the old one",
-  "because the fixture left the body rows out, under this one because the entry carries no value.",
+  `**After its grace period, an applied map body leaves: ${mb(foldedBodies.valueBytes)} of body JSON remains (was ${mb(foldedBodies.preGrace.valueBytes)} before grace).**`,
+  "A map-shaped value follows holds and grace whether a read installed it or an Action applied it,",
+  "and the row stays while its value leaves (#972, #957). The values were never in the snapshot",
+  "under either shape — under the old one because the fixture left the body rows out, under this",
+  "one because the entry carries no value and the applied value has expired.",
   "",
 );
 
@@ -2279,13 +2348,13 @@ push(
   "",
 );
 
-// 5. Leased bodies
+// 5. Held bodies
 push(
-  "## 5. Leased bodies",
+  "## 5. Held bodies",
   "",
   `\`${BODY_TYPE}\` is the store-backed type: the record carries the row and names`,
   "`page_content/content` without a value, so `replica.read(id, components)` reads that value",
-  "through the store under a lease (`residencyTtlMs: 0` here, so a read stays warm for the whole",
+  "through the store under a hold (`residencyTtlMs: 0` here, so a read stays warm for the whole",
   "sweep). Each document below is read once, so every timed read is cold; a second read inside the",
   "grace period is what a remount costs.",
   "",
@@ -2300,10 +2369,10 @@ push(
   `| store rows read by a warm re-read | ${grouped(warmReads)} |`,
   `| store rows read per remount (mean over ${MOUNT_REMOUNTS}) | ${fixed(remountReads, 2)} |`,
   `| body values resident after the sweep | ${grouped(bodiesResident)} |`,
-  `| lease count after the sweep (leased + inactive) | ${grouped(bodyLeases.leased + bodyLeases.inactive)} |`,
-  `| leases held by a mounted row subscription | ${grouped(mountedLeases.leased)} |`,
-  `| claims waiting out their grace period | ${grouped(bodyLeases.inactive)} |`,
-  `| oldest inactive age | ${ms(bodyLeases.oldestInactiveMs)} |`,
+  `| residency keys after the sweep (held + in grace) | ${grouped(bodyResidency.held + bodyResidency.inGrace)} |`,
+  `| values held by a mounted row subscription | ${grouped(mountedResidency.held)} |`,
+  `| values waiting out their grace period | ${grouped(bodyResidency.inGrace)} |`,
+  `| oldest grace age | ${ms(bodyResidency.oldestInGraceMs)} |`,
   "",
 );
 

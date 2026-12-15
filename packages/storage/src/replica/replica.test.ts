@@ -1736,12 +1736,12 @@ describe("replica: journal capacity (#499)", () => {
       changes: 0,
       changeFloor: 4,
       readsInFlight: 0,
-      leases: {
-        leased: 0,
-        inactive: 0,
+      residency: {
+        held: 0,
+        inGrace: 0,
         resident: 0,
         timers: 0,
-        oldestInactiveMs: 0,
+        oldestInGraceMs: 0,
         byComponent: {},
       },
       components: 0,
@@ -1935,12 +1935,12 @@ describe("replica: stats (#499)", () => {
       changes: 3,
       changeFloor: 0,
       readsInFlight: 0,
-      leases: {
-        leased: 0,
-        inactive: 0,
+      residency: {
+        held: 0,
+        inGrace: 0,
         resident: 0,
         timers: 0,
-        oldestInactiveMs: 0,
+        oldestInGraceMs: 0,
         byComponent: {},
       },
       components: 2,
@@ -1985,14 +1985,16 @@ describe("replica: a row a read installs from the store (#500)", () => {
     // and the revision a derived reader tracks does not move.
     expect(replica.revision).toBe(0);
     expect(replica.changesSince(0)).toEqual([]);
-    // The read released its claim before returning, so the value waits out one
-    // grace period rather than vanishing from under the projection.
-    expect(replica.stats().leases).toMatchObject({
-      leased: 0,
-      inactive: 1,
-      resident: 1,
-      timers: 1,
-      byComponent: { "document/text": { leased: 0, inactive: 1 } },
+    // The read released its hold before returning. A leaf is always resident
+    // in its row entry, and a non-removable value never enters grace, so the
+    // release leaves no residency key behind.
+    expect(replica.stats().residency).toEqual({
+      held: 0,
+      inGrace: 0,
+      resident: 0,
+      timers: 0,
+      oldestInGraceMs: 0,
+      byComponent: {},
     });
     expect(fired).toBe(1);
   });
@@ -2007,12 +2009,12 @@ describe("replica: a row a read installs from the store (#500)", () => {
     expect(await replica.read("doc_1", ["document/text"])).toBeNull();
     expect(replica.get("doc_1")).toBeUndefined();
     expect(replica.revision).toBe(0);
-    expect(replica.stats().leases).toEqual({
-      leased: 0,
-      inactive: 0,
+    expect(replica.stats().residency).toEqual({
+      held: 0,
+      inGrace: 0,
       resident: 0,
       timers: 0,
-      oldestInactiveMs: 0,
+      oldestInGraceMs: 0,
       byComponent: {},
     });
 
@@ -2066,9 +2068,9 @@ describe("replica: a row a read installs from the store (#500)", () => {
 
     await expect(replica.read("note_1", ["note/body"])).rejects.toThrow("store down");
     // A read that installed nothing leaves neither a claim nor bookkeeping.
-    expect(replica.stats().leases).toMatchObject({
-      leased: 0,
-      inactive: 0,
+    expect(replica.stats().residency).toMatchObject({
+      held: 0,
+      inGrace: 0,
       resident: 0,
     });
     expect(replica.stats().readsInFlight).toBe(0);
@@ -2096,7 +2098,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
     expect(reads).toEqual(["note_1:note/body", "note_1:note/body"]);
     expect(loaded?.data.fields.body).toEqual(leaf("body", "u_body", 10));
     expect(loaded?.data.fields.title).toEqual(leaf("Renamed", "u_1", 20));
-    expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 1, resident: 1 });
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
     expect(replica.stats().readsInFlight).toBe(0);
   });
 
@@ -2127,7 +2129,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
 
     expect(reads).toEqual(["note_1:note/body", "note_1:note/body"]);
     expect(loaded?.data.fields.body).toEqual(leaf("body", "u_body", 10));
-    expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 1, resident: 1 });
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
     expect(replica.stats().readsInFlight).toBe(0);
   });
 
@@ -2151,7 +2153,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
     expect(second.status).toBe("rejected");
     // One store read served both callers.
     expect(reads).toEqual(["doc_1"]);
-    expect(replica.stats().leases).toMatchObject({ leased: 0, resident: 0 });
+    expect(replica.stats().residency).toMatchObject({ held: 0, resident: 0 });
     expect(replica.stats().readsInFlight).toBe(0);
 
     down = false;
@@ -2365,10 +2367,11 @@ describe("replica: a row a read installs from the store (#500)", () => {
 
     for (const id of Object.keys(rows)) await replica.read(id, ["document/text"]);
 
-    // The values are warm; the read path kept nothing else. A leftover entry
-    // would show up here as a row with a read it never settled.
+    // The leaf values are warm in their row entries; the read path kept
+    // nothing else. A leftover entry would show up here as a row with a read
+    // it never settled.
     expect(replica.stats().readsInFlight).toBe(0);
-    expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 50, resident: 50 });
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
   });
 
   it("drops the reads in flight on load", async () => {
@@ -2392,7 +2395,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
     expect(replica.get("doc_1")).toBeUndefined();
   });
 
-  it("holds the lease from before the store read until the value is installed", async () => {
+  it("holds the key from before the store read until the value is installed", async () => {
     let deliver!: (row: Entity) => void;
     const replica = createReplica({
       residencyTtlMs: 1_000,
@@ -2403,20 +2406,24 @@ describe("replica: a row a read installs from the store (#500)", () => {
     });
 
     const reading = replica.read("doc_1", ["document/text"]);
-    expect(replica.stats().leases).toMatchObject({
-      leased: 1,
-      inactive: 0,
+    expect(replica.stats().residency).toMatchObject({
+      held: 1,
+      inGrace: 0,
       resident: 1,
-      byComponent: { "document/text": { leased: 1, inactive: 0 } },
+      byComponent: { "document/text": { held: 1, inGrace: 0 } },
     });
 
     deliver(documentRow("doc_1"));
     expect(await reading).toEqual(documentRow("doc_1"));
-    expect(replica.stats().leases).toMatchObject({
-      leased: 0,
-      inactive: 1,
-      resident: 1,
-      byComponent: { "document/text": { leased: 0, inactive: 1 } },
+    // The leaf is non-removable: releasing its last hold removes the key at
+    // once rather than timing it out into grace.
+    expect(replica.stats().residency).toEqual({
+      held: 0,
+      inGrace: 0,
+      resident: 0,
+      timers: 0,
+      oldestInGraceMs: 0,
+      byComponent: {},
     });
   });
 
@@ -2481,12 +2488,12 @@ describe("replica: a row a read installs from the store (#500)", () => {
 
     expect(await replica.read("e_1", ["todo/title"])).toBeNull();
     expect(replica.revision).toBe(0);
-    expect(replica.stats().leases).toEqual({
-      leased: 0,
-      inactive: 0,
+    expect(replica.stats().residency).toEqual({
+      held: 0,
+      inGrace: 0,
       resident: 0,
       timers: 0,
-      oldestInactiveMs: 0,
+      oldestInGraceMs: 0,
       byComponent: {},
     });
   });
@@ -2517,9 +2524,9 @@ describe("replica: a row a read installs from the store (#500)", () => {
     // The claim has nothing left to keep, so it does not report residency the
     // composed view does not have.
     expect(replica.stats().components).toBe(0);
-    expect(replica.stats().leases).toMatchObject({
-      leased: 0,
-      inactive: 0,
+    expect(replica.stats().residency).toMatchObject({
+      held: 0,
+      inGrace: 0,
       resident: 0,
       byComponent: {},
     });
@@ -2597,7 +2604,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
     expect(replica.stats()).toMatchObject({
       entities: 10_000,
       byModel: { page: 10_000 },
-      leases: { leased: 0, inactive: 0, resident: 0 },
+      residency: { held: 0, inGrace: 0, resident: 0 },
     });
     expect(replica.stats().byModel.document).toBeUndefined();
 
@@ -2606,28 +2613,23 @@ describe("replica: a row a read installs from the store (#500)", () => {
     expect(replica.stats()).toMatchObject({
       entities: 10_001,
       byModel: { page: 10_000, document: 1 },
-      leases: {
-        leased: 0,
-        inactive: 1,
-        resident: 1,
-        byComponent: { "document/text": { leased: 0, inactive: 1 } },
-      },
+      residency: { held: 0, inGrace: 0, resident: 0, byComponent: {} },
     });
   });
 
-  it("evicts a row, its value, and the claim waiting out its grace period", async () => {
+  it("evicts a row and its value", async () => {
     const rows = { doc_1: documentRow("doc_1") };
     const replica = createReplica({ readComponent: reader(rows) });
     await replica.read("doc_1", ["document/text"]);
-    expect(replica.stats().leases).toMatchObject({ inactive: 1, resident: 1 });
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
 
     replica.evict(["doc_1"]);
 
     expect(replica.get("doc_1")).toBeUndefined();
     expect(replica.stats().components).toBe(0);
-    expect(replica.stats().leases).toMatchObject({
-      leased: 0,
-      inactive: 0,
+    expect(replica.stats().residency).toMatchObject({
+      held: 0,
+      inGrace: 0,
       resident: 0,
       byComponent: {},
     });
@@ -2642,7 +2644,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
 
     for (const id of Object.keys(rows)) await replica.read(id, ["document/text"]);
 
-    expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 20, resident: 20 });
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
     expect(replica.stats().byModel).toEqual({ document: 20 });
   });
 
@@ -2692,7 +2694,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
     expect(replica.stats()).toMatchObject({
       entities: 2,
       byModel: { document: 1, todo: 1 },
-      leases: { leased: 0, inactive: 0, resident: 0 },
+      residency: { held: 0, inGrace: 0, resident: 0 },
     });
   });
 
@@ -2705,7 +2707,16 @@ describe("replica: a row a read installs from the store (#500)", () => {
       vi.useRealTimers();
     });
 
-    it("keeps a store-installed leaf after its grace period, journalling nothing", async () => {
+    /** A map-shaped document: removable, so its value follows holds and grace. */
+    const mapRow = (id = "doc_1"): Entity =>
+      entity({
+        id,
+        model: "document",
+        data: { fields: { content: map({ text: leaf(`body ${id}`, `u_${id}`, 5) }) } },
+        last_gsn: 5,
+      });
+
+    it("keeps a store-installed leaf without a grace period, journalling nothing", async () => {
       const rows = { doc_1: documentRow("doc_1") };
       const replica = createReplica({
         residencyTtlMs: 1_000,
@@ -2716,48 +2727,57 @@ describe("replica: a row a read installs from the store (#500)", () => {
 
       await vi.advanceTimersByTimeAsync(999);
       expect(replica.get("doc_1")).toEqual(documentRow("doc_1"));
-      expect(replica.stats().leases.oldestInactiveMs).toBe(999);
+      expect(replica.stats().residency).toEqual({
+        held: 0,
+        inGrace: 0,
+        resident: 0,
+        timers: 0,
+        oldestInGraceMs: 0,
+        byComponent: {},
+      });
 
       await vi.advanceTimersByTimeAsync(1);
 
-      // A leaf is always resident in its row index entry, so a claim running
-      // out cannot take it away. The release is still not a content change: no
-      // revision move and no journal entry.
+      // A leaf is always resident in its row index entry and never enters
+      // grace: no timer ran, no revision moved, and no journal entry exists.
       expect(replica.get("doc_1")).toEqual(documentRow("doc_1"));
       expect(replica.revision).toBe(revision);
       expect(replica.changesSince(revision)).toEqual([]);
-      expect(replica.stats().leases).toEqual({
-        leased: 0,
-        inactive: 0,
+      expect(replica.stats().residency).toEqual({
+        held: 0,
+        inGrace: 0,
         resident: 0,
         timers: 0,
-        oldestInactiveMs: 0,
+        oldestInGraceMs: 0,
         byComponent: {},
       });
     });
 
-    it("cancels the pending release when a read lands inside the grace period", async () => {
-      const rows = { doc_1: documentRow("doc_1") };
+    it("cancels a removable value's pending expiry when a read lands inside grace", async () => {
       const reads: string[] = [];
       const replica = createReplica({
         residencyTtlMs: 1_000,
-        readComponent: reader(rows, reads),
+        readComponent: async (id) => {
+          reads.push(id);
+          return mapRow(id);
+        },
       });
-      await replica.read("doc_1", ["document/text"]);
+      await replica.read("doc_1", ["document/content"]);
 
       await vi.advanceTimersByTimeAsync(600);
-      await replica.read("doc_1", ["document/text"]);
+      await replica.read("doc_1", ["document/content"]);
       expect(reads).toEqual(["doc_1"]);
 
       await vi.advanceTimersByTimeAsync(600);
-      expect(replica.get("doc_1")).toEqual(documentRow("doc_1"));
+      expect(replica.isComponentResident("doc_1", "document/content")).toBe(true);
 
       await vi.advanceTimersByTimeAsync(400);
-      expect(replica.get("doc_1")).toEqual(documentRow("doc_1"));
+      expect(replica.isComponentResident("doc_1", "document/content")).toBe(false);
       expect(reads).toEqual(["doc_1"]);
+      expect(replica.components("document/content")).toEqual(["doc_1"]);
     });
 
-    it("never expires a value under a live claim", async () => {
+    it("never expires a removable value under a live hold", async () => {
       let deliver!: (row: Entity) => void;
       const replica = createReplica({
         residencyTtlMs: 1_000,
@@ -2767,40 +2787,44 @@ describe("replica: a row a read installs from the store (#500)", () => {
           }),
       });
 
-      const reading = replica.read("doc_1", ["document/text"]);
+      const reading = replica.read("doc_1", ["document/content"]);
       await vi.advanceTimersByTimeAsync(10 * 60_000);
-      deliver(documentRow("doc_1"));
+      deliver(mapRow());
 
-      expect(await reading).toEqual(documentRow("doc_1"));
-      expect(replica.get("doc_1")).toEqual(documentRow("doc_1"));
+      expect(await reading).toEqual(mapRow());
+      expect(replica.isComponentResident("doc_1", "document/content")).toBe(true);
 
-      // The release that ends the claim starts a fresh grace period; the leaf
-      // is always resident, so the row stays either way.
+      // The hold kept the value while the read waited; releasing it starts the
+      // grace period, which then drops the value without moving the row.
       await vi.advanceTimersByTimeAsync(1_000);
-      expect(replica.get("doc_1")).toEqual(documentRow("doc_1"));
+      expect(replica.isComponentResident("doc_1", "document/content")).toBe(false);
+      expect(replica.get("doc_1")?.model).toBe("document");
     });
 
-    it("keeps a read value indefinitely when the grace period is disabled", async () => {
-      const rows = { doc_1: documentRow("doc_1") };
+    it("keeps a removable read value indefinitely when the grace period is disabled", async () => {
       const replica = createReplica({
         residencyTtlMs: 0,
-        readComponent: reader(rows),
+        readComponent: async () => mapRow(),
       });
-      await replica.read("doc_1", ["document/text"]);
+      await replica.read("doc_1", ["document/content"]);
 
       await vi.advanceTimersByTimeAsync(10 * 60_000);
 
-      expect(replica.get("doc_1")).toEqual(documentRow("doc_1"));
-      expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 1, timers: 0 });
+      expect(replica.isComponentResident("doc_1", "document/content")).toBe(true);
+      expect(replica.stats().residency).toMatchObject({
+        held: 0,
+        inGrace: 1,
+        resident: 1,
+        timers: 0,
+      });
     });
 
-    it("leaves a pending release as a no-op when the row is evicted first", async () => {
-      const rows = { doc_1: documentRow("doc_1") };
+    it("leaves a pending grace timer cancelled when the row is evicted first", async () => {
       const replica = createReplica({
         residencyTtlMs: 1_000,
-        readComponent: reader(rows),
+        readComponent: async () => mapRow(),
       });
-      await replica.read("doc_1", ["document/text"]);
+      await replica.read("doc_1", ["document/content"]);
       replica.evict(["doc_1"]);
       const revision = replica.revision;
 
@@ -2858,15 +2882,19 @@ describe("replica: a read selects every component (#934)", () => {
     expect(
       fieldsOf(count).filter((field) => !replica.isComponentResident(noteId, `note/${field}`)),
     ).toEqual([]);
-    // One read, one grace period, no cap on how many components a row keeps —
-    // and residency never moves the revision.
+    // One read, no cap on how many components a row keeps — and residency
+    // never moves the revision. Every component here is a leaf, so each stays
+    // in the row entry and no residency key is kept.
     expect(replica.revision).toBe(revision);
-    const leases = replica.stats().leases;
-    expect(leases).toMatchObject({ leased: 0, inactive: count, resident: count });
-    expect(Object.keys(leases.byComponent).sort()).toEqual([...componentsOf(count)].sort());
-    for (const counts of Object.values(leases.byComponent)) {
-      expect(counts).toMatchObject({ leased: 0, inactive: 1 });
-    }
+    const residency = replica.stats().residency;
+    expect(residency).toEqual({
+      held: 0,
+      inGrace: 0,
+      resident: 0,
+      timers: 0,
+      oldestInGraceMs: 0,
+      byComponent: {},
+    });
   };
 
   it("returns all three components of a row after all three are read", async () => {
@@ -3214,7 +3242,7 @@ describe("replica: content and membership changes (#939)", () => {
   });
 });
 
-describe("replica: a long-lived claim (#937)", () => {
+describe("replica: a long-lived hold (#937)", () => {
   const documentRow = (id: string): Entity =>
     entity({
       id,
@@ -3229,7 +3257,7 @@ describe("replica: a long-lived claim (#937)", () => {
       return rows[id] ?? null;
     };
 
-  it("holds one value for two callers and clears it on the last release", async () => {
+  it("holds one value for two callers and clears its key on the last release", async () => {
     const rows = { doc_1: documentRow("doc_1") };
     const reads: string[] = [];
     const replica = createReplica({
@@ -3237,47 +3265,49 @@ describe("replica: a long-lived claim (#937)", () => {
       readComponent: reader(rows, reads),
     });
 
-    const first = await replica.acquire("doc_1", ["document/text"]);
-    const second = await replica.acquire("doc_1", ["document/text"]);
+    const first = await replica.hold("doc_1", ["document/text"]);
+    const second = await replica.hold("doc_1", ["document/text"]);
 
     // One store read, one value, one residency entry two claims share.
     expect(reads).toEqual(["doc_1"]);
-    expect(replica.stats().leases).toMatchObject({
-      leased: 1,
-      inactive: 0,
+    expect(replica.stats().residency).toMatchObject({
+      held: 1,
+      inGrace: 0,
       resident: 1,
-      byComponent: { "document/text": { leased: 1, inactive: 0 } },
+      byComponent: { "document/text": { held: 1, inGrace: 0 } },
     });
 
     first();
     first();
-    expect(replica.stats().leases).toMatchObject({ leased: 1, inactive: 0 });
+    expect(replica.stats().residency).toMatchObject({ held: 1, inGrace: 0 });
 
     second();
-    expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 1, timers: 1 });
+    // The value is a non-removable leaf, so releasing the last hold discards
+    // its residency key immediately.
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
     expect(replica.get("doc_1")).toEqual(documentRow("doc_1"));
   });
 
-  it("keeps a claim on a value the row does not carry out of the table", async () => {
+  it("keeps a hold on a value the row does not carry out of the table", async () => {
     const replica = createReplica({
       readComponent: async () => documentRow("doc_1"),
     });
 
-    const installed = await replica.acquire("doc_1", ["document/text", "document/appendix"]);
+    const installed = await replica.hold("doc_1", ["document/text", "document/appendix"]);
 
     // The store served one component; the absent one installed nothing and
     // keeps no claim it could never release.
-    expect(replica.stats().leases).toMatchObject({
-      leased: 1,
-      inactive: 0,
+    expect(replica.stats().residency).toMatchObject({
+      held: 1,
+      inGrace: 0,
       resident: 1,
-      byComponent: { "document/text": { leased: 1, inactive: 0 } },
+      byComponent: { "document/text": { held: 1, inGrace: 0 } },
     });
     installed();
-    expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 1, resident: 1 });
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
   });
 
-  it("releases what it claimed when a later read throws", async () => {
+  it("releases what it held when a later read throws", async () => {
     const replica = createReplica({
       readComponent: async (_id, component) => {
         if (component === "document/appendix") throw new Error("store down");
@@ -3285,16 +3315,19 @@ describe("replica: a long-lived claim (#937)", () => {
       },
     });
 
-    await expect(replica.acquire("doc_1", ["document/text", "document/appendix"])).rejects.toThrow(
+    await expect(replica.hold("doc_1", ["document/text", "document/appendix"])).rejects.toThrow(
       "store down",
     );
 
-    // The value the first read installed is released, not leaked: it waits out
-    // its grace period instead of staying claimed.
-    expect(replica.stats().leases).toMatchObject({
-      leased: 0,
-      inactive: 1,
-      byComponent: { "document/text": { leased: 0, inactive: 1 } },
+    // The leaf the first read installed is released, not leaked: no hold is
+    // left behind and a non-removable value keeps no grace key.
+    expect(replica.stats().residency).toEqual({
+      held: 0,
+      inGrace: 0,
+      resident: 0,
+      timers: 0,
+      oldestInGraceMs: 0,
+      byComponent: {},
     });
   });
 });
@@ -3539,7 +3572,7 @@ describe("replica: residency follows the claim (#943)", () => {
     expect(replica.stats()).toMatchObject({
       entities: 1,
       components: 4,
-      leases: { leased: 0, inactive: 0, resident: 0 },
+      residency: { held: 0, inGrace: 0, resident: 0 },
     });
     expect(replica.residentComponents(noteId)).toHaveLength(4);
   });
@@ -3560,19 +3593,14 @@ describe("replica: residency follows the claim (#943)", () => {
     expect(row?.data.fields.body).toEqual(leaf("300 KB body", "u_body", 10));
     expect(replica.stats()).toMatchObject({
       components: 4,
-      leases: {
-        leased: 0,
-        inactive: 1,
-        resident: 1,
-        byComponent: { "note/body": { leased: 0, inactive: 1 } },
-      },
+      residency: { held: 0, inGrace: 0, resident: 0, byComponent: {} },
     });
-    // A warm re-read inside the grace period reads nothing.
+    // The leaf is always resident in its row entry, so a warm re-read reads nothing.
     await replica.read(noteId, ["note/body"]);
     expect(reads).toHaveLength(1);
   });
 
-  it("keeps a leaf a row a read installed after its grace period", async () => {
+  it("keeps a leaf a row a read installed without a grace period", async () => {
     vi.useFakeTimers();
     try {
       const reads: string[] = [];
@@ -3585,14 +3613,14 @@ describe("replica: residency follows the claim (#943)", () => {
       });
 
       await replica.read(noteId, ["note/body"]);
-      expect(replica.stats()).toMatchObject({ components: 4, leases: { resident: 1 } });
+      expect(replica.stats()).toMatchObject({ components: 4, residency: { resident: 0 } });
 
       await vi.advanceTimersByTimeAsync(1_000);
 
-      // The leaf is part of the row index now, so the row stays and a later
-      // read is already resident.
+      // The leaf is part of the row index, so the row stays and a later read
+      // is already resident.
       expect(replica.get(noteId)?.data.fields.body).toEqual(leaf("300 KB body", "u_body", 10));
-      expect(replica.stats()).toMatchObject({ components: 4, leases: { resident: 0 } });
+      expect(replica.stats()).toMatchObject({ components: 4, residency: { resident: 0 } });
       await replica.read(noteId, ["note/body"]);
       expect(reads).toHaveLength(1);
     } finally {
@@ -3679,7 +3707,7 @@ describe("replica: residency follows the claim (#943)", () => {
   });
 });
 
-describe("replica: residency from leases, not declarations (#943)", () => {
+describe("replica: residency from holds, not declarations (#943)", () => {
   /** The store's copy of a row the replica was never given. */
   const storedNote = (): Entity =>
     entity({
@@ -3695,7 +3723,7 @@ describe("replica: residency from leases, not declarations (#943)", () => {
       updated_hlc: makeHlc(10),
     });
 
-  it("installs a component a read claims from the store, and keeps the leaf after its grace period", async () => {
+  it("installs a component a read holds from the store, and keeps the leaf", async () => {
     vi.useFakeTimers();
     try {
       const reads: string[] = [];
@@ -3707,9 +3735,9 @@ describe("replica: residency from leases, not declarations (#943)", () => {
         },
       });
 
-      const release = await replica.acquire("note_1", ["note/body"]);
+      const release = await replica.hold("note_1", ["note/body"]);
 
-      // No declaration said the value was wanted: the read's claim did.
+      // No declaration said the value was wanted: the read's hold did.
       expect(reads).toEqual(["note_1:note/body"]);
       expect(replica.isComponentResident("note_1", "note/body")).toBe(true);
 
@@ -3718,7 +3746,7 @@ describe("replica: residency from leases, not declarations (#943)", () => {
 
       // The row's values are always-resident leaves, so the row stays.
       expect(replica.get("note_1")?.data.fields.body).toEqual(leaf("300 KB body", "u_body", 10));
-      expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 0, resident: 0 });
+      expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
     } finally {
       vi.useRealTimers();
     }
@@ -3756,7 +3784,7 @@ describe("replica: residency from leases, not declarations (#943)", () => {
     expect(replica.fullyResident(wider)).toBe(false);
   });
 
-  it("keeps every component a synced action folds, with no declaration to consult", () => {
+  it("keeps every component a synced action applies, with no declaration to consult", () => {
     const replica = createReplica();
     ingest(
       replica,
@@ -3773,10 +3801,10 @@ describe("replica: residency from leases, not declarations (#943)", () => {
 
     expect(replica.isComponentResident("note_1", "note/title")).toBe(true);
     expect(replica.isComponentResident("note_1", "note/body")).toBe(true);
-    expect(replica.stats().leases.resident).toBe(0);
+    expect(replica.stats().residency.resident).toBe(0);
   });
 
-  it("does not expire a value the replica folded itself", async () => {
+  it("does not expire a leaf the replica applied itself", async () => {
     vi.useFakeTimers();
     try {
       const replica = createReplica({
@@ -3819,30 +3847,55 @@ describe("replica: one grace period per value (#943)", () => {
       updated_hlc: makeHlc(10),
     });
 
-  it("keeps a store-installed row while a sibling is still inside its own grace period", async () => {
+  it("keeps each removable value on its own grace period while the row stays", async () => {
     vi.useFakeTimers();
     try {
+      const mappedRow = (): Entity =>
+        entity({
+          id: noteId,
+          model: "note",
+          data: {
+            fields: {
+              title: map({ text: leaf("One", "u_title", 10) }),
+              body: map({ text: leaf("body", "u_body", 10) }),
+            },
+          },
+          created_hlc: makeHlc(10),
+          updated_hlc: makeHlc(10),
+        });
       const replica = createReplica({
         residencyTtlMs: 1_000,
-        readComponent: async () => twoFieldRow(),
+        readComponent: async () => mappedRow(),
       });
 
-      // The body's read installs the whole row; its claim starts the row's
-      // first grace period at t=0.
+      // The body's read installs the whole row: both map values are resident,
+      // and with no hold each starts its own grace period at t=0.
       await replica.read(noteId, ["note/body"]);
+      expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 2, resident: 2 });
       await vi.advanceTimersByTimeAsync(500);
-      // A later read of the title starts its own grace period at t=500. The row
-      // is whole, so this only refreshes the claim; it does not re-read.
+      // A later read of the title holds it, cancelling its first grace and
+      // starting a fresh one at t=500. The row is whole, so it does not re-read.
       await replica.read(noteId, ["note/title"]);
       await vi.advanceTimersByTimeAsync(500);
 
-      // t=1000: the body's grace is over, the title's is not. The row leaves
-      // with the last value, not the first.
+      // t=1000: the body's grace is over and it leaves; the title's is not.
+      expect(replica.isComponentResident(noteId, "note/body")).toBe(false);
+      expect(replica.isComponentResident(noteId, "note/title")).toBe(true);
+      expect(replica.stats().residency).toMatchObject({
+        held: 0,
+        inGrace: 1,
+        resident: 1,
+        byComponent: { "note/title": { held: 0, inGrace: 1 } },
+      });
       expect(replica.get(noteId)).toBeDefined();
-      expect(replica.stats().leases).toMatchObject({ leased: 0, inactive: 1 });
+      expect(replica.components("note/body")).toEqual([noteId]);
 
+      // t=1500: the title's own grace ends too; the row and its carried set stay.
       await vi.advanceTimersByTimeAsync(500);
-      expect(replica.get(noteId)?.data.fields.body).toEqual(leaf("body", "u_body", 10));
+      expect(replica.isComponentResident(noteId, "note/title")).toBe(false);
+      expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
+      expect(replica.get(noteId)?.model).toBe("note");
+      expect(replica.components("note/title")).toEqual([noteId]);
     } finally {
       vi.useRealTimers();
     }
@@ -3876,10 +3929,10 @@ describe("replica: one grace period per value (#943)", () => {
         ],
       };
       replica.optimistic(write);
-      const release = await replica.acquire(noteId, ["note/body"]);
+      const release = await replica.hold(noteId, ["note/body"]);
 
-      // The title's grace ends at t=1000. Its sibling exists only in the
-      // composed view, and that claim is live, so the row stays.
+      // The row's sibling exists only in the composed view, and this hold is
+      // live, so the value stays while the leaf title remains in the row.
       await vi.advanceTimersByTimeAsync(1_000);
       expect(replica.get(noteId)?.data.fields.body).toEqual(leaf("local body", "u_body", 20));
       expect(replica.isComponentResident(noteId, "note/body")).toBe(true);
@@ -3890,6 +3943,231 @@ describe("replica: one grace period per value (#943)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("replica: applied map values and overlay holds (#972)", () => {
+  const createManualClock = (): {
+    readonly timers: NonNullable<ReplicaOptions["timers"]>;
+    readonly now: () => number;
+    advance(ms: number): void;
+  } => {
+    let clock = 0;
+    let nextId = 1;
+    const tasks = new Map<number, { at: number; fn: () => void }>();
+    const timers: NonNullable<ReplicaOptions["timers"]> = {
+      setTimeout: (fn, delayMs) => {
+        const id = nextId++;
+        tasks.set(id, { at: clock + delayMs, fn });
+        return id;
+      },
+      clearTimeout: (handle) => {
+        tasks.delete(handle as unknown as number);
+      },
+    };
+    return {
+      timers,
+      now: () => clock,
+      advance: (ms) => {
+        const target = clock + ms;
+        for (;;) {
+          const due = [...tasks.entries()]
+            .filter(([, task]) => task.at <= target)
+            .sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+          if (due === undefined) break;
+          tasks.delete(due[0]);
+          clock = due[1].at;
+          due[1].fn();
+        }
+        clock = target;
+      },
+    };
+  };
+
+  const body = (): FieldValue => map({ text: leaf("a long body", "u_body", 10) });
+
+  it("drops a log-applied map body after grace with no hold, leaving index and revision (#957)", () => {
+    const clock = createManualClock();
+    const replica = createReplica({
+      residencyTtlMs: 1_000,
+      timers: clock.timers,
+      now: clock.now,
+    });
+    ingest(
+      replica,
+      put({
+        actionId: "a_1",
+        updateId: "u_1",
+        entityId: "doc_1",
+        model: "doc",
+        ms: 10,
+        fields: { body: body() },
+      }),
+      1,
+    );
+    const revision = replica.revision;
+    const componentsBefore = replica.components("doc/body");
+    const rowsBefore = replica.iterate("doc").map((row) => row.id);
+
+    expect(componentsBefore).toEqual(["doc_1"]);
+    expect(rowsBefore).toEqual(["doc_1"]);
+    expect(replica.get("doc_1")?.data.fields.body).toBeDefined();
+    expect(replica.stats().residency).toMatchObject({
+      held: 0,
+      inGrace: 1,
+      resident: 1,
+      timers: 1,
+      byComponent: { "doc/body": { held: 0, inGrace: 1 } },
+    });
+
+    clock.advance(1_000);
+
+    // The value left the composed view and the value cache; existence, the
+    // carried set, the row index and the revision did not move.
+    expect(replica.isComponentResident("doc_1", "doc/body")).toBe(false);
+    expect(replica.get("doc_1")?.data.fields.body).toBeUndefined();
+    expect(replica.components("doc/body")).toEqual(componentsBefore);
+    expect(replica.iterate("doc").map((row) => row.id)).toEqual(rowsBefore);
+    expect(replica.revision).toBe(revision);
+    expect(replica.changesSince(revision)).toEqual([]);
+    expect(replica.stats().residency).toMatchObject({
+      held: 0,
+      inGrace: 0,
+      resident: 0,
+      timers: 0,
+      byComponent: {},
+    });
+  });
+
+  it("takes an overlay hold on a removable value while its overlay is open and starts grace when it closes", () => {
+    const clock = createManualClock();
+    const replica = createReplica({
+      residencyTtlMs: 1_000,
+      timers: clock.timers,
+      now: clock.now,
+    });
+    ingest(
+      replica,
+      put({
+        actionId: "a_1",
+        updateId: "u_1",
+        entityId: "doc_1",
+        model: "doc",
+        ms: 10,
+        fields: { title: leaf("Base", "u_title", 10), body: body() },
+      }),
+      1,
+    );
+    expect(replica.stats().residency).toMatchObject({ inGrace: 1, timers: 1 });
+
+    replica.optimistic({
+      id: "a_local",
+      actor_id: "user_1",
+      hlc: makeHlc(20),
+      gsn: 0,
+      updates: [
+        {
+          id: "u_local",
+          subject_id: "doc_1",
+          component: "doc/title",
+          method: "merge",
+          data: leaf("Local", "u_local", 20),
+        },
+      ],
+    });
+    expect(replica.stats().residency.byComponent["doc/body"]).toMatchObject({
+      held: 1,
+      inGrace: 0,
+    });
+
+    // The overlay hold, not a reader hold, keeps the map value resident while the overlay is open.
+    clock.advance(5_000);
+    expect(replica.isComponentResident("doc_1", "doc/body")).toBe(true);
+
+    replica.discard("a_local");
+    const revision = replica.revision;
+    expect(replica.stats().residency.byComponent["doc/body"]).toMatchObject({
+      held: 0,
+      inGrace: 1,
+    });
+    clock.advance(1_000);
+
+    expect(replica.isComponentResident("doc_1", "doc/body")).toBe(false);
+    expect(replica.get("doc_1")?.data.fields.title).toEqual(leaf("Base", "u_title", 10));
+    expect(replica.components("doc/body")).toEqual(["doc_1"]);
+    expect(replica.revision).toBe(revision);
+    expect(replica.changesSince(revision)).toEqual([]);
+  });
+
+  it("keeps an applied value under its row's overlay hold until the overlay closes", () => {
+    const clock = createManualClock();
+    const replica = createReplica({
+      residencyTtlMs: 1_000,
+      timers: clock.timers,
+      now: clock.now,
+    });
+    ingest(
+      replica,
+      put({
+        actionId: "a_1",
+        updateId: "u_1",
+        entityId: "doc_1",
+        model: "doc",
+        ms: 10,
+        fields: { title: leaf("Base", "u_title", 10) },
+      }),
+      1,
+    );
+    replica.optimistic({
+      id: "a_local",
+      actor_id: "user_1",
+      hlc: makeHlc(20),
+      gsn: 0,
+      updates: [
+        {
+          id: "u_local",
+          subject_id: "doc_1",
+          component: "doc/title",
+          method: "merge",
+          data: leaf("Local", "u_local", 20),
+        },
+      ],
+    });
+    ingest(
+      replica,
+      patch({
+        actionId: "a_2",
+        updateId: "u_2",
+        entityId: "doc_1",
+        model: "doc",
+        gsn: 2,
+        ms: 30,
+        fields: { body: body() },
+      }),
+      2,
+    );
+
+    expect(replica.isComponentResident("doc_1", "doc/body")).toBe(true);
+    expect(replica.stats().residency.byComponent["doc/body"]).toMatchObject({
+      held: 1,
+      inGrace: 0,
+    });
+    clock.advance(5_000);
+    expect(replica.isComponentResident("doc_1", "doc/body")).toBe(true);
+
+    replica.discard("a_local");
+    const revision = replica.revision;
+    expect(replica.stats().residency.byComponent["doc/body"]).toMatchObject({
+      held: 0,
+      inGrace: 1,
+    });
+    clock.advance(1_000);
+
+    expect(replica.isComponentResident("doc_1", "doc/body")).toBe(false);
+    expect(replica.get("doc_1")?.data.fields.title).toEqual(leaf("Base", "u_title", 10));
+    expect(replica.components("doc/body")).toEqual(["doc_1"]);
+    expect(replica.revision).toBe(revision);
+    expect(replica.changesSince(revision)).toEqual([]);
   });
 });
 

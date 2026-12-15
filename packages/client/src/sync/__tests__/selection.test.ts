@@ -223,7 +223,7 @@ describe("selection: the projection", () => {
     // The body was not projected, and the read took no claim on it: a
     // selection is the projection and the lease set, nothing wider.
     expect(rows[0]).not.toHaveProperty("body");
-    expect(client.replicaStats.leases.byComponent["note/body"]).toBeUndefined();
+    expect(client.replicaStats.residency.byComponent["note/body"]).toBeUndefined();
   });
 
   it("narrows a get row to the selected fields and its id", async () => {
@@ -240,7 +240,7 @@ describe("selection: the projection", () => {
     expect(dataKeys(row!)).toEqual(["id", "title"]);
     expect(row?.title).toBe("One");
     // The unselected component was not read or claimed.
-    expect(client.replicaStats.leases.byComponent["note/body"]).toBeUndefined();
+    expect(client.replicaStats.residency.byComponent["note/body"]).toBeUndefined();
   });
 
   it("rejects an unknown field at runtime on a query and a get", async () => {
@@ -427,12 +427,12 @@ describe("selection: invalidation", () => {
     await flushTasks();
     const settled = notifications;
     // The selected component is leased by the live result.
-    expect(client.replicaStats.leases.byComponent["note/body"]).toMatchObject({ leased: 1 });
+    expect(client.replicaStats.residency.byComponent["note/body"]).toMatchObject({ held: 1 });
 
     await updateNote(client, written, id, { title: "Renamed" });
     await flushTasks();
     expect(notifications).toBe(settled);
-    expect(client.replicaStats.leases.byComponent["note/body"]).toMatchObject({ leased: 1 });
+    expect(client.replicaStats.residency.byComponent["note/body"]).toMatchObject({ held: 1 });
 
     await updateNote(client, written, id, { body: "new body" });
     await waitFor(() => notifications > settled);
@@ -488,12 +488,10 @@ describe("selection: two-phase read", () => {
 
     expect(rows).toHaveLength(1);
     expect(rows[0]).toEqual({ id: first, groupIds: ["g_1"], body: "first body" });
-    // The page is narrowed before anything is acquired, and only the page is:
-    // the first row's body was claimed for the read and the second's was not.
-    expect(client.replicaStats.leases.byComponent["note/body"]).toMatchObject({
-      leased: 0,
-      inactive: 1,
-    });
+    // The body is a leaf, so the read's hold leaves no residency key behind
+    // and the value stays in the row entry.
+    expect(client.replicaStats.residency.byComponent["note/body"]).toBeUndefined();
+    expect(client.replica.isComponentResident(first, "note/body")).toBe(true);
     expect(second).not.toBe(first);
   });
 
@@ -522,12 +520,10 @@ describe("selection: joins lease their targets", () => {
 
     expect(rows[0]).toMatchObject({ id: pageId, title: "One", groupIds: ["g_1"] });
     expect(rows[0].content).toMatchObject({ id: contentId, text: "body" });
-    // The read acquired the target's component and released it after
-    // projecting, so the value is warm but nothing holds a lease.
-    expect(client.replicaStats.leases.byComponent["page_content/text"]).toMatchObject({
-      leased: 0,
-      inactive: 1,
-    });
+    // The read held the target's leaf component while projecting and released
+    // it after; a leaf stays in its row entry without a residency key.
+    expect(client.replicaStats.residency.byComponent["page_content/text"]).toBeUndefined();
+    expect(client.replica.isComponentResident(contentId, "page_content/text")).toBe(true);
   });
 
   it("leases a joined target for the life of a retained read", async () => {
@@ -542,27 +538,27 @@ describe("selection: joins lease their targets", () => {
     await waitFor(() => store.getSnapshot().status === "current");
     await flushTasks();
 
-    expect(client.replicaStats.leases.byComponent["page_content/text"]).toMatchObject({
-      leased: 1,
-      inactive: 0,
+    expect(client.replicaStats.residency.byComponent["page_content/text"]).toMatchObject({
+      held: 1,
+      inGrace: 0,
     });
     expect(client.replica.isComponentResident(contentId, "page_content/text")).toBe(true);
 
     // The inactive result still owns the target's component: nothing may take
     // it away from a remount inside the one residency TTL.
     detach();
-    expect(client.replicaStats.leases.byComponent["page_content/text"]).toMatchObject({
-      leased: 1,
-      inactive: 0,
+    expect(client.replicaStats.residency.byComponent["page_content/text"]).toMatchObject({
+      held: 1,
+      inGrace: 0,
     });
 
-    // When the result's lifetime ends the claim goes with it, and the value
-    // waits out the same TTL before it leaves.
-    await waitFor(() => client.replicaStats.leases.byComponent["page_content/text"]?.leased === 0);
-    expect(client.replicaStats.leases.byComponent["page_content/text"]).toMatchObject({
-      leased: 0,
-      inactive: 1,
-    });
+    // When the result's lifetime ends the hold goes with it; the leaf keeps no
+    // residency key and stays in its row entry.
+    await waitFor(
+      () => (client.replicaStats.residency.byComponent["page_content/text"]?.held ?? 0) === 0,
+    );
+    expect(client.replicaStats.residency.byComponent["page_content/text"]).toBeUndefined();
+    expect(client.replica.isComponentResident(contentId, "page_content/text")).toBe(true);
   });
 });
 
@@ -791,7 +787,7 @@ describe("selection: row sharing", () => {
     const titleRow = (await client.note.get(id, { select: { title: true } }))!;
     const detachTitle = titleRow.subscribe(() => {});
     await flushTasks();
-    expect(client.replicaStats.leases.byComponent["note/body"]).toBeUndefined();
+    expect(client.replicaStats.residency.byComponent["note/body"]).toBeUndefined();
 
     const wholeRow = (await client.note.get(id))!;
     const detachWhole = wholeRow.subscribe(() => {});
@@ -799,15 +795,15 @@ describe("selection: row sharing", () => {
 
     // The whole-row reader claims the body its own read names, even though the
     // narrower read opened the row's entry first.
-    expect(client.replicaStats.leases.byComponent["note/body"]).toMatchObject({ leased: 1 });
+    expect(client.replicaStats.residency.byComponent["note/body"]).toMatchObject({ held: 1 });
 
     // The narrower reader's claim set is its own selection: releasing the
     // whole-row reader ends the body's claim, not the narrower reader's.
     detachWhole();
     await waitFor(
       () =>
-        client.replicaStats.leases.byComponent["note/body"]?.leased === undefined ||
-        client.replicaStats.leases.byComponent["note/body"]?.leased === 0,
+        client.replicaStats.residency.byComponent["note/body"]?.held === undefined ||
+        client.replicaStats.residency.byComponent["note/body"]?.held === 0,
     );
     const [narrow] = rowEntries(client);
     expect(narrow.state).toBe("live");

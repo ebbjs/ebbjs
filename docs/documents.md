@@ -173,15 +173,15 @@ row?.subscribe((event) => {
 Read rule: `query()` reads any type, and `select` decides what each row
 projects. The read narrows ids before it acquires the page, so an unlimited
 projection reads the type whole — page it with `limit`. A single store-backed
-row is read with `get(id)`; `get(id, { select })` leases only the components it
+row is read with `get(id)`; `get(id, { select })` holds only the components it
 names.
 
-A live subscription owns the components its read selected: they are leased for
-as long as it is mounted, so they cannot expire underneath it. Its last
-unsubscribe starts one residency grace period (`residencyTtlMs`, default 60 s);
-a remount inside it reads nothing, and when it elapses the components a read
-installed leave the replica. A row the Action log folded is not reclaimed today
-(#957), so a synced document stays resident for the session.
+A live subscription owns the components its read selected: they are held for as
+long as it is mounted, so they cannot expire underneath it. Its last unsubscribe
+starts one residency grace period (`residencyTtlMs`, default 60 s); a remount
+inside it reads nothing, and when it elapses a removable map value leaves the
+replica while its row stays. A map value the Action log applied follows the
+same holds and grace as a value a read installed (#972/#957).
 
 `unloaded` reports a real loss, not routine memory pressure: it carries the
 component when the replica loses one the subscription still holds, and no

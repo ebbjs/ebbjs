@@ -110,7 +110,7 @@ Grammar:
   plus `groups`. Each selected key is merged onto the row; a nested selector
   is rejected.
 - `select({ field: true, ... })` — projects only the fields named. The same
-  declaration is the read's lease set and its invalidation key: a selected
+  declaration is the read's hold set and its invalidation key: a selected
   field is returned, claimed, and watched, and a write to an unselected
   component leaves the result alone. `.select({})` returns only the structural keys
   (`id`, and `groupIds` on a query row). System components are never
@@ -160,32 +160,33 @@ entity store's to serve, and a read installs it:
 const page = await client.page.get(pageId, { select: { title: true } });
 ```
 
-A read claims what it installs. Releasing the last claim starts one residency
-grace period (`residencyTtlMs`, default 60 s), so a remount inside it reads
-nothing; when it elapses the row a read installed leaves the replica whole and
-the next read goes back to the store. A value the Action log folded is not the
-claim's to release: nothing reclaims it today, so no lease keeps it and no
-expiry takes it — it stays for the session (#957). There is no cap, so reading a
-second row never takes the first away from a screen still reading it.
+A read takes a hold on what it installs. Releasing the last hold starts one
+residency grace period (`residencyTtlMs`, default 60 s), so a remount inside it
+reads nothing; when it elapses a removable map value leaves the replica while the
+row stays, and the next read goes back to the store. A leaf or `ebb/*` value
+stays resident while the row does and never enters grace. A map value the Action
+log applied follows the same holds and grace as a value a read installed
+(#972/#957). There is no cap, so reading a second row never takes the first away
+from a screen still reading it.
 
-A live subscription owns what it read: `row.subscribe` claims the components its
-read selected until it unsubscribes, and a query subscription claims the
+A live subscription owns what it read: `row.subscribe` holds the components its
+read selected until it unsubscribes, and a query subscription holds the
 components its result read, so a component cannot expire under a mounted screen.
-Two subscriptions reading one component share one copy and one claim, and
+Two subscriptions reading one component share one copy and one hold, and
 unsubscribing starts the same grace period. A query result does not go away with
 its last subscriber: it becomes an inactive subscription that keeps its result
-and claims for the same `residencyTtlMs`, so a remount inside it reads nothing
+and holds for the same `residencyTtlMs`, so a remount inside it reads nothing
 and re-runs only when a relevant change landed. `client.subscriptions` is the
 registry those live subscriptions live in. Two readers of one row that selected
-different components hold separate claims, so one cannot observe a partial row
-behind the other's lease. `client.replica.stats().leases` reports what is
-leased, what is only waiting out its grace period, and for how long, per
+different components hold separate holds, so one cannot observe a partial row
+behind the other's hold. `client.replica.stats().residency` reports what is
+held, what is only waiting out its grace period, and for how long, per
 component.
 
 A `row.subscribe` event is either a `snapshot` — the row's current projection,
 a tombstone included — or an `unloaded` that names the component the replica
 lost (`component` set) or the row leaving the replica (`component` absent).
-`unloaded` is not routine memory pressure: an active lease is never expired or
+`unloaded` is not routine memory pressure: an active hold is never expired or
 truncated, so it takes a scope eviction, a component `drop` write, or a `load`
 that replaces the row. A read that selected nothing observes the whole row;
 re-read with `get(id, { select })` to re-acquire after an unload.
@@ -200,7 +201,7 @@ const docs = await client.page_content.query().select({ content: true }).limit(2
 ```
 
 A single row is read the same way, with `get(id, { select: { content: true } })`,
-and its `subscribe` keeps claiming the selected components. A join leases its
+and its `subscribe` keeps holding the selected components. A join holds its
 target after the page is chosen: `with({ content: true })` acquires the joined
 rows before projecting them.
 

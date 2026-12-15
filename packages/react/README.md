@@ -158,7 +158,7 @@ change that leaves the projected rows equal does not re-render.
 
 `get(id, { select })` is the single-row read beside `query()`. It takes the
 same selection a query does, and the selection narrows both the projection and
-the components the read leases. It is imperative, so there is no single-row
+the components the read holds. It is imperative, so there is no single-row
 hook: call it from an effect and keep the row's `subscribe` alive for as long
 as the component is mounted.
 

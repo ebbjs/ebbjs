@@ -251,7 +251,7 @@ interface ReplicaRead {
   residentComponents(id: string): readonly string[];
   componentVersion(id: string, component: string): number | undefined;
   read(id: string, components: readonly string[]): Promise<Entity | null>;
-  acquire(id: string, components: readonly string[]): Promise<Release>;
+  hold(id: string, components: readonly string[]): Promise<Release>;
   changesSince(revision: Revision): readonly ReplicaChange[];
   relationships(query: RelationshipQuery): readonly string[];
   memberships(query: MembershipQuery): readonly string[];

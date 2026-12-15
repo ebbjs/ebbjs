@@ -100,9 +100,9 @@ _Avoid_: vote, consensus, leader election, lock
 **Writer claim**:
 The store-wide claim `StoreCoordination.claim()` makes: "let me write this local
 store", granted to one instance at a time. The client asks on `subscribe()`, and
-a refusal leaves it a _Reader_ until a promotion. Distinct from a _Lease_, which
-is a per-component counted claim on one row's value inside one instance: a
-writer claim decides who writes the store, a lease decides who keeps a value
+a refusal leaves it a _Reader_ until a promotion. Distinct from a _Hold_, which
+is a counted hold on one component of one row's value inside one instance: a
+writer claim decides who writes the store, a hold decides who keeps a value
 _Resident_. The method keeps the name because #985 fixed the interface.
 _Avoid_: lock, ownership, lease, leader
 
@@ -213,13 +213,13 @@ _Avoid_: null, deletion, empty
 
 **Residency**:
 Whether the replica holds a component's value right now. Never declared: a
-value is resident because an Action folded it or because it was read back from
-the entity store. The two have different lifetimes. A value a read installed is
-_Lease_-owned: it stays while a _Subscription_ claims it, and for one grace
-period after the last release, then leaves with the row. A value the log folded
-is the replica's own data: nothing reclaims it today, so it stays for the
-session even with no lease (#957). Distinct from durability, which is the entity
-store's.
+value is resident because an Action applied it or because it was read back from
+the entity store. The states are _held_ while a _Hold_ exists, _in grace_ when
+no hold exists but a grace period is running, and _absent_ when neither. Any
+value whose shape lets it leave memory starts its grace period once it has no
+hold, whether a read installed it or an Action applied it. A leaf or `ebb/*`
+value stays resident with the row while carried. Distinct from durability,
+which is the entity store's.
 _Avoid_: loading, tier, cache policy, eviction policy
 
 **Conflict scope**:
@@ -347,7 +347,7 @@ component's stored shape.
 ### Systems
 
 **System**:
-A deterministic fold or predicate over the Action log: a _predicate_ on the
+A deterministic derivation or predicate over the Action log: a _predicate_ on the
 write path (validate, scope, authorize) or a _projection_ off the committed log
 (index, cache, read model). Never a scheduler, and never a mutation — only an
 Action changes state.
@@ -373,21 +373,36 @@ because the Action log has permanent holes: "applied through 1 and 3, but not
 commit is covered by the record, so a new one needs no reconcile of its own.
 _Avoid_: watermark, applied frontier, cursor, offset, applied cursor
 
-### Leases and subscriptions
+### Holds and subscriptions
 
-**Lease**:
-One counted claim on a component of one row, taken by a read and released when
-the read is done or, for a _Subscription_, when it ends. A leased value is never
-evicted or expired; the last release starts one grace period, after which a
-value the replica did not fold itself leaves again. Decides who keeps a value
-_Resident_, and nothing else: taking or releasing one never advances the
-revision.
-_Avoid_: pin, hold, lock, reference count
+**Grace period**:
+The single waiting period a value whose shape lets it leave memory stays
+_Resident_ after it has no _Hold_, before it may leave memory if no hold
+returns. A value applied with no hold starts its grace period when it becomes
+resident. One setting governs values and inactive results; entering or ending
+grace never advances the _Revision_.
+_Avoid_: TTL, expiry window, linger time
+
+**Hold**:
+One counted hold on a component of one row, inside one replica instance, taken
+by a read and released when the read is done or, for a _Subscription_, when it
+ends. Several holds can share one resident value. A live hold prevents the
+value from expiring; the last release starts one grace period, after which a
+value whose shape lets it leave memory leaves if no hold returned. A hold
+decides only who keeps a value _Resident_: taking or releasing one never
+advances the _Revision_, and a hold never crosses an instance boundary.
+_Avoid_: lease, claim, pin, lock, reference count
+
+**Overlay hold**:
+The temporary row-level hold an open optimistic overlay takes on the resident
+values of its row. It is not a reader's hold and has no release handle; closing
+the overlay releases it and the ordinary holds and grace rule applies again.
+_Avoid_: pin, lock
 
 **Subscription**:
 A live reader of a result or of a row — a mounted screen, a cached query —
-which owns the leases its read needs for as long as it is mounted. The last
-unsubscribe makes the result inactive but keeps it, and its claims, for the same
+which owns the holds its read needs for as long as it is mounted. The last
+unsubscribe makes the result inactive but keeps it, and its holds, for the same
 grace period, so a remount inside it reads nothing. Decides when memory is
 reclaimed: subscriptions end, not a slot count.
 _Avoid_: listener, watcher, observer, pin
@@ -415,9 +430,10 @@ processed.
 _Avoid_: failed, lagging, skipped
 
 **Store-backed**:
-A row the replica does not hold, so the entity store is its source: a read
-installs it and leases it. A row the replica does hold carries a value for every
-component it knows, so a projected row is never a silent partial.
+A row the replica does not have in memory, so the entity store is its source: a
+read installs the row and holds the components it reads. A row the replica has
+carries a value for every component it knows, so a projected row is never a
+silent partial.
 _Avoid_: on demand, lazy, cold, windowed
 
 ### Queries
