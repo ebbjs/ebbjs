@@ -186,6 +186,28 @@ carried component set and versions. The server may also keep an optional
 **archetype index** (component set → ids) to skip intersecting.
 _Avoid_: type index, presence index
 
+**Row index**:
+The replica's in-memory index of its rows: one _Index entry_ per row, and the
+model, component, edge and membership lookups a query decides on, all derived
+from those entries by one function. It holds what a filter or sort reads and no
+removable component's value, so a row exists in it whether or not its values
+are _Resident_ (ADR 0002). A _Reader_ keeps its own row index, fed the writer's
+entries instead of Actions (ADR 0004). Distinct from the _Existence index_,
+which is one map inside it, and from the _Action log_, which is the history it
+is derived from.
+_Avoid_: row cache, entity cache, row table, index map
+
+**Index entry**:
+One row's place in the _Row index_: its id, model, row existence and tombstone,
+the components it carries with the version each was materialized at, its live
+edges, its membership pair, and the leaf and `ebb/*` values that never leave
+memory. A removable component is named in the entry but its value is not. The
+entry is the unit that crosses from the writer to a reader and the element of
+the saved row-list snapshot; the writer derives it from a materialized row
+(`entryOf`), and the index diffs it against the previous entry to move every
+lookup. Not a row: it has no removable values.
+_Avoid_: row record, index row, row summary
+
 **Existence**:
 Whether an entity carries a component. Distinct from a leaf's value: a present
 leaf holding a tombstone still exists, and an absent component has no value at
@@ -247,11 +269,13 @@ are never rewritten; a missing step in a declared chain fails at
 on read.
 _Avoid_: upgrade, backfill, reconciliation
 
-**Hold**:
+**Conflict hold**:
 The positions an open conflict keeps off the wire: the contested component for
 a field- or component-scope loss, the whole subject for an entity-scope loss.
-Derived from the durable `conflicted` outbox rows.
-_Avoid_: lock, block, freeze
+Derived from the durable `conflicted` outbox rows, and named for that module
+(`conflict-holds.ts`). Distinct from a residential _Hold_, which keeps a value in
+memory.
+_Avoid_: lock, block, freeze, pin
 
 **Project**:
 Derive the value a reader sees from a component's stored leaves — resolve
@@ -391,6 +415,7 @@ value from expiring; the last release starts one grace period, after which a
 value whose shape lets it leave memory leaves if no hold returned. A hold
 decides only who keeps a value _Resident_: taking or releasing one never
 advances the _Revision_, and a hold never crosses an instance boundary.
+Distinct from a _Conflict hold_, which keeps a write off the wire.
 _Avoid_: lease, claim, pin, lock, reference count
 
 **Overlay hold**:

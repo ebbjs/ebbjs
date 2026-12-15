@@ -6,7 +6,7 @@ The client kept a full copy of every synced row in memory, and the query engine 
 
 ## Context
 
-Measured on the old code: 500 rows of 64 KiB stayed in memory after every claim was released and five grace periods passed (42.4 MiB of heap). At 2,000 rows the figure was 168.9 MiB. The same rows loaded by a read went back to zero.
+Measured on the old code: 500 rows of 64 KiB stayed in memory after every hold was released and five grace periods passed (42.4 MiB of heap). At 2,000 rows the figure was 168.9 MiB. The same rows loaded by a read went back to zero.
 
 The old model had no state for "the row exists, but its values are not in memory". That is why reclaiming a large value looked like deleting a row, and why a query could lose rows with no error.
 

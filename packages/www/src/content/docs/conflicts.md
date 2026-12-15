@@ -11,7 +11,7 @@ Live sync is **pure convergence**. While a client is connected, every inbound Ac
 
 |          | Live                                        | Catch-up                                                                               |
 | -------- | ------------------------------------------- | -------------------------------------------------------------------------------------- |
-| Behavior | append and materialize every inbound Action | fold the missed window against buffered local writes                                   |
+| Behavior | append and materialize every inbound Action | reduce the missed window against buffered local writes                                 |
 | Rows     | none                                        | one `conflicted` row per losing local Action                                           |
 | Holds    | none                                        | the losing Actions and later writes to the positions they hold are held until resolved |
 

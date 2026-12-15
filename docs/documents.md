@@ -160,7 +160,7 @@ Decisions this fixes:
 ## Opening a document
 
 There is no document opener. A document is store-backed until it syncs: the
-store serves a body the replica does not hold, and an Action folds one whole
+store serves a body the replica does not hold, and an Action applies one whole
 when it arrives. The ordinary namespace reads it either way:
 
 ```ts
