@@ -420,8 +420,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       syncRowResidency(id, previousResidency);
       return;
     }
-    const entry = { ...entryOf(row), ...carriedAfter(carried, row, written, dropped) };
-    index.set(entry);
+    const entry = index.set({ ...entryOf(row), ...carriedAfter(carried, row, written, dropped) });
     const previous = entryRows.get(id);
     const data =
       previous !== undefined && sameFields(previous.data.fields, entry.fields)
@@ -441,9 +440,9 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
    * decision 7).
    */
   const installEntry = (entry: RowEntry): void => {
-    index.set(entry);
-    entryRows.set(entry.id, entityOfEntry(entry, { fields: entry.fields }));
-    composedRows.delete(entry.id);
+    const pooled = index.set(entry);
+    entryRows.set(pooled.id, entityOfEntry(pooled, { fields: pooled.fields }));
+    composedRows.delete(pooled.id);
   };
 
   /**
@@ -957,17 +956,6 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     return recordBytes(overlayShape) + recordBytes(orphanShape) + views;
   };
 
-  /** Declared version stamps on the base entries, part of the index account. */
-  const versionBytes = (): number => {
-    const shape: Record<string, Readonly<Record<string, number>>> = {};
-    for (const entry of index.entries()) {
-      const base = overlaidBase.get(entry.id);
-      const stamped = base === undefined ? entry.versions : base.versions;
-      if (Object.keys(stamped).length > 0) shape[entry.id] = stamped;
-    }
-    return recordBytes(shape);
-  };
-
   const bytes = (): ReplicaBytes => {
     let rows = 0;
     let valueBytes = 0;
@@ -983,7 +971,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
         if (extra !== undefined) valueBytes += jsonBytes(extra);
       }
     }
-    const indexBytes = index.bytes() + versionBytes();
+    const indexBytes = index.bytes();
     const journalBytes = journal.length === 0 ? 0 : jsonBytes(journal);
     const unconfirmedWrites = unconfirmedWriteBytes();
     return {

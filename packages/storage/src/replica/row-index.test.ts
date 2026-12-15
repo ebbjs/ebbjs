@@ -328,12 +328,74 @@ describe("row index: set diffs", () => {
   });
 });
 
-describe("row index: bytes", () => {
+describe("row index: bytes and pooled strings", () => {
   it("retains nothing when empty, and counts the derived maps", () => {
     const index = createRowIndex();
     expect(index.bytes()).toBe(0);
 
     index.set(entryOf(row("e_1", "todo", { title: leaf("One") })));
     expect(index.bytes()).toBeGreaterThan(0);
+  });
+
+  it("releases every id and component once no live row references them", () => {
+    const index = createRowIndex();
+    index.set(entryOf(row("src_1", "page", { link: link("author", "wrote", "tgt_1") })));
+    index.remove("src_1");
+
+    expect(index.bytes()).toBe(0);
+  });
+
+  it("keeps an entity id alive while a membership row still files it", () => {
+    const index = createRowIndex();
+    index.set(entryOf(row("e_1", "todo", { title: leaf("One") })));
+    index.set(entryOf(row("m_1", "ebb", { membership: membership("grp_1", "e_1") })));
+
+    index.remove("e_1");
+    expect(index.get("e_1")).toBeUndefined();
+    expect(index.membershipRows("e_1").map((entry) => entry.membershipId)).toEqual(["m_1"]);
+    expect(index.bytes()).toBeGreaterThan(0);
+
+    index.remove("m_1");
+    expect(index.bytes()).toBe(0);
+  });
+
+  it("clears every pool and lookup", () => {
+    const index = createRowIndex();
+    index.set(entryOf(row("e_1", "todo", { title: leaf("One") })));
+    index.clear();
+    expect(index.bytes()).toBe(0);
+    expect(index.entries()).toEqual([]);
+  });
+
+  it("balances retained handles across overwrites, membership churn and removals", () => {
+    const index = createRowIndex();
+    for (let step = 0; step < 40; step += 1) {
+      index.set(
+        entryOf(
+          row(`r_${step % 9}`, step % 2 === 0 ? "page" : "doc", {
+            title: leaf(`Title ${step}`),
+            link: link("parent", "page", `t_${step % 5}`),
+          }),
+        ),
+      );
+      if (step % 3 === 0) {
+        index.set(
+          entryOf(
+            row(`m_${step % 4}`, "ebb", {
+              membership: membership(`g_${step % 2}`, `r_${step % 9}`),
+            }),
+          ),
+        );
+      }
+      if (step % 4 === 0) index.remove(`r_${(step + 2) % 9}`);
+      if (step % 5 === 0) index.remove(`m_${(step + 1) % 4}`);
+    }
+
+    for (let indexOfRow = 0; indexOfRow < 9; indexOfRow += 1) index.remove(`r_${indexOfRow}`);
+    for (let membershipOfRow = 0; membershipOfRow < 4; membershipOfRow += 1) {
+      index.remove(`m_${membershipOfRow}`);
+    }
+    expect(index.entries()).toEqual([]);
+    expect(index.bytes()).toBe(0);
   });
 });

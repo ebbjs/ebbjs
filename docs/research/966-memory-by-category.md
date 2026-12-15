@@ -134,8 +134,22 @@ this one (ADR [`0003`](../adr/0003-one-writer-per-local-store.md)).
   JSON against 7.9 MB of row JSON. It bundles the adjacency maps, the component-existence sets,
   and a version stamp per component. It also repeats id and component strings that `rows` and
   `values` already hold, so #980's per-component storage does not shrink it by itself; #989
-  (intern ids and component names, numeric edge keys) and #849/#799 (the durable component
+  (share one copy of ids and component names, numeric edge keys) and #849/#799 (the durable component
   index) own that. The number is the baseline those slices report against.
+  **[outcome, #989]** Against the current `main` baseline on the same fixture (re-measured
+  with the updated section 1b harness so both sides use one unit; the old harness read 43.0
+  MB), the index account falls from 3,559,153 to 1,865,028 bytes of JSON (−47.6%), the loaded
+  replica from 11,646,204 to 9,952,079 bytes (−14.6%), and the heap account from 43.1 to
+  40.1 MB (−7.0%). `RowIndex` now keeps one ref-counted copy of every id, component/model name
+  and edge relation; entries it accepts are pooled, the derived maps key by numeric
+  handles, edge lookups nest numeric relation and target keys, and the version stamps are
+  counted against numeric component handles. The retained entry objects fall from 31.0 to
+  27.5 MB of heap; the derived structures are flat (11.2 to 11.7 MB, the numeric maps and
+  pools trading the repeated edge-key strings for lookup tables). The section 1b account now
+  charges the replica for the entries it actually retains instead of the fresh fixture
+  objects. Direct replica index reads stay in the same 0.2–0.4 µs band and traversal
+  rows/store reads are unchanged; repeat `load` rises from ~27 to ~36 ms on the 20,101-row
+  fixture because entries are canonicalised as they are set.
 - **An inactive result keeps the whole projection.** Releasing a 10,000-row result leaves a
   0.7 MB array of projected rows, plus the claims it still holds for one residency TTL. #991
   drops the rows and re-projects on remount; this is the measured "before".

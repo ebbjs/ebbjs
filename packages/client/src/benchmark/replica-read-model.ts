@@ -28,7 +28,13 @@ import { arch, cpus, platform, release } from "node:os";
 import { Type } from "@sinclair/typebox";
 import { EBB_COMPONENTS, EBB_MODEL_NAME, type Entity, type Update } from "@ebbjs/core";
 import { createReplica, DEFAULT_JOURNAL_CAPACITY, jsonBytes } from "@ebbjs/storage/replica";
-import type { Replica, ReplicaBytes, ReplicaStats, ResidencyTimers } from "@ebbjs/storage/replica";
+import type {
+  Replica,
+  ReplicaBytes,
+  ReplicaOptions,
+  ReplicaStats,
+  ResidencyTimers,
+} from "@ebbjs/storage/replica";
 import type { ReplicaRecord } from "@ebbjs/storage/types";
 import { defineModel, e, ModelRegistry, seedRegistry } from "@ebbjs/schema";
 
@@ -196,11 +202,12 @@ const heapAfterGc = (force: () => void): number => {
 };
 
 /**
- * Paired heap accounts, every rep inside one measurement window: the resident
- * row entries are allocated fresh so the account owns their objects, one
- * `Map<id, entry>` is built over exactly those entries as the reference cost of
- * a base map, and then a replica is `load`ed over the same entries so its own
- * structures land on top.
+ * Paired heap accounts, every rep inside one measurement window: a fresh
+ * fixture record is built and loaded into a probe inside a helper frame, so the
+ * fixture objects are gone and the account owns what the replica retains. The
+ * index is then dropped while the retained entries stay, and one
+ * `Map<id, entry>` is built over those entries as the reference cost of a base
+ * map, so entries and the structures built over them can be told apart.
  *
  * The earlier rows-only `Map` baseline reused the workspace's row objects, so
  * it never counted them and the replica figure read as a metadata total when
@@ -213,6 +220,47 @@ interface HeapAccounts {
   readonly indices: readonly number[];
   readonly total: readonly number[];
 }
+
+/**
+ * Load a replica from a fresh fixture record in its own frame, so the fixture
+ * objects are unreachable when it returns and the replica is charged only for
+ * what it retains.
+ */
+const loadProbe = (
+  config: BenchConfig,
+  seed: Workspace["record"],
+  options: ReplicaOptions,
+): Replica => {
+  const entries = createResidentEntries(config);
+  if (entries.length === 0 || entries.length > seed.entries.length) {
+    throw new Error("heap account: built object is not the resident row set");
+  }
+  const probe = createReplica(options);
+  probe.load({ ...seed, entries });
+  if (probe.stats().entities !== entries.length) {
+    throw new Error("heap account: built object is not the resident row set");
+  }
+  return probe;
+};
+
+/**
+ * Load a probe and read back its entries in a frame that ends before the maps
+ * are measured, so the replica's own retained entries and its derived maps can
+ * be told apart once the probe is unreachable.
+ */
+const loadRetained = (
+  force: () => void,
+  config: BenchConfig,
+  seed: Workspace["record"],
+  options: ReplicaOptions,
+): { readonly retained: readonly RowEntry[]; readonly heap: number } => {
+  const probe = loadProbe(config, seed, options);
+  const retained = probe.toRecord().entries;
+  if (probe.stats().entities !== retained.length) {
+    throw new Error("heap account: built object is not the resident row set");
+  }
+  return { retained, heap: heapAfterGc(force) };
+};
 
 const measureHeap = (
   force: () => void,
@@ -240,7 +288,9 @@ const measureHeap = (
   const totals: number[] = [];
   // Every account stays pinned for the whole measurement. Freeing a previous
   // rep's account during this rep's forced GC would subtract its bytes from
-  // the delta being measured, collapsing it to noise.
+  // the delta being measured, collapsing it to noise. Only the replica's own
+  // entries and the reference base map stay pinned; its derived maps are
+  // dropped before the next rep's baseline, so each rep measures one replica.
   const pinned: unknown[] = [];
 
   // One untimed rep: the first build pays the JIT and inline-cache warm-up and
@@ -254,39 +304,30 @@ const measureHeap = (
 
   for (let rep = 0; rep < HEAP_REPS; rep += 1) {
     const base = heapAfterGc(force);
-    const entries = createResidentEntries(config);
-    const record = recordFor(entries);
-    pinned.push(entries, record);
+    // The entries the replica retains are read through the replica inside a
+    // helper frame, so the fixture objects it was loaded from are gone and the
+    // probe itself is unreachable once the helper returns.
+    const { retained, heap: withReplica } = loadRetained(force, config, seed, options);
     const withEntries = heapAfterGc(force);
 
-    const baseMap = mapOf(entries);
-    pinned.push(baseMap);
+    const baseMap = mapOf(retained);
     const withBaseMap = heapAfterGc(force);
 
-    const probe = createReplica(options);
-    probe.load(record);
-    pinned.push(probe);
-    const withReplica = heapAfterGc(force);
-
-    if (
-      entries.length === 0 ||
-      entries.length > seed.entries.length ||
-      baseMap.size !== entries.length ||
-      probe.stats().entities !== entries.length
-    ) {
+    if (baseMap.size !== retained.length) {
       throw new Error("heap account: built object is not the resident row set");
     }
     const rowsBytes = withEntries - base;
     const baseMapBytes = withBaseMap - withEntries;
-    const replicaBytes = withReplica - withBaseMap;
+    const replicaBytes = withReplica - withEntries;
     rowsAccount.push(rowsBytes);
     baseMapAccount.push(baseMapBytes);
     replicaAccount.push(replicaBytes);
     indicesAccount.push(replicaBytes - baseMapBytes);
     totals.push(rowsBytes + replicaBytes);
+    pinned.push(retained, baseMap);
   }
 
-  if (pinned.length !== HEAP_REPS * 4) throw new Error("heap account: lost an account");
+  if (pinned.length !== HEAP_REPS * 2) throw new Error("heap account: lost an account");
   if (
     warmEntries.length === 0 ||
     warmBaseMap.size !== warmEntries.length ||
@@ -2142,12 +2183,13 @@ push(
 push("### Heap bytes the replica retains (V8)", "");
 push(
   "Each rep runs in one measurement window, sampling `heapUsed` after two forced GCs at every",
-  "step: the resident row entries allocated fresh (their own entry objects, not the workspace's),",
-  "then one `Map<id, entry>` over exactly those entries (the reference cost of a base map), then a",
-  "replica `load`ed over the same entries — so",
+  "step: a fresh fixture record is built and loaded into a probe inside a helper frame, so the",
+  "fixture objects are gone and the account owns the entry objects the replica retains and the",
+  "index built over them. The index is then dropped while the retained entries stay, and one",
+  "`Map<id, entry>` is built over those entries (the reference cost of a base map) — so",
   "**adjacency indices + model index = replica structures − base map** and **resident metadata",
-  "total = resident entries + replica structures**, with the base map kept as the subtraction baseline",
-  "and not added to the total. Every rep's entries, record, map, and replica stay pinned, so a",
+  "total = resident entries + replica structures**, with the base map kept as the subtraction",
+  "baseline and not added to the total. Retained entries and the reference map stay pinned, so a",
   "later forced GC cannot reclaim an earlier rep's account.",
   "",
 );
@@ -2168,13 +2210,13 @@ if (heapAccounts === null) {
   push(
     "| account | median | min | max | reps | % of hypothetical full workspace |",
     "| --- | ---: | ---: | ---: | ---: | ---: |",
-    `| resident entries (fresh entry objects + the record's reference array) | ${mb(median(rowsAccount))} | ${mb(minOf(rowsAccount))} | ${mb(maxOf(rowsAccount))} | ${HEAP_REPS} | — |`,
+    `| resident entries (the replica's retained entry objects + its entry list) | ${mb(median(rowsAccount))} | ${mb(minOf(rowsAccount))} | ${mb(maxOf(rowsAccount))} | ${HEAP_REPS} | — |`,
     `| base map (\`Map<id, entry>\` over the same entries — reference cost, not in the total) | ${mb(median(baseMapAccount))} | ${mb(minOf(baseMapAccount))} | ${mb(maxOf(baseMapAccount))} | ${HEAP_REPS} | — |`,
     `| replica structures (its own base map + model index + both adjacency indices) | ${mb(median(replicaAccount))} | ${mb(minOf(replicaAccount))} | ${mb(maxOf(replicaAccount))} | ${HEAP_REPS} | — |`,
     `| **adjacency indices + model index (replica structures − base map)** | **${mb(median(indicesAccount))}** | ${mb(minOf(indicesAccount))} | ${mb(maxOf(indicesAccount))} | ${HEAP_REPS} | — |`,
     `| **resident metadata total (resident entries + replica structures)** | **${mb(median(totals))}** | ${mb(minOf(totals))} | ${mb(maxOf(totals))} | ${HEAP_REPS} | **${fullWorkspaceShare}** |`,
     "",
-    `The indices are ${indicesShare} of that total; the replica's own base map is about ${baseMapShare} (the reference map above), and the freshly allocated entries are the rest.`,
+    `The indices are ${indicesShare} of that total; the replica's own base map is about ${baseMapShare} (the reference map above), and the retained entries are the rest.`,
     "A row's entry carries its component names, their versions, its edges and its membership",
     "alongside its fields, so the entry object graph is larger than #966's row envelope (2.2 MB of",
     "JSON, 17.4 MB of heap) by exactly the metadata the index used to hold alone; read the",
@@ -2575,6 +2617,8 @@ push(
   "list carries, and the harness asserts both halves against the record. An entry's `components`,",
   "`versions`, `edges` and `membership` are derived index — the model, component, and adjacency",
   "maps and the version stamps — which section 1b sees as heap bytes on top of its base map. The",
+  "index account counts one pooled copy of each id and component name, numeric keys for the",
+  "maps and edge relations, and compact version stamps (#989). The",
   "journal is one array at its default capacity; the overlay holds the composed view of every row",
   "an optimistic write touched, which is the cost the unconfirmed-writes line adds to the base.",
   "The snapshot is the row list written out for persistence (#977): one entry per row, and no",
