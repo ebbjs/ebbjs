@@ -2,12 +2,11 @@ import { openDB, type IDBPDatabase } from "idb";
 import type { Action } from "@ebbjs/core";
 import type { LoggedAction } from "../types/action-log";
 import type { StorageAdapter } from "../types/storage-adapter";
-import { componentWritesOf, dirtyMarksOf } from "../internal/append-writes";
+import { componentWritesOf } from "../internal/append-writes";
 import { createEbbStores, DEFAULT_DB_NAME, EBB_SCHEMA_VERSION, type EbbDBSchema } from "./schema";
 
 import { createIndexedDBActionLog } from "./action-log.indexeddb";
 import { createIndexedDBCursorStore } from "./cursor-store.indexeddb";
-import { createIndexedDBDirtyTracker } from "./dirty-tracker.indexeddb";
 import { createIndexedDBEntityStore } from "./entity-store.indexeddb";
 import { createIndexedDBOutboxStore } from "./outbox-store.indexeddb";
 import { createIndexedDBReplicaStore } from "./replica-store.indexeddb";
@@ -49,8 +48,7 @@ export const createIndexedDBAdapter = async (
   });
 
   const actionLog = createIndexedDBActionLog(db);
-  const dirtyTracker = createIndexedDBDirtyTracker(db);
-  const entityStore = createIndexedDBEntityStore(db, actionLog, dirtyTracker);
+  const entityStore = createIndexedDBEntityStore(db);
   const cursorStore = createIndexedDBCursorStore(db);
   const outboxStore = createIndexedDBOutboxStore(db);
   const replicaStore = createIndexedDBReplicaStore(db);
@@ -59,17 +57,21 @@ export const createIndexedDBAdapter = async (
     actions: {
       async append(action: Action): Promise<LoggedAction> {
         const entry = await actionLog.append(action);
-        await entityStore.writeComponents(componentWritesOf([entry]));
-        await dirtyTracker.markMany(await dirtyMarksOf([action], entityStore));
+        await entityStore.writeComponents(componentWritesOf([entry]), {
+          appliedPosition: entry.position,
+        });
         return entry;
       },
 
       async appendMany(actions: readonly Action[]): Promise<readonly LoggedAction[]> {
         const entries = await actionLog.appendMany(actions);
-        // The page's component writes and dirty marks each land in one pass:
-        // batched append must not fall back to a write per Update.
-        await entityStore.writeComponents(componentWritesOf(entries));
-        await dirtyTracker.markMany(await dirtyMarksOf(actions, entityStore));
+        // The page's component writes land in one pass: batched append must not
+        // fall back to a write per Update.
+        const appliedPosition = entries.reduce((max, entry) => Math.max(max, entry.position), 0);
+        await entityStore.writeComponents(
+          componentWritesOf(entries),
+          entries.length === 0 ? undefined : { appliedPosition },
+        );
         return entries;
       },
 
@@ -91,7 +93,6 @@ export const createIndexedDBAdapter = async (
 
       async clear(): Promise<void> {
         await actionLog.clear();
-        await dirtyTracker.clearAll();
         await entityStore.reset();
         await replicaStore.clear();
       },
@@ -99,49 +100,14 @@ export const createIndexedDBAdapter = async (
 
     entities: entityStore,
 
-    dirtyTracker: {
-      async mark(entityId: string, model: string): Promise<void> {
-        await dirtyTracker.mark(entityId, model);
-      },
-
-      async markMany(marks): Promise<void> {
-        await dirtyTracker.markMany(marks);
-      },
-
-      async isDirty(entityId: string): Promise<boolean> {
-        return dirtyTracker.isDirty(entityId);
-      },
-
-      async getDirtyForModel(model: string): Promise<readonly string[]> {
-        return dirtyTracker.getDirtyForModel(model);
-      },
-
-      async getDirty(): Promise<readonly string[]> {
-        return dirtyTracker.getDirty();
-      },
-
-      async clear(entityId: string): Promise<void> {
-        await dirtyTracker.clear(entityId);
-      },
-
-      async clearAll(): Promise<void> {
-        await dirtyTracker.clearAll();
-      },
-    },
-
     cursors: cursorStore,
 
     outbox: outboxStore,
 
     replica: replicaStore,
 
-    async isDirty(entityId: string): Promise<boolean> {
-      return dirtyTracker.isDirty(entityId);
-    },
-
     async reset(): Promise<void> {
       await actionLog.clear();
-      await dirtyTracker.clearAll();
       await entityStore.reset();
       await replicaStore.clear();
       // A wiped log invalidates every group's cursor: resuming from one would

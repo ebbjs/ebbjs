@@ -18,6 +18,16 @@ export interface ComponentWrite {
   readonly hlc: string;
 }
 
+/** What a batch of component writes applies besides its Updates. */
+export interface WriteComponentsOptions {
+  /**
+   * The Action log position whose component writes this batch applies. The
+   * store advances its durable `appliedPosition` to it in the same transaction
+   * as the writes; omitted when the caller writes components outside the log.
+   */
+  readonly appliedPosition?: number;
+}
+
 /**
  * Lookup key for the relationship index: the accessor name (`as`),
  * the relationship type string, and the target entity id.
@@ -36,11 +46,14 @@ export interface MembershipLink {
 }
 
 /**
- * EntityStore — materialized entity cache supporting get-by-ID and query-by-model.
+ * EntityStore — durable per-component row store supporting get-by-ID and
+ * query-by-model.
  *
- * Entities are materialized on-demand from the action log when they are dirty.
- * The entity store is not responsible for marking entities dirty — that is
- * handled by the DirtyTracker.
+ * The store is current at append: both adapters write an appended Action's
+ * component Updates through `writeComponents` in the same call, and no read
+ * replays the Action log. A durable `appliedPosition` records the highest log
+ * position whose component writes have landed, so a caller can repair only the
+ * log tail past it.
  *
  * ## Merge Semantics
  * - **create** — the row's existence, its model, and its creation time. It
@@ -63,35 +76,34 @@ export interface MembershipLink {
  * late-apply and hidden by projection.
  *
  * ## Methods
- * - `get(id)` — returns entity by ID, materializes if dirty
- * - `set(entity)` — directly sets an entity (bypasses materialization)
- * - `query(model)` — returns all materialized entities of a model
+ * - `get(id)` — the row composed from its envelope and component values
+ * - `set(entity)` — directly sets an entity (bypasses the component path)
+ * - `query(model)` — returns all rows of a model
  * - `queryByComponent(component)` — returns the live ids carrying that
- *   `<model>/<field>` component in ascending order, materializing dirty rows
+ *   `<model>/<field>` component in ascending order
  * - `queryByRelationship({ as, type, targetId })` — returns the distinct
- *   source ids indexed under that triple in ascending order,
- *   materializing dirty rows
+ *   source ids indexed under that triple in ascending order
  * - `queryByMembership(groupId)` — returns the distinct live member
- *   entity ids whose `ebb/membership` row points at the group, ascending,
- *   materializing dirty `ebb` rows first
+ *   entity ids whose `ebb/membership` row points at the group, ascending
  * - `queryByMembershipEntity(entityId)` — returns the live membership
- *   rows of that member entity, ascending by group id, materializing
- *   dirty `ebb` rows first
- * - `reset()` — clears all cached entities
+ *   rows of that member entity, ascending by group id
+ * - `reset()` — clears all rows and resets the applied position to 0
  *
  * ## Per-component access
  * A row is stored as its envelope ([`RowMeta`]) plus one value per component
  * it carries. These reads answer from the indices or one component record
- * without loading the rest of the row, and they are read-only: a dirty row is
- * not materialized under them, so a reader can call them against the shared
- * store.
+ * without loading the rest of the row, and they are read-only, so a reader can
+ * call them against the shared store.
  * - `readComponent(id, component)` — one component's value, or `undefined`
  * - `rowMeta(id)` — the row envelope without values
  * - `componentsOf(id)` — the component names the row carries, without values
  * - `idsByModel(model)` — the ids filed under a model, without values
  * - `writeComponent(write)` — apply one Update, touching only its component
  *   (or the row envelope for `create`/`delete`)
- * - `writeComponents(writes)` — apply a batch in one transaction
+ * - `writeComponents(writes, options?)` — apply a batch in one transaction and
+ *   advance the applied position when `options.appliedPosition` is given
+ * - `appliedPosition()` — the durable highest log position whose component
+ *   writes have been applied
  *
  * Forward relationship traversal is not a store read: an edge is a key of its
  * source row's `ebb/link` component, so the caller reads the source row and
@@ -106,10 +118,6 @@ export interface EntityStore {
    * id. Existence is the set of present fields on a row, so this is an index
    * read rather than a row filter; a tombstoned row's components are not
    * existence.
-   *
-   * A platform component (`ebb/link`) may sit on a row of any model (#820), so
-   * its read materializes every dirty row; a user component materializes the
-   * dirty rows of its own model.
    */
   queryByComponent(component: string): Promise<readonly string[]>;
   /**
@@ -123,9 +131,8 @@ export interface EntityStore {
   reset(): Promise<void>;
 
   /**
-   * One component's value on row `id`, without loading the row. Read-only:
-   * a dirty row is not materialized. `undefined` when the row does not exist
-   * or does not carry the component.
+   * One component's value on row `id`, without loading the row. `undefined`
+   * when the row does not exist or does not carry the component.
    */
   readComponent(id: string, component: string): Promise<FieldValue | undefined>;
   /** The row envelope for `id`, or `null` when the row does not exist. No values. */
@@ -148,7 +155,17 @@ export interface EntityStore {
   writeComponent(write: ComponentWrite): Promise<void>;
   /**
    * Write a batch of Updates in one transaction, in order. This is the durable
-   * half of `ActionLog.appendMany`.
+   * half of `ActionLog.append` / `appendMany`; when `options.appliedPosition`
+   * names the appended log position, the durable applied position advances in
+   * the same transaction.
    */
-  writeComponents(writes: readonly ComponentWrite[]): Promise<void>;
+  writeComponents(
+    writes: readonly ComponentWrite[],
+    options?: WriteComponentsOptions,
+  ): Promise<void>;
+  /**
+   * The highest Action log position whose component writes this store has
+   * applied. Reset clears it to 0.
+   */
+  appliedPosition(): Promise<number>;
 }

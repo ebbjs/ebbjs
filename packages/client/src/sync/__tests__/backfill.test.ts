@@ -9,6 +9,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { createMemoryAdapter } from "@ebbjs/storage/memory";
+import { applyEntityAction } from "@ebbjs/storage/replica";
 import {
   componentField,
   componentName,
@@ -355,8 +356,6 @@ describe("createBackfill", () => {
     });
 
     await backfill.run();
-    await storage.entities.reset();
-    await storage.dirtyTracker.mark("post_1", "blog_post");
 
     const row = await storage.entities.get("post_1");
     expect(row?.created_hlc).toBe(createdAt);
@@ -382,12 +381,13 @@ describe("createBackfill", () => {
     expect(fetches).toEqual(["post_1"]);
     expect((await storage.entities.get("post_1"))?.data.fields.title?.value).toBe("Hello");
     // The synthetic base carries the fetched entity's true gsn.
-    expect((await storage.actions.getForEntity("post_1"))[0]?.gsn).toBe(1);
+    const logged = await storage.actions.getForEntity("post_1");
+    expect(logged[0]?.gsn).toBe(1);
 
-    // Reload: drop the cache and re-derive from the durable log alone.
-    await storage.entities.reset();
-    await storage.dirtyTracker.mark("post_1", "blog_post");
-    expect((await storage.entities.get("post_1"))?.data.fields.title?.value).toBe("Hello");
+    // A fresh fold of the durable log reconstructs the same row.
+    let folded: Entity | null = null;
+    for (const action of logged) folded = applyEntityAction(folded, "post_1", action);
+    expect((folded as Entity | null)?.data.fields.title?.value).toBe("Hello");
   });
 
   it("leaves an absent entity absent and appends nothing", async () => {

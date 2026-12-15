@@ -1,13 +1,5 @@
 import type { IDBPTransaction, IDBPDatabase, StoreNames } from "idb";
-import {
-  componentModel,
-  EBB_COMPONENTS,
-  EBB_MODEL_NAME,
-  fieldComponent,
-  isEbbComponent,
-  type Entity,
-  type FieldValue,
-} from "@ebbjs/core";
+import { EBB_COMPONENTS, fieldComponent, type Entity, type FieldValue } from "@ebbjs/core";
 
 import type {
   ComponentWrite,
@@ -15,9 +7,8 @@ import type {
   MembershipLink,
   RelationshipIndexQuery,
   RowMeta,
+  WriteComponentsOptions,
 } from "../types/entity-store";
-import type { ActionLog } from "../types/action-log";
-import type { DirtyTracker } from "../types/dirty-tracker";
 import {
   componentOfWrite,
   entityOfRowState,
@@ -27,7 +18,6 @@ import {
   planComponentWrite,
   type StoredRowState,
 } from "../internal/component-store";
-import { applyEntityActions } from "../internal/materialize";
 import {
   addIndexRow,
   forwardIndexDelta,
@@ -40,7 +30,7 @@ import {
   reverseIndexKey,
   type IndexDelta,
 } from "../internal/reverse-index";
-import type { EbbDBSchema } from "./schema";
+import { APPLIED_POSITION_SEQUENCE_ID, type EbbDBSchema } from "./schema";
 
 type Tx<M extends IDBTransactionMode> = IDBPTransaction<EbbDBSchema, StoreNames<EbbDBSchema>[], M>;
 
@@ -120,22 +110,19 @@ const setRowIn = async (tx: Tx<"readwrite">, entity: Entity): Promise<void> => {
  *
  * A per-component read reads one record and never loads the row; it is
  * read-only, so a non-writer instance can call it against the shared database
- * without writing or materializing anything.
+ * without writing anything.
  *
- * Materialization still follows the legacy dirty flow: a dirty row is applied
- * from the action log and written whole on `get`/`query` (the dirty tracker is
- * removed by #1038). Action appends write their components eagerly through
- * `writeComponents`, so the per-component store is current before a revision
- * is published.
+ * Action appends write their components eagerly through `writeComponents` in
+ * the same transaction as the durable `appliedPosition` counter, so the
+ * per-component store is current before a revision is published.
  */
-export const createIndexedDBEntityStore = (
-  db: IDBPDatabase<EbbDBSchema>,
-  actionLog: ActionLog,
-  dirtyTracker: DirtyTracker,
-): EntityStore => {
-  /** A readwrite transaction over the row, component and adjacency stores. */
+export const createIndexedDBEntityStore = (db: IDBPDatabase<EbbDBSchema>): EntityStore => {
+  /**
+   * A readwrite transaction over the row, component, adjacency and sequence
+   * stores. `sequence` carries the durable applied position the batch writes.
+   */
   const writeTx = () => {
-    const tx = db.transaction(["rows", "components", "relationships"], "readwrite");
+    const tx = db.transaction(["rows", "components", "relationships", "sequence"], "readwrite");
     // Observe an abort rejection here too, so a failed write surfaces its own
     // error rather than leaving a second unhandled rejection.
     void tx.done.catch(() => {});
@@ -159,41 +146,16 @@ export const createIndexedDBEntityStore = (
     }
   };
 
-  /** Replay the log for `entityId` into the store and clear its dirty flag. */
-  const replay = async (entityId: string): Promise<void> => {
-    const isEntityDirty = await dirtyTracker.isDirty(entityId);
-    if (!isEntityDirty) return;
-
-    const actions = await actionLog.getForEntity(entityId);
-    if (actions.length === 0) return;
-
-    const entity = applyEntityActions(actions, entityId);
-    if (entity === null) return;
-
-    await writeWholeRow(entity);
-    await dirtyTracker.clear(entityId);
-  };
-
-  /** Materialize every dirty row of a type before an index read. */
-  const materializeDirtyModel = async (model: string): Promise<void> => {
-    for (const id of await dirtyTracker.getDirtyForModel(model)) {
-      await replay(id);
-    }
-  };
-
-  /** Materialize every dirty row before a read over a model-agnostic index. */
-  const materializeDirty = async (): Promise<void> => {
-    for (const id of await dirtyTracker.getDirty()) {
-      await replay(id);
-    }
-  };
-
   const writeWholeRow = async (entity: Entity): Promise<void> => {
     await withWriteTx((tx) => setRowIn(tx, entity));
   };
 
-  const writeComponentWrites = async (writes: readonly ComponentWrite[]): Promise<void> => {
-    if (writes.length === 0) return;
+  const writeComponentWrites = async (
+    writes: readonly ComponentWrite[],
+    options?: WriteComponentsOptions,
+  ): Promise<void> => {
+    const position = options?.appliedPosition;
+    if (writes.length === 0 && position === undefined) return;
     await withWriteTx(async (tx) => {
       const rows = tx.objectStore("rows");
       const components = tx.objectStore("components");
@@ -291,12 +253,19 @@ export const createIndexedDBEntityStore = (
           await applyIndexDeltaIn(tx, indexDelta.forward);
         }
       }
+
+      if (position !== undefined) {
+        const sequence = tx.objectStore("sequence");
+        const current = (await sequence.get(APPLIED_POSITION_SEQUENCE_ID))?.value ?? 0;
+        if (position > current) {
+          await sequence.put({ id: APPLIED_POSITION_SEQUENCE_ID, value: position });
+        }
+      }
     });
   };
 
   const store: EntityStore = {
     async get(id: string): Promise<Entity | null> {
-      await replay(id);
       const tx = db.transaction(["rows", "components"], "readonly");
       const row = await readRowIn(tx, id);
       await tx.done;
@@ -308,8 +277,6 @@ export const createIndexedDBEntityStore = (
     },
 
     async query(model: string): Promise<readonly Entity[]> {
-      await materializeDirtyModel(model);
-
       const tx = db.transaction(["rows", "components"], "readonly");
       const metas = await tx.objectStore("rows").index("model").getAll(model);
       const entities: Entity[] = [];
@@ -321,11 +288,6 @@ export const createIndexedDBEntityStore = (
     },
 
     async queryByComponent(component: string): Promise<readonly string[]> {
-      // An `ebb/*` overlay sits on a row of any model, so its read cannot
-      // narrow to one.
-      if (isEbbComponent(component)) await materializeDirty();
-      else await materializeDirtyModel(componentModel(component));
-
       const tx = db.transaction(["components", "rows"], "readonly");
       const keys = (await tx
         .objectStore("components")
@@ -348,20 +310,16 @@ export const createIndexedDBEntityStore = (
       type,
       targetId,
     }: RelationshipIndexQuery): Promise<readonly string[]> {
-      // The source row carrying the edge may be any model's.
-      await materializeDirty();
       const record = await db.get("relationships", reverseIndexKey(as, type, targetId));
       return liveSourceIds(record?.rows);
     },
 
     async queryByMembership(groupId: string): Promise<readonly string[]> {
-      await materializeDirtyModel(EBB_MODEL_NAME);
       const record = await db.get("relationships", membershipIndexKey(groupId));
       return liveSourceIds(record?.rows);
     },
 
     async queryByMembershipEntity(entityId: string): Promise<readonly MembershipLink[]> {
-      await materializeDirtyModel(EBB_MODEL_NAME);
       const record = await db.get("relationships", forwardMembershipIndexKey(entityId));
       return liveMembershipLinks(record?.rows);
     },
@@ -371,6 +329,7 @@ export const createIndexedDBEntityStore = (
         await tx.objectStore("rows").clear();
         await tx.objectStore("components").clear();
         await tx.objectStore("relationships").clear();
+        await tx.objectStore("sequence").put({ id: APPLIED_POSITION_SEQUENCE_ID, value: 0 });
       });
     },
 
@@ -402,8 +361,16 @@ export const createIndexedDBEntityStore = (
       await writeComponentWrites([write]);
     },
 
-    async writeComponents(writes: readonly ComponentWrite[]): Promise<void> {
-      await writeComponentWrites(writes);
+    async writeComponents(
+      writes: readonly ComponentWrite[],
+      options?: WriteComponentsOptions,
+    ): Promise<void> {
+      await writeComponentWrites(writes, options);
+    },
+
+    async appliedPosition(): Promise<number> {
+      const row = await db.get("sequence", APPLIED_POSITION_SEQUENCE_ID);
+      return row?.value ?? 0;
     },
   };
 

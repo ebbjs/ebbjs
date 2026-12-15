@@ -64,11 +64,10 @@ interface OptimisticWrite {
 }
 
 /**
- * An Update that arrived before any base row existed. The store reconciles by
- * replaying an entity's whole log in gsn order; an incremental core must keep
- * the Update explicitly so a later `put` can reconcile it (#475).
+ * An Update buffered while its row is unavailable: behind a cold read, or
+ * before a base row exists.
  */
-interface OrphanUpdate {
+interface BufferedUpdate {
   readonly update: Update;
   readonly gsn: number;
   readonly hlc: string;
@@ -208,7 +207,6 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   const overlay = new Map<string, OptimisticWrite[]>();
   /** The durable base under an overlaid row, kept only while writes are pending. */
   const overlaidBase = new Map<string, BaseState>();
-  const orphans = new Map<string, OrphanUpdate[]>();
   const journalCapacity = journalCapacityOf(options?.journalCapacity);
   /**
    * One residency module over the host's timer and clock seam: holds keep a
@@ -228,7 +226,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
    */
   const inFlightReads = new Map<string, Map<string, PendingRead>>();
   /** Updates that landed for a row while a cold read was in flight. */
-  const pendingWrites = new Map<string, OrphanUpdate[]>();
+  const pendingWrites = new Map<string, BufferedUpdate[]>();
   let journal: ReplicaChange[] = [];
   // Head cursor into `journal`: trimming advances it in O(1), and a later
   // splice drops the dead prefix once it dominates the array.
@@ -471,7 +469,6 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     values.delete(id);
     overlay.delete(id);
     overlaidBase.delete(id);
-    orphans.delete(id);
     cancelReadsFor(id);
     syncResidency(id, previousResidency, new Map());
     for (const component of carried) {
@@ -653,7 +650,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     });
 
   /** Append an update waiting for a base row, keyed by its subject. */
-  const bufferUpdate = (buffer: Map<string, OrphanUpdate[]>, entry: OrphanUpdate): void => {
+  const bufferUpdate = (buffer: Map<string, BufferedUpdate[]>, entry: BufferedUpdate): void => {
     const id = entry.update.subject_id;
     const pending = buffer.get(id);
     if (pending === undefined) buffer.set(id, [entry]);
@@ -698,12 +695,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     const next = applied.row;
 
     if (next === null) {
-      if (previous === null) {
-        // A drop for a row this replica has never held: keep the Update so a
-        // later base can replay it in gsn order.
-        if (update.method === "drop") bufferUpdate(orphans, { update, gsn, hlc, position });
-        return null;
-      }
+      if (previous === null) return null;
       removeRow(id);
       return null;
     }
@@ -716,32 +708,6 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       droppedComponents([update]),
     );
     return applied.deferred;
-  };
-
-  /**
-   * Apply the writes that arrived before this row had a base into it, now that
-   * one does. Only Updates newer than the Action that opened the row survive;
-   * older ones are subsumed by it, exactly as the store's gsn-ordered replay
-   * would apply them.
-   */
-  const replayOrphans = (id: string, baseGsn: number): readonly string[] => {
-    const pending = orphans.get(id);
-    if (pending === undefined) return [];
-    const base = baseStateOf(id)?.row ?? null;
-    if (base === null) return [];
-    orphans.delete(id);
-
-    const survivors = pending
-      .filter((orphan) => orphan.gsn > baseGsn)
-      .sort((a, b) => a.gsn - b.gsn);
-    let hints: readonly string[] = [];
-    for (const orphan of survivors) {
-      hints = withDeferred(
-        hints,
-        applyToBase(orphan.update, orphan.gsn, orphan.hlc, orphan.position),
-      );
-    }
-    return hints;
   };
 
   /**
@@ -833,21 +799,12 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     // The echo of an optimistic Action now lives in the base; drop its overlay.
     const echoed = dropOverlay(action.id, before);
 
-    // A create opens the row and the row's components land in the same Action,
-    // so a buffered later write is applied once the whole Action is in — not on
-    // the first Update that makes the row exist, which would order it before
-    // the components delivered with the create.
-    const awaitingOrphans = [...orphans.keys()].filter((id) => index.get(id) === undefined);
-
     const hints = new Map<string, readonly string[]>();
     const noteDeferred = (id: string, deferred: string | null): void => {
       hints.set(id, withDeferred(hints.get(id) ?? [], deferred));
     };
     for (const update of delta) {
       noteDeferred(update.subject_id, applyToBase(update, action.gsn, action.hlc, position));
-    }
-    for (const id of awaitingOrphans) {
-      for (const component of replayOrphans(id, action.gsn)) noteDeferred(id, component);
     }
     if (position > lastPosition) lastPosition = position;
 
@@ -922,7 +879,6 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     values.clear();
     entryRows.clear();
     composedRows.clear();
-    orphans.clear();
     overlay.clear();
     overlaidBase.clear();
     cancelAllReads();
@@ -952,14 +908,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   };
 
   const toRecord = (): ReplicaRecord => {
-    let oldest = Number.POSITIVE_INFINITY;
-    for (const pending of orphans.values()) {
-      for (const orphan of pending) oldest = Math.min(oldest, orphan.position);
-    }
-    // A record omits an orphan (there is no base row), so the watermark must
-    // not advance past it or hydrate would replay the tail only after the base.
-    const position =
-      oldest === Number.POSITIVE_INFINITY ? lastPosition : Math.min(lastPosition, oldest - 1);
+    const position = lastPosition;
     const entries: RowEntry[] = [];
     for (const entry of index.entries()) {
       const base = overlaidBase.get(entry.id);
@@ -1010,14 +959,12 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   };
 
   /**
-   * The overlay's own writes, the composed views it caches, and the updates
-   * waiting for a base row. All three exist only because a write is unconfirmed.
+   * The overlay's own writes, the composed views it caches, and updates
+   * waiting behind a cold read. They exist only while a write is unconfirmed.
    */
   const unconfirmedWriteBytes = (): number => {
     const overlayShape: Record<string, readonly OptimisticWrite[]> = {};
     for (const [id, writes] of overlay) overlayShape[id] = writes;
-    const orphanShape: Record<string, readonly OrphanUpdate[]> = {};
-    for (const [id, updates] of orphans) orphanShape[id] = updates;
     let views = 0;
     for (const id of overlay.keys()) {
       const row = viewOf(id);
@@ -1025,7 +972,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       views += jsonBytes(envelopeShape(row));
       views += jsonBytes(row.data);
     }
-    return recordBytes(overlayShape) + recordBytes(orphanShape) + views;
+    return recordBytes(overlayShape) + views;
   };
 
   const bytes = (): ReplicaBytes => {

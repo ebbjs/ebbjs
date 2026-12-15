@@ -11,10 +11,9 @@ import type { ActionLog, LoggedAction } from "../types/action-log";
  *   across re-delivery of the same Action id
  * - `modelIndex` — maps model to set of entity IDs affected (for query optimization)
  *
- * ## Materialization Flow
+ * ## Persistence Flow
  * 1. Action received via `append()`
- * 2. Entities mentioned in action are marked dirty by caller (DirtyTracker)
- * 3. EntityStore.materialize() replays actions for dirty entities
+ * 2. The adapter writes the action's components eagerly to the EntityStore
  *
  * ## Internal Helpers
  * - `updateTypeIndex()` — merges action's entity IDs into the model index, deduplicating

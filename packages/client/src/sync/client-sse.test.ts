@@ -291,10 +291,10 @@ describe("SyncClient.subscribe (SSE)", () => {
     await eventPromise;
 
     // Poll briefly to allow storage append to settle.
-    for (let i = 0; i < 50 && !(await storage.isDirty("doc_1")); i++) {
+    for (let i = 0; i < 50 && (await storage.entities.rowMeta("doc_1")) === null; i++) {
       await new Promise((r) => setTimeout(r, 5));
     }
-    expect(await storage.isDirty("doc_1")).toBe(true);
+    expect(await storage.entities.rowMeta("doc_1")).not.toBeNull();
     expect(await storage.cursors.get("grp_1")).toBe(5);
 
     unsubscribe();

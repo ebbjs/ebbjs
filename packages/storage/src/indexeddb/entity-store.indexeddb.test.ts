@@ -1,22 +1,29 @@
 import { describe, expect, it } from "vitest";
+import type { Action } from "@ebbjs/core";
 import { buildPatchAction, buildPutAction } from "../testing/fixtures";
 import {
   defineEntityStoreTests,
   type EntityStoreTestSuiteHarness,
 } from "../testing/entity-store.test-suite";
+import type { ComponentWrite } from "../types/entity-store";
 import { createIndexedDBActionLog } from "./action-log.indexeddb";
-import { createIndexedDBDirtyTracker } from "./dirty-tracker.indexeddb";
 import { createIndexedDBEntityStore } from "./entity-store.indexeddb";
 import { openTestDb } from "./test-db";
+
+const writesOf = (action: Action): ComponentWrite[] =>
+  action.updates.map((update) => ({
+    update,
+    gsn: action.gsn,
+    hlc: action.hlc ?? "",
+  }));
 
 defineEntityStoreTests({
   name: "IndexedDB",
   factory: async (): Promise<EntityStoreTestSuiteHarness> => {
     const db = await openTestDb("entity-store");
     const actionLog = createIndexedDBActionLog(db);
-    const dirtyTracker = createIndexedDBDirtyTracker(db);
-    const entityStore = createIndexedDBEntityStore(db, actionLog, dirtyTracker);
-    return { actionLog, dirtyTracker, entityStore };
+    const entityStore = createIndexedDBEntityStore(db);
+    return { actionLog, entityStore };
   },
 });
 
@@ -24,25 +31,25 @@ describe("IndexedDB EntityStore storage shape", () => {
   const harness = async () => {
     const db = await openTestDb("entity-store-components");
     const actionLog = createIndexedDBActionLog(db);
-    const dirtyTracker = createIndexedDBDirtyTracker(db);
     return {
       db,
       actionLog,
-      dirtyTracker,
-      entityStore: createIndexedDBEntityStore(db, actionLog, dirtyTracker),
+      entityStore: createIndexedDBEntityStore(db),
     };
   };
 
-  it("stores one row envelope and one record per component, read without materializing", async () => {
-    const { db, actionLog, dirtyTracker, entityStore } = await harness();
-    await actionLog.append(buildPutAction());
-    await dirtyTracker.mark("todo_1", "todo");
+  it("stores one row envelope and one record per component, never reading the log", async () => {
+    const { db, actionLog, entityStore } = await harness();
+    const put = buildPutAction();
+    await actionLog.append(put);
 
-    // A component read is read-only: the dirty row is not materialized and the
-    // row store is still empty.
+    // The store is not derived from the log: a log-only row is absent from
+    // every read.
     expect(await entityStore.readComponent("todo_1", "todo/title")).toBeUndefined();
     expect(await db.get("rows", "todo_1")).toBeUndefined();
+    expect(await entityStore.get("todo_1")).toBeNull();
 
+    await entityStore.writeComponents(writesOf(put));
     const row = await entityStore.get("todo_1");
     expect(row).not.toBeNull();
     expect(row).not.toHaveProperty("components");
@@ -63,14 +70,8 @@ describe("IndexedDB EntityStore storage shape", () => {
 
   it("writeComponent touches only the component it names", async () => {
     const { db, entityStore } = await harness();
-    const put = buildPutAction();
-    await entityStore.writeComponents(
-      put.updates.map((update) => ({ update, gsn: put.gsn, hlc: put.hlc })),
-    );
-    const patch = buildPatchAction();
-    await entityStore.writeComponents(
-      patch.updates.map((update) => ({ update, gsn: patch.gsn, hlc: patch.hlc })),
-    );
+    await entityStore.writeComponents(writesOf(buildPutAction()));
+    await entityStore.writeComponents(writesOf(buildPatchAction()));
 
     const readComponents = db.transaction("components", "readonly");
     const components = await readComponents.store.getAll(

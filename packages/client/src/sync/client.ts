@@ -1670,6 +1670,7 @@ export class SyncClient<
       // gap before it applies the tail, so no published revision outruns the
       // components it names (#970). Re-applying an already-applied Update is a
       // no-op under the store's merge rule.
+      const last = tail[tail.length - 1];
       await this.storage.entities.writeComponents(
         tail.flatMap((entry) =>
           entry.added.map((update) => ({
@@ -1678,6 +1679,7 @@ export class SyncClient<
             hlc: entry.action.hlc ?? this.freshHlc(),
           })),
         ),
+        last === undefined ? undefined : { appliedPosition: last.position },
       );
     }
     for (const entry of tail) {
@@ -2502,8 +2504,8 @@ export class SyncClient<
   }
 
   private async handleSSEEvent(event: SSEEvent, sub: ActiveSubscription): Promise<void> {
-    // All data events are appended to storage so dirty-tracker / materialization
-    // works for callers (e.g., the causal tree in slice 2).
+    // All data events are appended to storage so the durable row store and
+    // callers' reads see them.
     if (event.type === "data") {
       // The server emits one SSE event per Action (push_action is per-action
       // in the GenServer cast), so each event carries exactly one action. Use
@@ -2822,8 +2824,7 @@ export class SyncClient<
 
   /**
    * Replace the durable rows in the `storage.entities` shim with the
-   * replica's composed view, clearing the dirty flag so a later read does
-   * not replay the log over them.
+   * replica's composed view.
    *
    * Mirroring replaces a stored row, so whether it can truncate the store is
    * a question about the store's row: mirror only when
@@ -2853,7 +2854,6 @@ export class SyncClient<
       // Mirroring over a store row that carries a component this view lacks
       // would drop that component durably.
       if (replicaRow !== undefined && (base === null || this.replica.fullyResident(base))) {
-        await this.storage.dirtyTracker.clear(update.subject_id);
         await this.storage.entities.set(replicaRow);
         continue;
       }
@@ -2862,7 +2862,6 @@ export class SyncClient<
       if (options.revert === true && replicaRow === undefined && update.method === "delete") {
         continue;
       }
-      await this.storage.dirtyTracker.clear(update.subject_id);
       await this.storage.entities.set(row);
     }
   }

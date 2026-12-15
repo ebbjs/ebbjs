@@ -5,6 +5,7 @@ import { buildPatchAction, buildPutAction } from "../testing/fixtures";
 import { createIndexedDBActionLog } from "./action-log.indexeddb";
 import {
   ACTION_POSITION_SEQUENCE_ID,
+  APPLIED_POSITION_SEQUENCE_ID,
   createEbbStores,
   EBB_SCHEMA_VERSION,
   REPLICA_CURSOR_ID,
@@ -24,6 +25,7 @@ const PRE_COMPONENT_HOLD_SCHEMA_VERSION = 11;
 const PRE_SYSTEM_COMPONENT_SCHEMA_VERSION = 12;
 const PRE_ROW_LIST_SCHEMA_VERSION = 17;
 const PRE_COMPONENT_STORE_SCHEMA_VERSION = 18;
+const PRE_DIRTY_TRACKER_SCHEMA_VERSION = 19;
 
 interface LegacyStoredAction extends Action {
   subject_ids: readonly string[];
@@ -84,7 +86,6 @@ const CURRENT_STORES = [
   "rows",
   "components",
   "relationships",
-  "dirty",
   "cursors",
   "outbox",
   "sequence",
@@ -100,8 +101,8 @@ const expectEmptyCurrentSchema = async (database: IDBPDatabase<EbbDBSchema>): Pr
   const names = Array.from(database.objectStoreNames);
   expect(names.sort()).toEqual([...CURRENT_STORES].sort());
 
-  // `sequence` holds only the zeroed append counter; every other store is
-  // empty.
+  // `sequence` holds only the zeroed append and applied-position counters;
+  // every other store is empty.
   for (const store of CURRENT_STORES.filter((name) => name !== "sequence")) {
     expect(await database.count(store)).toBe(0);
   }
@@ -120,6 +121,10 @@ const expectEmptyCurrentSchema = async (database: IDBPDatabase<EbbDBSchema>): Pr
 
   expect(await database.get("sequence", ACTION_POSITION_SEQUENCE_ID)).toEqual({
     id: ACTION_POSITION_SEQUENCE_ID,
+    value: 0,
+  });
+  expect(await database.get("sequence", APPLIED_POSITION_SEQUENCE_ID)).toEqual({
+    id: APPLIED_POSITION_SEQUENCE_ID,
     value: 0,
   });
 };
@@ -321,6 +326,32 @@ describe("IndexedDB v18 → v19 per-component access reset", () => {
     await expectEmptyCurrentSchema(upgraded);
     expect(await upgraded.count("rows")).toBe(0);
     expect(await upgraded.count("components")).toBe(0);
+  });
+});
+
+describe("IndexedDB v19 → v20 dirty-tracker removal reset", () => {
+  it("discards a v19 database rather than reading the dropped dirty tracker and new applied position", async () => {
+    const dbName = legacyDbName();
+
+    const v19 = await openDB<LegacyDBSchema>(dbName, PRE_DIRTY_TRACKER_SCHEMA_VERSION, {
+      upgrade: createLegacyStores,
+    });
+    await v19.put("dirty", { entityId: "todo_1", model: "todo" });
+    await v19.put("sequence", { id: APPLIED_POSITION_SEQUENCE_ID, value: 12 });
+    expect(await v19.count("dirty")).toBe(1);
+    v19.close();
+
+    const upgraded = await openDB<EbbDBSchema>(dbName, EBB_SCHEMA_VERSION, {
+      upgrade: createEbbStores,
+    });
+
+    await expectEmptyCurrentSchema(upgraded);
+    expect(await upgraded.get("sequence", APPLIED_POSITION_SEQUENCE_ID)).toEqual({
+      id: APPLIED_POSITION_SEQUENCE_ID,
+      value: 0,
+    });
+    expect(await upgraded.get("rows", "todo_1")).toBeUndefined();
+    expect(await createIndexedDBActionLog(upgraded).lastPosition()).toBe(0);
   });
 });
 

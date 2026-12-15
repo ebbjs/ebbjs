@@ -76,12 +76,16 @@ import type { RowEntry } from "../replica/row-index";
  * (issue #980): `rows` holds each row envelope and its `model` index, and
  * `components` holds one value per `(id, component)` with a `component` index.
  * A whole-row cache cannot be read as the component records, so a database
- * below 19 is discarded at open. None of these shapes can be read out of the
- * previous one, so a database below any of them is discarded at open.
+ * below 19 is discarded at open. Version 20 deletes the `dirty` tracker store
+ * and adds the durable `appliedPosition` counter in `sequence` (issue #1038):
+ * a per-row dirty flag cannot describe a store that is current at append, and
+ * a database without the counters cannot repair a log tail past what it has
+ * applied. None of these shapes can be read out of the previous one, so a
+ * database below any of them is discarded at open.
  * Bump this when adding or changing object stores, or when a persisted row
  * shape changes.
  */
-export const EBB_SCHEMA_VERSION = 19;
+export const EBB_SCHEMA_VERSION = 20;
 
 /**
  * The IndexedDB database name an adapter opens when the caller passes none.
@@ -164,13 +168,27 @@ export const RESET_VERSIONS: readonly ResetGate[] = Object.freeze([
       "row envelopes and `components` one value per component, which a whole-row cache " +
       "cannot be read as (issue #980)",
   },
+  {
+    version: 20,
+    reason:
+      "the dirty tracker was deleted and the row store gained a durable applied position: " +
+      "the `dirty` store cannot describe a store that is current at append, and a database " +
+      "without `appliedPosition` cannot repair the log tail it has not applied (issue #1038)",
+  },
 ]);
 
 /**
  * The `sequence` row that holds the action log's append cursor. One row
- * per counter; only the action position counter exists today.
+ * per counter; the other counter is the row store's applied log position.
  */
 export const ACTION_POSITION_SEQUENCE_ID = "actionPosition";
+
+/**
+ * The `sequence` row holding the highest Action log position whose component
+ * writes the entity store has applied, updated in the same transaction as
+ * `writeComponents` and cleared to 0 by a reset.
+ */
+export const APPLIED_POSITION_SEQUENCE_ID = "appliedPosition";
 
 /**
  * The `replicaCursor` row that holds the replica's `position` / `revision`
@@ -248,11 +266,6 @@ export interface EbbDBSchema extends DBSchema {
     key: string;
     value: { key: string; rows: IndexRows };
   };
-  dirty: {
-    key: string;
-    value: { entityId: string; model: string };
-    indexes: { model: string };
-  };
   cursors: {
     key: string;
     /**
@@ -318,9 +331,9 @@ export interface EbbDBSchema extends DBSchema {
  *
  * An existing database older than any gate in {@link RESET_VERSIONS} is
  * reset rather than upgraded: every store is deleted before the current stores
- * are created and the action-position counter is opened at zero. Each entry
- * carries why its shape cannot be read out of the previous one. Only a
- * genuinely fresh database (`oldVersion === 0`) skips the reset.
+ * are created and the action-position and applied-position counters are opened
+ * at zero. Each entry carries why its shape cannot be read out of the previous
+ * one. Only a genuinely fresh database (`oldVersion === 0`) skips the reset.
  */
 export const createEbbStores = (
   database: IDBPDatabase<EbbDBSchema>,
@@ -364,10 +377,6 @@ export const createEbbStores = (
   if (!database.objectStoreNames.contains("relationships")) {
     database.createObjectStore("relationships", { keyPath: "key" });
   }
-  if (!database.objectStoreNames.contains("dirty")) {
-    const store = database.createObjectStore("dirty", { keyPath: "entityId" });
-    if (!store.indexNames.contains("model")) store.createIndex("model", "model");
-  }
   if (!database.objectStoreNames.contains("cursors")) {
     database.createObjectStore("cursors", { keyPath: "groupId" });
   }
@@ -388,9 +397,10 @@ export const createEbbStores = (
   }
 
   if (reset) {
-    // The reset left a fresh database: open the append cursor at zero so the
-    // counter row exists before the first append.
+    // The reset left a fresh database: open both counters at zero so the rows
+    // exist before the first append or row write.
     void transaction.objectStore("sequence").put({ id: ACTION_POSITION_SEQUENCE_ID, value: 0 });
+    void transaction.objectStore("sequence").put({ id: APPLIED_POSITION_SEQUENCE_ID, value: 0 });
   } else if (oldVersion < 8) {
     backfillActionPositions(transaction);
   }
@@ -416,6 +426,7 @@ const backfillActionPositions = (
     const cursor = request.result;
     if (cursor === null) {
       void sequence.put({ id: ACTION_POSITION_SEQUENCE_ID, value: count });
+      void sequence.put({ id: APPLIED_POSITION_SEQUENCE_ID, value: 0 });
       return;
     }
     count += 1;

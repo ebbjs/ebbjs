@@ -1,5 +1,4 @@
 import type { ActionLog } from "./action-log";
-import type { DirtyTracker } from "./dirty-tracker";
 import type { EntityStore } from "./entity-store";
 import type { CursorStore } from "./cursor-store";
 import type { OutboxStore } from "./outbox-store";
@@ -13,8 +12,7 @@ import type { ReplicaStore } from "./replica-store";
  *
  * ## Composition
  * - `actions` — ActionLog for storing and querying actions
- * - `entities` — EntityStore for materialized entity cache
- * - `dirtyTracker` — DirtyTracker for tracking entities needing materialization
+ * - `entities` — EntityStore for the durable per-component row store
  * - `cursors` — CursorStore for per-group GSN tracking
  * - `outbox` — OutboxStore for durable pending local Actions; a detected
  *   conflict is a status + payload on its outbox row, not a sibling store
@@ -22,15 +20,13 @@ import type { ReplicaStore } from "./replica-store";
  *   and a fast path only
  *
  * ## Cross-cutting Methods
- * - `isDirty(entityId)` — delegates to dirtyTracker
- * - `reset()` — clears the action log, dirty flags, entity cache, the
- *   persisted replica, and every group cursor; outbox entries are durable
- *   user data and survive a reset
+ * - `reset()` — clears the action log, the entity store (including its applied
+ *   position), the persisted replica, and every group cursor; outbox entries
+ *   are durable user data and survive a reset
  */
 export interface StorageAdapter {
   readonly actions: ActionLog;
   readonly entities: EntityStore;
-  readonly dirtyTracker: DirtyTracker;
   readonly cursors: CursorStore;
   readonly outbox: OutboxStore;
   /**
@@ -38,6 +34,5 @@ export interface StorageAdapter {
    * reads as `null`, so correctness never depends on it existing.
    */
   readonly replica: ReplicaStore;
-  isDirty(entityId: string): Promise<boolean>;
   reset(): Promise<void>;
 }

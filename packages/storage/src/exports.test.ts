@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
  *   @ebbjs/storage/indexeddb  — createIndexedDBAdapter, IndexedDBAdapterOptions
  *   @ebbjs/storage/replica    — createReplica, createResidency, contentChanged,
  *                                MissingComponentError
- *   @ebbjs/storage/types      — ActionLog, DirtyTracker, EntityStore, CursorStore, StorageAdapter, OutboxStore
+ *   @ebbjs/storage/types      — ActionLog, EntityStore, CursorStore, OutboxStore, StorageAdapter
  */
 
 describe("@ebbjs/storage subpaths", () => {
@@ -50,7 +50,7 @@ describe("@ebbjs/storage subpaths", () => {
     ]);
   }, 20_000);
 
-  it("@ebbjs/storage/types re-exports the five public types as type-only", async () => {
+  it("@ebbjs/storage/types re-exports the public types as type-only", async () => {
     // Type-only exports have no runtime presence; the module surface is empty.
     const mod = await import("./types/index");
     expect(Object.keys(mod)).toEqual([]);
