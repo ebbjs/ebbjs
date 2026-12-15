@@ -36,7 +36,7 @@ const issue = issues?.find((row) => row.id === issueId);
 const assignee = issue?.assignee;
 ```
 
-The chain is immutable, so a helper can return a partially-built query and the caller keeps narrowing it. `where` takes a field, a registered relationship `as`, or the reserved `groups` key; `or` starts a new AND-group (`.where(a).where(b).or(c)` is `(a AND b) OR c`). `select(...)` names the fields to project; the same declaration decides the components the read leases and re-runs on.
+The chain is immutable, so a helper can return a partially-built query and the caller keeps narrowing it. `where` takes a field, a registered relationship `as`, or the reserved `groups` key; `or` starts a new AND-group (`.where(a).where(b).or(c)` is `(a AND b) OR c`). `select(...)` names the fields to project; the same declaration decides the components the read holds and re-runs on.
 
 ## Single rows
 
@@ -51,8 +51,8 @@ const off = issue.subscribe((event) => {
 });
 ```
 
-The selection narrows both the projection and the components the read leases.
-`subscribe` keeps those components leased until `off()`, and reports `snapshot`
+The selection narrows both the projection and the components the read holds.
+`subscribe` keeps those components held until `off()`, and reports `snapshot`
 or `unloaded` events. A collection query plus `find` is still the way to read a
 row out of a filtered, ordered list.
 
@@ -71,7 +71,7 @@ Every query row also carries `groupIds`, its live group ids, read from the same 
 
 ## `get(id, { select })` is the single-row read
 
-`get(id, { select })` is public: it is the single-row read beside `query()`, and the selection is what it projects and leases. The async row accessors it attaches and the collection `subscribe(filter, cb)` remain `@internal`; applications should not build on those. Projected query rows carry the entity `id` as an addressing key, so the id an action needs (`client.actions.<name>({ id, ... })`) comes from the row itself.
+`get(id, { select })` is public: it is the single-row read beside `query()`, and the selection is what it projects and holds. The async row accessors it attaches and the collection `subscribe(filter, cb)` remain `@internal`; applications should not build on those. Projected query rows carry the entity `id` as an addressing key, so the id an action needs (`client.actions.<name>({ id, ... })`) comes from the row itself.
 
 `.toRaw()` remains the untyped escape hatch on a chain when you need the wire envelope rather than the projected row.
 

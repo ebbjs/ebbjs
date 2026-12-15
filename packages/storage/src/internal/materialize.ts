@@ -135,7 +135,7 @@ const createPlaceholderRow = (
 };
 
 /**
- * Fold the row create: the row's existence, model, and creation time.
+ * Apply the row create: the row's existence, model, and creation time.
  *
  * A create for a row this replica already materialized is a no-op — a replayed
  * create does not restate the row, and it never resurrects a tombstone — while
@@ -179,7 +179,7 @@ const applyCreate = (
 /**
  * Applies a single component Update to a row during materialization.
  *
- * - `create`: fold the row fact — the row's existence, model, and creation
+ * - `create`: apply the row fact — the row's existence, model, and creation
  *   time. A duplicate create, live or tombstoned, changes nothing.
  * - `merge` / `replace`: apply the component's value at its field under the
  *   leaf-level LWW compare. With no row yet, the write materializes a
@@ -252,38 +252,38 @@ export const applyUpdate = (
 };
 
 /**
- * Fold one Action's Updates for `entityId` into a row: every Update addressed
+ * Apply one Action's Updates for `entityId` into a row: every Update addressed
  * to that subject, in `updates` order, under the Action's `gsn` and `hlc`.
  * An Update for another subject belongs to a different row and is skipped.
  *
  * This is the replay step every EntityStore adapter runs for the row it is
  * materializing.
  */
-export const foldEntityAction = (
+export const applyEntityAction = (
   entity: Entity | null,
   entityId: string,
   action: Action,
 ): Entity | null => {
-  let folded = entity;
+  let applied = entity;
 
   for (const update of action.updates) {
     if (update.subject_id !== entityId) continue;
-    folded = applyUpdate(folded, update, action.gsn, action.hlc);
+    applied = applyUpdate(applied, update, action.gsn, action.hlc);
   }
 
-  return folded;
+  return applied;
 };
 
 /**
- * Fold a whole Action sequence for one subject, in the order given. Both
+ * Apply a whole Action sequence for one subject, in the order given. Both
  * entity stores replay a `getForEntity` read through this.
  */
-export const foldEntityActions = (actions: readonly Action[], entityId: string): Entity | null => {
-  let folded: Entity | null = null;
+export const applyEntityActions = (actions: readonly Action[], entityId: string): Entity | null => {
+  let applied: Entity | null = null;
 
   for (const action of actions) {
-    folded = foldEntityAction(folded, entityId, action);
+    applied = applyEntityAction(applied, entityId, action);
   }
 
-  return folded;
+  return applied;
 };

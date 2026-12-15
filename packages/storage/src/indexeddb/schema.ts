@@ -257,7 +257,7 @@ export interface EbbDBSchema extends DBSchema {
     key: string;
     /**
      * One resume record per group: its cursor, any in-flight seed marker,
-     * and how far a completed seed's base folded.
+     * and how far a completed seed's base applied.
      */
     value: { groupId: string; cursor?: number; seed?: SeedMarker; through?: number };
   };

@@ -11,7 +11,7 @@
  * does.
  *
  * Detection (#390) uses this to find overlapping positions; resolution
- * (#392) reads the persisted slots back. The module is pure: it folds
+ * (#392) reads the persisted slots back. The module is pure: it reduces
  * Actions and reports sides.
  */
 
@@ -67,7 +67,7 @@ interface PendingWrite {
 const isDeleteUpdate = (update: Update): update is Extract<Update, { method: "delete" }> =>
   update.method === "delete";
 
-/** Fold one component Update into a per-subject component map. */
+/** Reduce one component Update into a per-subject component map. */
 const mergeUpdateComponents = (components: Map<string, FieldValue>, update: Update): void => {
   if (!isComponentUpdate(update)) return;
   if (update.method === "drop") {
@@ -81,8 +81,8 @@ const mergeUpdateComponents = (components: Map<string, FieldValue>, update: Upda
   );
 };
 
-/** Fold one Action's Updates into an existing per-subject accumulator. */
-const foldAction = (subjects: Map<string, InboundSubject>, action: Action): void => {
+/** Reduce one Action's Updates into an existing per-subject accumulator. */
+const reduceAction = (subjects: Map<string, InboundSubject>, action: Action): void => {
   for (const update of action.updates) {
     const current = subjects.get(update.subject_id) ?? {
       model: updateModel(update) ?? "",
@@ -112,19 +112,19 @@ const foldAction = (subjects: Map<string, InboundSubject>, action: Action): void
  */
 export const inboundSubjects = (action: Action): Map<string, InboundSubject> => {
   const subjects = new Map<string, InboundSubject>();
-  foldAction(subjects, action);
+  reduceAction(subjects, action);
   return subjects;
 };
 
 /**
  * Collapse a whole missed window into one effective state per subject,
- * folded in the order the Actions are supplied (catch-up pages arrive in
+ * reduced in the order the Actions are supplied (catch-up pages arrive in
  * GSN order). This is the value the server holds once the window lands,
  * and so the `remote` side of every slot.
  */
-export const foldInboundWindow = (actions: readonly Action[]): Map<string, InboundSubject> => {
+export const reduceInboundWindow = (actions: readonly Action[]): Map<string, InboundSubject> => {
   const subjects = new Map<string, InboundSubject>();
-  for (const action of actions) foldAction(subjects, action);
+  for (const action of actions) reduceAction(subjects, action);
   return subjects;
 };
 
@@ -197,7 +197,7 @@ export const slotKey = (slot: Pick<ConflictSlot, "subjectId" | "component" | "pa
 
 /**
  * A contested slot with its local side and the `remote` value the server
- * holds after the missed window. A path the fold never wrote (or an inbound
+ * holds after the missed window. A path the reduction never wrote (or an inbound
  * `delete` reverted) has a `{ value: undefined }` remote.
  */
 export const conflictSlot = (args: {

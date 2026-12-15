@@ -2,7 +2,7 @@
  * Component selection on reads (#940).
  *
  * One declaration — `.select({ title: true })` on a query,
- * `get(id, { select })` on a row — is the projection, the lease set, and the
+ * `get(id, { select })` on a row — is the projection, the hold set, and the
  * invalidation key. System components (`ebb/link`, the `groups` join) are
  * planner-supplied: derived from predicates, order, and joins, never
  * selectable. `groupIds` rides on every query row but is a projection of the
@@ -103,7 +103,7 @@ const schema = defineSchema({
 /** One monotonic gsn for every applied action, so the journal never rewinds. */
 let gsn = 0;
 
-/** Run a draft callback and fold every Action it wrote into the replica. */
+/** Run a draft callback and apply every Action it wrote to the replica. */
 const seed = async (
   client: MountedClient<typeof schema>,
   written: Action[],
@@ -221,7 +221,7 @@ describe("selection: the projection", () => {
     expect(rows[0]).toMatchObject({ id, title: "One", groupIds: ["g_1"] });
     expect(Object.keys(rows[0]).sort()).toEqual(["groupIds", "id", "title"]);
     // The body was not projected, and the read took no claim on it: a
-    // selection is the projection and the lease set, nothing wider.
+    // selection is the projection and the hold set, nothing wider.
     expect(rows[0]).not.toHaveProperty("body");
     expect(client.replicaStats.residency.byComponent["note/body"]).toBeUndefined();
   });
@@ -364,7 +364,7 @@ describe("selection: system reads are planner-supplied", () => {
     expect(structuralReads(dnf).covered).toEqual([]);
   });
 
-  it("keeps predicate and ordering components in the lease set without projecting them", async () => {
+  it("keeps predicate and ordering components in the hold set without projecting them", async () => {
     const { client } = harness(schema);
     const query = client.note
       .query()
@@ -426,7 +426,7 @@ describe("selection: invalidation", () => {
     await waitFor(() => store.getSnapshot().status === "current");
     await flushTasks();
     const settled = notifications;
-    // The selected component is leased by the live result.
+    // The selected component is held by the live result.
     expect(client.replicaStats.residency.byComponent["note/body"]).toMatchObject({ held: 1 });
 
     await updateNote(client, written, id, { title: "Renamed" });
@@ -508,8 +508,8 @@ describe("selection: two-phase read", () => {
   });
 });
 
-describe("selection: joins lease their targets", () => {
-  it("leases a joined target on a one-shot read and releases it after projection", async () => {
+describe("selection: joins hold their targets", () => {
+  it("holds a joined target on a one-shot read and releases it after projection", async () => {
     const { client, written } = harness(schema, { residencyTtlMs: 0 });
     const { pageId, contentId } = await createLinkedPage(client, written, {
       title: "One",
@@ -526,7 +526,7 @@ describe("selection: joins lease their targets", () => {
     expect(client.replica.isComponentResident(contentId, "page_content/text")).toBe(true);
   });
 
-  it("leases a joined target for the life of a retained read", async () => {
+  it("holds a joined target for the life of a retained read", async () => {
     const { client, written } = harness(schema, { residencyTtlMs: 20 });
     const { contentId } = await createLinkedPage(client, written, {
       title: "One",
@@ -647,7 +647,7 @@ describe("selection: row events", () => {
     ).toEqual(["note/status", "note/title"]);
 
     // The claim set healed to what the replica still holds, so the release is
-    // not re-derived from a selection the entry no longer leases.
+    // not re-derived from a selection the entry no longer holds.
     await updateNote(client, written, id, { updated_at: 1 });
     await flushTasks();
     expect(unloaded()).toHaveLength(2);
@@ -659,7 +659,7 @@ describe("selection: row events", () => {
     detach();
   });
 
-  it("never reports a component the read never leased", async () => {
+  it("never reports a component the read never held", async () => {
     const { client, written } = harness(schema);
     const id = await createNote(client, written, {
       title: "One",
@@ -776,7 +776,7 @@ describe("selection: row sharing", () => {
     third();
   });
 
-  it("leases every reader's own selection of one row", async () => {
+  it("holds every reader's own selection of one row", async () => {
     const { client, written } = harness(schema, { residencyTtlMs: 10 });
     const id = await createNote(client, written, {
       title: "One",

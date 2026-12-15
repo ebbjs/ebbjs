@@ -27,7 +27,7 @@ Nothing in a read consults a membership value, yet the read set says otherwise:
   the same read also observes the `ebb` row set;
 - `patchShapeOf` lists membership among the result's keys, so a membership write
   can never be patched;
-- the entry adds nothing to the result's claims: a user-model row does not carry
+- the entry adds nothing to the result's holds: a user-model row does not carry
   that component, so the read set buys only a wider match — for dispatch and for
   `isRelevant`.
 
@@ -45,7 +45,7 @@ That is the one systematic exception to #933's rule that an unselected write doe
 not invalidate a result, and it is wider than membership: any platform row
 arriving does. No narrower key can replace it while the component dependency
 stays — the component fires first and broadest. #962 can narrow the read only if
-the read set stops claiming a value it never reads.
+the read set stops holding a value it never reads.
 
 Vocabulary: _membership_ here is always the `ebb/membership` row — sync scope —
 never a grant. The server keeps the two apart on purpose (`MembershipCache`: "a
@@ -132,8 +132,8 @@ the read path already uses the word correctly.
 - The resolver reads the changed row once per change, not once per key, and it
   memoizes for the batch; a result that declares many keys costs one read, not
   one per key.
-- Removing the component from the read sets removes a claim that leased nothing.
-  Claims, residency, and `groupIds` semantics are unchanged.
+- Removing the component from the read sets removes a hold that kept nothing
+  resident. Holds, residency, and `groupIds` semantics are unchanged.
 - The benchmark must report the touched count for an unrelated membership write
   and for a refile, the same way #961 reports the relation batch. No measurement
   exists today; #962's acceptance covers it.

@@ -25,7 +25,7 @@ import {
   planComponentWrite,
   type StoredRowState,
 } from "../internal/component-store";
-import { foldEntityActions } from "../internal/materialize";
+import { applyEntityActions } from "../internal/materialize";
 import {
   applyIndexDelta,
   forwardIndexDelta,
@@ -284,7 +284,7 @@ export const createMemoryEntityStore = (
     const actions = await actionLog.getForEntity(entityId);
     if (actions.length === 0) return;
 
-    const entity = foldEntityActions(actions, entityId);
+    const entity = applyEntityActions(actions, entityId);
     if (entity === null) return;
 
     applySet(entity);

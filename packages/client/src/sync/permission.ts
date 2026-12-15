@@ -27,7 +27,7 @@
  * covered. A platform row names its component, `ebb/<kind>`; its
  * membership and link writes keep their own semantic subjects.
  * Checks are per row, not per Update: one Action's Updates for one
- * subject fold into one mutation, a `create` or an `update`.
+ * subject become one mutation, a `create` or an `update`.
  *
  * There is no deny: narrowing a member who holds `note.*` means
  * rewriting that grant to enumerate what they keep.
@@ -54,7 +54,7 @@ import {
   type EbbComponentKind,
   type Entity,
 } from "@ebbjs/core";
-import { foldSubjects, type SubjectWrites } from "@ebbjs/write";
+import { buildSubjectWrites, type SubjectWrites } from "@ebbjs/write";
 import type { StorageAdapter } from "@ebbjs/storage/types";
 
 import { readEntityMemberships, readMembership, type LiveMembership } from "./entity-group";
@@ -284,7 +284,7 @@ type RuleDecision =
 
 /**
  * The lookups the rule table needs to resolve one subject. Both the
- * write path (over a wire Action's folded row) and the query path (over a
+ * write path (over a wire Action's applied row) and the query path (over a
  * materialized row) supply these.
  */
 interface RuleInputs {
@@ -778,7 +778,7 @@ const collectActionViolations = async (
   action: Action,
   ctx: PermissionContext,
 ): Promise<ActionViolations> => {
-  const subjects = foldSubjects(action.updates);
+  const subjects = buildSubjectWrites(action.updates);
   const cached = new Map(ctx.actorGroups.map((g) => [g.id, g.permissions]));
   await mergeLocalMemberships(cached, ctx);
 
@@ -879,7 +879,7 @@ const collectActionViolations = async (
     // resolves it from its own index, and this pass has nothing to say.
     if (model === undefined) return null;
     // A delete names the row, so its subject is the row's model whatever
-    // components ride in the same Action — the server folds it the same way.
+    // components ride in the same Action — the server applies the Action the same way.
     const kind = writes.deleted ? platformKindOf(row) : (writtenKind ?? platformKindOf(row));
     // The verb follows the Action, not the store: a create is the Action that
     // carries the row's create, everything else is an update (#817). Asking

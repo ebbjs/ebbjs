@@ -111,7 +111,7 @@ Grammar:
   is rejected.
 - `select({ field: true, ... })` — projects only the fields named. The same
   declaration is the read's hold set and its invalidation key: a selected
-  field is returned, claimed, and watched, and a write to an unselected
+  field is returned, held, and watched, and a write to an unselected
   component leaves the result alone. `.select({})` returns only the structural keys
   (`id`, and `groupIds` on a query row). System components are never
   selectable: `groupIds`, a predicate's or join's edge/membership reads, and a
@@ -150,7 +150,7 @@ const issues: readonly IssueRow[] = await client.issue.query().with({ assignee: 
 ### Residency
 
 Nothing declares what stays in memory. A row the replica holds carries a value
-for every component it knows: a synced Action folds its components, and a
+for every component it knows: a synced Action applies its components, and a
 `load` adopts the record whole. A row the replica does not hold — a group
 outside the client's subscribed scope, a view the record did not carry — is the
 entity store's to serve, and a read installs it:

@@ -24,14 +24,14 @@ builds against. The decision itself is recorded in
   is five reads (`scan`, `get`, `relationships`, `memberships`, `components`), and the results view,
   the subscription registry and the dispatcher use only `Replica`'s read half
   (`revision`, `changeFloor`, `changesSince`, `subscribe`, `get`, `iterate`,
-  `isComponentResident`, `residentComponents`, `acquire`, `relationships`, `memberships`,
+  `isComponentResident`, `residentComponents`, `hold`, `relationships`, `memberships`,
   `components`, `componentVersion`, `membershipLinks`). The two that do not fit are writer-side or
   already condemned: `stats()` belongs to scope eviction and the writer, and `fullyResident` is what
   #981 deletes. One new step beside `ingest` — `mirror(entries, changes)` — is the whole seam.
 - **[decision] One unit crosses the boundary:** the row index entry — #971's `RowEntry`, which is
   also the element of #977's row-list snapshot. A batch carries the writer's own `ReplicaChange`s
-  plus the entries of the rows whose index moved. The reader classifies nothing and folds nothing;
-  it runs the writer's own `index.set` over the entry.
+  plus the entries of the rows whose index moved. The reader classifies nothing and applies no
+  Actions; it runs the writer's own `index.set` over the entry.
 - **[decision] Values the index does not hold come from the durable store** (#980), read-only for a
   reader. Nothing about a value crosses the boundary.
 - **The price is one row index per tab.** **[measured]** 3.8 MB of JSON and 13.6 MB of V8 heap at
@@ -46,7 +46,7 @@ builds against. The decision itself is recorded in
 
 | what                             | owner                                          | how a reader gets it                    |
 | -------------------------------- | ---------------------------------------------- | --------------------------------------- |
-| stream, fold, materialization    | writer                                         | —                                       |
+| stream, materialization          | writer                                         | —                                       |
 | row index                        | each instance, mirrored                        | baseline, then batches                  |
 | change journal                   | each instance (its own retained window)        | the writer's `ReplicaChange`s, verbatim |
 | a value the index does not hold  | the durable store (#980)                       | a component read, `readComponent` today |
@@ -108,7 +108,7 @@ shrinks the part B adds; #992's budget is what bounds values once this lands.
 
 ### One replica, two index sources
 
-The same module, with the fold replaced by a mirror:
+The same module, with materialization replaced by a mirror:
 
 ```
 writer: ingest(action, delta, position)  →  materialize  →  entryOf(row) → index.set → journal
@@ -120,7 +120,7 @@ and `index.set(entry)` diffs it against the previous entry and moves the derived
 edge and membership maps. The writer already has that shape as `reconcileIndex`/`publish` in
 `packages/storage/src/replica/replica.ts`; #971 extracts it. Both sides run the same `set`, which is
 what makes a reader's index the writer's index by construction rather than by agreement. A mirror replica is the same
-structure with the index fed by entries instead of the fold, plus #973's carried set separate from
+structure with the index fed by entries instead of applying Actions, plus #973's carried set separate from
 values and #972's residency rule for the copies it holds.
 
 A reader still applies **its own** unconfirmed Updates optimistically (`optimistic`/`discard`,
@@ -259,7 +259,7 @@ interface ReplicaRead {
   subscribe(listener: () => void): () => void;
 }
 
-/** Writer only: the fold, the overlay, persistence. */
+/** Writer only: materialization, the overlay, persistence. */
 interface ReplicaOwner extends ReplicaRead {
   ingest(action: Action, delta: readonly Update[], position: number): Revision;
   optimistic(action: Action): Revision;
@@ -290,7 +290,7 @@ keeps mobile and one-tab web on exactly today's path.
 
 1. **Durable before announced.** A revision is published only after the values it names are durable,
    so a reader at that revision can serve them and a writer can die at any point.
-2. **The feed carries the index, not the fold.** Entries plus the writer's own changes, never
+2. **The feed carries the index, not the materialized log.** Entries plus the writer's own changes, never
    Actions. A reader classifies nothing and materializes nothing; its only derivation is the
    `index.set` both sides run.
 3. **Revisions are the writer's.** A change keeps the revision it was journalled at; a batch reports
@@ -302,8 +302,8 @@ keeps mobile and one-tab web on exactly today's path.
    re-runs.
 7. **The entry is the set of values a query may read.** A component outside it is projection-only,
    and its absence fails loudly (#974).
-8. **Residency and claims are per instance.** A claim never crosses the boundary, so a reader's
-   leases cannot keep or drop the writer's values.
+8. **Residency and holds are per instance.** A hold never crosses the boundary, so a reader's
+   holds cannot keep or drop the writer's values.
 9. **The overlay is instance-local.** A peer sees a write when it is confirmed, never before.
 10. **One writer writes the store** (ADR 0003). A reader reads it and writes nothing but its own
     outbox partition.
@@ -327,8 +327,8 @@ connection, and the replica's revision is not a promise about the writer's.
 ## What #986 builds, and what a reader does not do
 
 Builds: the split above, `createMirrorReplica`, the single-instance `IndexFeed`, the web transport
-(#985's coordination is the same seam), and the reader's client wiring — no stream, no fold, no
-`loadReplica`, no `persistReplica`, no scope eviction, no backfill, no seed, no group listing. Those
+(#985's coordination is the same seam), and the reader's client wiring — no stream, no
+materialization, no `loadReplica`, no `persistReplica`, no scope eviction, no backfill, no seed, no group listing. Those
 stay writer-only, and the writer's effects reach a reader as entries and changes like any other.
 
 Two durable-store reads stay available to a reader because they read only the store: `history()` and
@@ -346,7 +346,7 @@ Two durable-store reads stay available to a reader because they read only the st
   decides the surface; the writer is the only correct source.
 - **Holding a value across its own confirmation.** When a reader's unconfirmed write to a keyed
   component is confirmed, the entry stops carrying the value and the overlay stops supplying it, so
-  the value would leave until the next claim. Leasing it for one grace period on confirmation keeps
+  the value would leave until the next hold. Holding it for one grace period on confirmation keeps
   a visible row from flashing empty. #986 detail.
 - **Cross-partition drain order.** The writer drains every instance's outbox partition; a stable
   order (instance, then entry sequence) makes two tabs' concurrent writes reproducible in tests and

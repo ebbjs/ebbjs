@@ -30,19 +30,20 @@ costs (ADR 0002). Paying it per tab is the price of independence.
 
 ## Decision
 
-1. The writer owns the stream, the fold, the row index, the change journal, the
-   outbox flush, and the durable writes. Nothing else writes the store.
+1. The writer owns the stream, materialization, the row index, the change
+   journal, the outbox flush, and the durable writes. Nothing else writes the
+   store.
 2. Every other instance reads through **replica access**: a mirrored row index
    and the writer's change batches. It runs no stream and applies no Actions.
 3. One unit crosses the boundary: the **index entry** — #971's `RowEntry`, which
    is also the element of #977's row-list snapshot. A batch carries the writer's
    own row changes plus the entries of the rows whose index moved, so a reader
-   classifies nothing and folds nothing: it runs the writer's own index
+   classifies nothing and applies nothing: it runs the writer's own index
    derivation over the entry. The writer's revision numbers are kept, so a
    subscription revision means the same thing on both sides.
 4. A reader's index is the writer's index: same entry shape, same derived
    indices, one derivation function. Residency is per instance — each keeps its
-   own copies of the values its own readers claim — and no claim crosses the
+   own copies of the values its own readers hold — and no hold crosses the
    boundary.
 5. Values the index does not hold — map-shaped components, and large single
    values a schema has declared removable (#975) — are read from the durable
@@ -85,7 +86,7 @@ costs (ADR 0002). Paying it per tab is the price of independence.
 
 - **Call the writer for reads.** Rejected: reads on another tab's scheduler, one
   thread for every tab's queries, and a round trip per re-run.
-- **Every instance folds the shared log.** Rejected in ADR 0003: it multiplies
+- **Every instance applies the shared log.** Rejected in ADR 0003: it multiplies
   the work and the stream.
 - **Share only the durable store.** Rejected in ADR 0003, and ADR 0002 rejected
   a storage-backed query path on cost.

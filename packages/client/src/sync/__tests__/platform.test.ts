@@ -145,7 +145,7 @@ describe("platform: the dev gate", () => {
 
   /**
    * A host can also have a `process` that is not whole: some bundlers and test
-   * harnesses define a bare `process = {}`. The gate decides whether the lease
+   * harnesses define a bare `process = {}`. The gate decides whether the hold
    * watchdog is armed at all, so a diagnostics flag that throws would crash the
    * client at construction. No `env` reads as no flag, and no flag reads as
    * development.
@@ -344,7 +344,7 @@ describe("platform: what the core may read", () => {
 
   /**
    * The other half of the same answer: a host clock still has an explicit
-   * default (`opts.now ?? Date.now`, as in the lease table), but no core module
+   * default (`opts.now ?? Date.now`, as in the hold table), but no core module
    * reaches for a host timer, because a timer's handle type and its `unref` are
    * exactly what a non-Node host does not share.
    */

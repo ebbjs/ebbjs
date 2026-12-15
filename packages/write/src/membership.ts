@@ -45,7 +45,7 @@ const platformValue = (
   kind: EbbComponentKind,
 ): Readonly<Record<string, unknown>> | null => componentValue(components.get(ebbComponent(kind)));
 
-/** One subject's writes in a batch, folded to the components it carries. */
+/** One subject's writes in a batch, gathered from that subject's Updates. */
 export interface SubjectWrites {
   /**
    * The platform kind the batch's components name, or `null` for a row whose
@@ -72,10 +72,10 @@ export interface SubjectWrites {
 }
 
 /**
- * Fold a batch's Updates into one entry per subject, in first-seen order. Shared
- * by the membership checker and the client's permission pass.
+ * Build one entry per subject from a batch's Updates, in first-seen order.
+ * Shared by the membership checker and the client's permission pass.
  */
-export const foldSubjects = (updates: readonly Update[]): Map<string, SubjectWrites> => {
+export const buildSubjectWrites = (updates: readonly Update[]): Map<string, SubjectWrites> => {
   const subjects = new Map<string, SubjectWrites>();
   for (const update of updates) {
     const entry: SubjectWrites = subjects.get(update.subject_id) ?? {
@@ -87,7 +87,7 @@ export const foldSubjects = (updates: readonly Update[]): Map<string, SubjectWri
     };
     if (isRowCreate(update)) {
       // The create names the row's model whatever order the components arrive
-      // in, so it is the one place the fold can learn identity from a row fact.
+      // in, so it is the one place the build can learn identity from a row fact.
       entry.created = true;
       entry.model = update.model;
     } else if (update.method === "delete") {
@@ -170,7 +170,7 @@ export const membershipScope = (
   view: MembershipView,
 ): readonly string[] =>
   sortedUnique(
-    [...foldSubjects(updates)].flatMap(([subjectId, writes]) =>
+    [...buildSubjectWrites(updates)].flatMap(([subjectId, writes]) =>
       resolveSubjectGroups(subjectId, writes, view),
     ),
   );

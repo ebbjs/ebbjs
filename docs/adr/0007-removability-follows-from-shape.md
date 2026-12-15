@@ -18,7 +18,7 @@ line up:
 
 - **A declaration.** "Large single values may leave only when declared" assumed a
   per-component residency declaration on the schema. #933/#943 removed it:
-  residency is decided by leases, and durability never changes. ADR 0002's own
+  residency is decided by holds, and durability never changes. ADR 0002's own
   Consequences say residency is "never declared", so the declaration clause
   contradicted the model it was introducing.
 - **A shape test, unnamed.** The code that shipped (#971) reduces the rule to one
@@ -47,8 +47,8 @@ declares the component — not by a flag on it.
 1. **Two questions, kept apart.** _Removability_ is a property of a component:
    whether its value may leave memory at all. _Residency_ is the state of one
    value: whether it is in memory right now. Removability is computed from the
-   name and shape and never changes; residency is the lease table's answer and
-   changes on every claim and release (#972 owns its lifetimes).
+   name and shape and never changes; residency is the hold state's answer and
+   changes on every hold and release (#972 owns its lifetimes).
 
 2. **A value may leave memory when no filter or sort can read it, except a system
    component.**
@@ -75,9 +75,9 @@ declares the component — not by a flag on it.
    is a log of entries, not one large value. The platform does not grow a flag to
    accommodate a body it already has a shape for.
 
-5. **No budget decides removability.** #992 may cap the values no claim holds. It
+5. **No budget decides removability.** #992 may cap the values no hold keeps. It
    may not make an atomic value removable, and it cannot shrink the row index,
-   because the values a mirror holds are the index (#989, #975), not claim-held
+   because the values a mirror holds are the index (#989, #975), not held
    copies.
 
 6. **Removability is what a mirror may omit.** A `RowEntry` names the components a
@@ -94,7 +94,7 @@ declares the component — not by a flag on it.
 
 - `isAlwaysResident`'s `ebb/` check stops being policy-in-code. It becomes the
   rule above, in one named function with a shape predicate, and #972 can test it
-  without timers or storage: a state machine over (component, shape, lease state)
+  without timers or storage: a state machine over (component, shape, hold state)
   whose transitions are pure.
 - #975 has a written rule and a test rather than a declaration to design. Its
   acceptance is "the rule is written down and tested", which this decision makes
@@ -118,8 +118,8 @@ declares the component — not by a flag on it.
 
 ## What this decision does not change
 
-- **Residency lifetimes.** Leases, the single grace period, and "taking or
-  releasing a claim never advances the revision" are unchanged; #972 moves the
+- **Residency lifetimes.** Holds, the single grace period, and "taking or
+  releasing a hold never advances the revision" are unchanged; #972 moves the
   mechanism into its own module without re-deciding it.
 - **What the row index holds.** Leaves and `ebb/*` values stay in `RowEntry.fields`
   (ADR 0002 decision 1). This decision names why, and gives the rule one owner.

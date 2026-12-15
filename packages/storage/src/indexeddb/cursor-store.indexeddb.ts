@@ -7,7 +7,7 @@ import type { EbbDBSchema } from "./schema";
  * IndexedDB-backed CursorStore.
  *
  * Each group is one row in the `cursors` store: its cursor, its in-flight
- * seed marker, and how far a completed seed folded. Storing `0` is
+ * seed marker, and how far a completed seed applied. Storing `0` is
  * intentionally allowed: get returns 0, not null, for any group whose cursor
  * has been set, even if the value is 0.
  *

@@ -10,7 +10,7 @@
  * double-invoked effects, an abandoned concurrent render, and a render that
  * throws all end on that same release.
  *
- * The numbers below come from the replica's own lease table and the registry's
+ * The numbers below come from the replica's own hold table and the registry's
  * own entry table, which makes "released" a count rather than a callback that
  * happened to be called.
  */
@@ -73,8 +73,8 @@ const storedRow = (id: string, model: string, fields: Record<string, string>): S
   };
 };
 
-/** Fold one Action's Updates into the client's replica. */
-const fold = (client: Client, updates: readonly Update[]): void => {
+/** Apply one Action's Updates into the client's replica. */
+const applyUpdates = (client: Client, updates: readonly Update[]): void => {
   seedPosition += 1;
   client.replica.ingest(
     { id: `a_seed_${seedPosition}`, actor_id: "seed", hlc: "1", gsn: seedPosition, updates: [] },
@@ -85,8 +85,8 @@ const fold = (client: Client, updates: readonly Update[]): void => {
 
 /**
  * A row the replica files under its model but holds little of: its `tag` is
- * folded so a predicate can match it, and the projected values are the entity
- * store's to serve. That is what a read installs, and what a lease then keeps.
+ * applied so a predicate can match it, and the projected values are the entity
+ * store's to serve. That is what a read installs, and what a hold then keeps.
  */
 const storeBacked = async (
   client: Client,
@@ -94,7 +94,7 @@ const storeBacked = async (
   fields: Record<string, string>,
 ): Promise<void> => {
   seedPosition += 1;
-  fold(client, [
+  applyUpdates(client, [
     {
       id: `u_seed_${seedPosition}`,
       subject_id: id,
@@ -106,7 +106,7 @@ const storeBacked = async (
   await client.storage.entities.set(storedRow(id, "note", fields));
 };
 
-/** A fully folded row: the replica's own data, so no lease decides it. */
+/** A fully applied row: the replica's own data, so no hold decides it. */
 const seed = async (
   client: Client,
   id: string,
@@ -115,7 +115,7 @@ const seed = async (
 ): Promise<void> => {
   seedPosition += 1;
   const row = storedRow(id, model, fields);
-  fold(
+  applyUpdates(
     client,
     Object.entries(row.data.fields).map(([field, data]) => ({
       id: `u_seed_${seedPosition}_${field}`,
@@ -175,20 +175,20 @@ function Exploding({ explode }: { explode: boolean }) {
 
 afterEach(cleanup);
 
-describe("useQuery lease lifecycle (#944)", () => {
+describe("useQuery hold lifecycle (#944)", () => {
   let client: Client;
 
   beforeEach(() => {
     client = makeClient({ schema, residencyTtlMs: 250 });
   });
 
-  it("leases the components a mounted result read and releases every one on unmount", async () => {
+  it("holds the components a mounted result read and releases every one on unmount", async () => {
     await storeBacked(client, "note_1", { title: "One", body: "body", tag: "a" });
     expect(residency(client)).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
 
     const { unmount } = renderWithClient(client, <NoteList />);
     // Every component the row carries, because an unselected row read reads the
-    // model whole: two the store served, one the log had already folded.
+    // model whole: two the store served, one the log had already applied.
     await settled(client, 3);
 
     expect(residency(client)).toMatchObject({
@@ -296,7 +296,7 @@ describe("useQuery lease lifecycle (#944)", () => {
     expect(screen.getByTestId("rows").textContent).toBe("Renamed");
   });
 
-  it("releases every lease when a render throws and the boundary unmounts the tree", async () => {
+  it("releases every hold when a render throws and the boundary unmounts the tree", async () => {
     await storeBacked(client, "note_1", { title: "One", body: "body", tag: "a" });
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -328,7 +328,7 @@ describe("useQuery lease lifecycle (#944)", () => {
     consoleError.mockRestore();
   });
 
-  it("takes no lease for a render that never commits", async () => {
+  it("takes no hold for a render that never commits", async () => {
     await storeBacked(client, "note_1", { title: "One", body: "body", tag: "a" });
     // A promise that never settles: React renders the fallback and throws the
     // unfinished tree away, so no effect ever subscribes.
@@ -353,7 +353,7 @@ describe("useQuery lease lifecycle (#944)", () => {
   });
 
   it("takes the same acquisitions and releases in StrictMode as in a plain mount", async () => {
-    /** Mount `NoteList` (`strict` or not), unmount, and count the lease traffic. */
+    /** Mount `NoteList` (`strict` or not), unmount, and count the hold traffic. */
     const run = async (strict: boolean) => {
       const fresh = makeClient({ schema, residencyTtlMs: 250 });
       await storeBacked(fresh, "note_1", { title: "One", body: "body", tag: "a" });

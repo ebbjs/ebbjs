@@ -415,7 +415,7 @@ describe("integration: the row-scoped create (#817)", () => {
       expect(wire!.data.fields).toEqual({});
       expect(hlcValue(wire!.created_hlc)).toBe(createdHlc);
 
-      // A fresh replica folds create → drop and returns the row, not `null`.
+      // A fresh replica applies create → drop and returns the row, not `null`.
       const fresh = createClient({ serverUrl: SERVER_URL, actorId: TAILER, schema });
       try {
         await fresh.catchUp(GROUP_ID);

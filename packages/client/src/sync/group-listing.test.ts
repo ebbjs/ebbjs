@@ -376,7 +376,7 @@ describe("bootstrapGroupListing", () => {
     expect(await storage.cursors.getRecord("g_1")).toEqual({ cursor: 40, through: 9 });
   });
 
-  it("keeps the marker and its folded bound when a page read fails mid-seed", async () => {
+  it("keeps the marker and its applied bound when a page read fails mid-seed", async () => {
     const storage = createMemoryAdapter();
     const { fetchImpl } = listingFetch(
       [
@@ -394,7 +394,7 @@ describe("bootstrapGroupListing", () => {
     await expect(mkListing(storage, fetchImpl).bootstrap("g_1")).rejects.toThrow(/boom/);
 
     // Page 1's rows are durable and the marker pins the same W for the redo.
-    // The folded bound is part of the marker: the page 1 rows it covers must
+    // The applied bound is part of the marker: the page 1 rows it covers must
     // stay guarded after the redo resumes at page 2.
     expect(await storage.cursors.getRecord("g_1")).toEqual({
       seed: { group_id: "g_1", w: 40, token: "1" },
@@ -405,7 +405,7 @@ describe("bootstrapGroupListing", () => {
     ]);
   });
 
-  it("keeps the folded bound of pages seeded before a crash", async () => {
+  it("keeps the applied bound of pages seeded before a crash", async () => {
     const storage = createMemoryAdapter();
     const pages = [
       {
@@ -803,7 +803,7 @@ describe("SyncClient group listing", () => {
     });
     const server = mkServer({
       listing: () => listingPage({ watermark: 40, entities: [seeded] }),
-      // The tail re-delivers an Action the seed already folded: folding it
+      // The tail re-delivers an Action the seed already applied: applying it
       // would rewrite the row with an older state.
       catchUp: (_groupId, offset) =>
         offset === 40
@@ -849,7 +849,7 @@ describe("SyncClient group listing", () => {
           ? listingPage({ watermark: 40, entities: [seeded] })
           : listingPage({ watermark: 0, entities: [] }),
       // g_1's catch-up re-delivers a stale `put` for the shared row that g_2's
-      // seed already folded. The delivering group has no seed bound.
+      // seed already applied. The delivering group has no seed bound.
       catchUp: (groupId, offset) =>
         groupId === "g_1" && offset === 10
           ? catchUpActions([
@@ -891,7 +891,7 @@ describe("SyncClient group listing", () => {
     await waitFor(async () => (await storage.cursors.get("g_2")) === 40);
 
     // The SSE path attributes an Action to the first subscribed group; the
-    // seed that folded the row belongs to the second.
+    // seed that applied the row belongs to the second.
     await callApplyAction(
       client,
       putAction({ id: "act_old", gsn: 60, entityId: "post_1", fields: { title: "Older" } }),

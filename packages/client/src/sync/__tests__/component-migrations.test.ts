@@ -70,7 +70,7 @@ const noteRow = (labelValue: FieldValue): Entity => ({
  * record's row list, and nothing in the log tail.
  *
  * The record is a row list (#977), so its entry — the carried components, their
- * versions and the always-resident fields — is built by folding the row through
+ * versions and the always-resident fields — is built by applying the row through
  * `ingest` rather than written in the old full-row shape. The store holds the
  * row whole, which is where a map-shaped component's value comes from: the
  * entry names `note/label` and carries no value, because ADR 0007 makes a

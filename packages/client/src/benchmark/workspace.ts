@@ -35,7 +35,7 @@ import type { ReplicaRecord } from "@ebbjs/storage/types";
 
 export type { RowEntry };
 
-/** The model whose rows only the store carries: a read installs them under a lease. */
+/** The model whose rows only the store carries: a read installs them under a hold. */
 export const BODY_TYPE = "page_content";
 
 /** The one group every page is filed into. */
@@ -256,7 +256,7 @@ const bodyRow = (index: number, content: FieldValue): Entity =>
  * component name and carries no body. This mirrors `row-index.ts`'s `entryOf`,
  * which the storage package publishes entries from but does not export;
  * `replica-read-model.test.ts` pins the two together by comparing this list
- * against a `toRecord()` of the same rows folded through `ingest`.
+ * against a `toRecord()` of the same rows applied through `ingest`.
  */
 const entryOf = (entity: Entity): RowEntry => {
   const components: string[] = [];

@@ -360,8 +360,8 @@ const schemaWithRels = defineSchema({
 });
 
 /**
- * Write `row` to the shim and fold it into the replica the query
- * reads. The fold runs first so the replica is current when the shim
+ * Write `row` to the shim and apply it to the replica the query
+ * reads. The apply runs first so the replica is current when the shim
  * read happens, matching `applyLocalAction`.
  */
 const seedQueryRow = async (

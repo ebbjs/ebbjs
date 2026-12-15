@@ -9,7 +9,7 @@ that moves with the fixture. Harness:
 **[measured]**, **[derived]**, **[from source]**.
 
 **Sources read.** #966; #965 (the "In memory" list and the rules); the shipped seams
-`packages/storage/src/replica/{replica,types,leases,size}.ts`,
+`packages/storage/src/replica/{replica,types,residency,size}.ts`,
 `packages/storage/src/internal/{reverse-index,component-index,materialize}.ts`,
 `packages/client/src/sync/{query-results,subscriptions}.ts`; the previous measurement note
 [`503-replica-read-model.md`](503-replica-read-model.md); `docs/research/534-claim-order-release.md`
@@ -67,7 +67,7 @@ second implementation. `rows + values` is each entry's envelope plus its fields;
 store-owned values the value cache tracks and keeps version stamps in the index account. The
 benchmark asserts the current split. The account is a separate method
 rather than a `stats()` field because it serializes every retained structure; it is diagnostic,
-not a read path. Residency bookkeeping — the lease table, store-owned values, reads in flight — is
+not a read path. Residency bookkeeping — the hold state, store-owned values, reads in flight — is
 not a category: it holds no row or value.
 
 Two categories live outside the replica, so the benchmark measures them on the same throwaway

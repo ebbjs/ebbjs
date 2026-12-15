@@ -21,8 +21,9 @@ replica could then rebuild every value from the Action log when a projection
 needed it. #980 measured the cost of that shape and rejected it:
 
 - a projection would replay the log for a value the writer has already applied;
-- a reader without the writer (§#970, ADR 0004) has no log fold of its own, so a
-  cold value would be a round trip to the writer rather than a store read;
+- a reader without the writer (§#970, ADR 0004) materializes nothing of its
+  own, so a cold value would be a round trip to the writer rather than a store
+  read;
 - the saved replica record (#977) is one instance's fast path. It is copied per
   instance and can be discarded; it is not the shared source of truth.
 
@@ -42,8 +43,8 @@ needed it. #980 measured the cost of that shape and rejected it:
 4. The Action log remains the source of truth for history; the per-component
    store is the materialized current state a reader may read directly. A writer
    writes a component before it publishes the revision that names it (#970).
-   The writer's per-component fold applies Updates in delivery order, matching
-   the fold that produces the revision; the legacy gsn-sorted replay in
+   The writer applies each component's Updates in delivery order, matching the
+   materialization that produces the revision; the legacy gsn-sorted replay in
    `EntityStore.get` is the dual read path #1038 deletes.
 5. A replica's row index and saved record are fast paths over the same data.
    Neither substitutes for the stored value, and neither is the shared store.

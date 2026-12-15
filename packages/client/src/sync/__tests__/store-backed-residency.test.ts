@@ -4,7 +4,7 @@
  * A row the replica holds carries a value for every component it knows, and a
  * row it does not hold is the entity store's to serve. A read claims what it
  * installs, so the value stays warm for one grace period and a remount inside
- * it reads nothing. Nothing is declared: a selection and a lease decide what a
+ * it reads nothing. Nothing is declared: a selection and a hold decide what a
  * read projects and what stays in memory.
  */
 
@@ -131,7 +131,7 @@ const textOf = (content: Record<string, TextCell>): string =>
     .join("");
 
 /**
- * Create a page with its document in one Action, optionally folding the echo
+ * Create a page with its document in one Action, optionally applying the echo
  * so the rows are durable.
  */
 const createPage = async (

@@ -4,7 +4,7 @@
  *
  * The callback receives a typed `EntityEvent<TFields>`: a `snapshot` on every
  * materialization of the row, or an `unloaded` when the replica releases the
- * row or one of the components the read leased. `get(id)` already
+ * row or one of the components the read held. `get(id)` already
  * materialized before the listener attaches, so `subscribe` never fires
  * immediately.
  */

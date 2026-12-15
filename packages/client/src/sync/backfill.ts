@@ -194,7 +194,7 @@ export interface BackfillOptions {
   readonly fetchEntity: (entityId: string) => Promise<EntityResponse | null>;
   /**
    * Called with the logged entry after a fetched base is appended, so the
-   * caller's live replica folds the synthetic `put` in place without a log
+   * caller's live replica applies the synthetic `put` in place without a log
    * replay. Optional — the store's own materialization still happens.
    */
   readonly onAppended?: (entry: LoggedAction) => void;

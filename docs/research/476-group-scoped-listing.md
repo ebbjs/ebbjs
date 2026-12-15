@@ -132,7 +132,7 @@ between two page reads — both are timing problems, not coverage problems.
 
 | #   | candidate                                                                                                 | means                                                          | durable across restart                                                             | covers deletes / membership rows                                 | GSN holes                              | cost                                                          | verdict                                                                                |
 | --- | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| A   | `MAX(last_gsn)` accumulated over the pages' rows, as they are read                                        | newest folded action seen                                      | yes                                                                                | per row yes; **timing** no — a commit between pages is invisible | unaffected                             | O(group)                                                      | **broken** (the natural implementation)                                                |
+| A   | `MAX(last_gsn)` accumulated over the pages' rows, as they are read                                        | newest applied action seen                                     | yes                                                                                | per row yes; **timing** no — a commit between pages is invisible | unaffected                             | O(group)                                                      | **broken** (the natural implementation)                                                |
 | A′  | `MAX(last_gsn)` over the group's rows at one instant, after a whole-group materialize pass, before page 1 | certified per-row position                                     | yes                                                                                | yes                                                              | unaffected                             | O(group) + full materialize barrier                           | correct, but a barrier B does not need, and a smaller W                                |
 | B   | `WatermarkTracker.committed_watermark()` read **once, before the first row**                              | resolution frontier: every GSN ≤ W is committed _or_ abandoned | no (reseeded from `RocksDB.get_max_gsn()` at boot, `watermark_tracker.ex:198-216`) | yes                                                              | absorbs them (a hole is not an Action) | O(1) `:atomics.get`                                           | **recommended**; correct given (i) rows are materialized as read, (ii) W is read first |
 | C   | `MAX(gsn)` in `cf_group_actions` for G                                                                    | newest Action _delivered_ to G                                 | yes                                                                                | yes                                                              | absorbs them                           | O(log n) via `seek_for_prev` (pattern: `rocks_db.ex:250-258`) | correct under B's discipline; needs a new RocksDB helper                               |
@@ -147,7 +147,7 @@ Deliberately abandoned ranges leave permanent **holes** in the Action log.
 **Why B works [derived].** GSNs are claimed before the commit attempt and never reused
 (`gsn_counter.ex:53-57`), and `mark_committed/3` advances the frontier over exactly the claimed range
 (`writer.ex:1341-1343`). If `W = frontier@T0`, every GSN `≤ W` is already resolved at T0: durable
-(so any row materialized at or after T0 folds it) or an abandoned hole (no Action to miss). A commit
+(so any row materialized at or after T0 applies it) or an abandoned hole (no Action to miss). A commit
 after T0 has `gsn > frontier@T0`, so it cannot be `≤ W` and the tail owns it. That also closes the
 provisional-mark window, which is why D is unnecessary.
 
@@ -175,11 +175,11 @@ timeout (`sqlite.ex:58-64`); the query statement is prepared and released per ca
 | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | consistent snapshot for the whole listing?        | **no**. One page = one statement = one SQLite snapshot; pages are separate statements with materialization writes between them                                                                                        |
 | can a page see a partially committed batch?       | **yes**. A batch is atomic in RocksDB but SQLite learns of it one entity at a time on read (`entity_store.ex:688-698`), so two rows of one batch can be at different GSNs in one page **[derived]**                   |
-| what breaks if W is taken after the pages?        | an Action landing between page 1 and the last page is folded into no page-1 row and skipped by the tail ⇒ **permanent gap**                                                                                           |
+| what breaks if W is taken after the pages?        | an Action landing between page 1 and the last page is applied to no page-1 row and skipped by the tail ⇒ **permanent gap**                                                                                            |
 | what breaks with OFFSET under concurrent inserts? | a row inserted behind the cursor is never returned by any page — covered by the tail (its Actions are `> W`), but it is why the contract must read "listing **+ tail** = full replay", not "the listing is the group" |
 
 So the correct design is **W first, then pages**, with rows materialized as they are read; late
-actions are then `> W` and the tail re-delivers already-folded ones, which is idempotent
+actions are then `> W` and the tail re-delivers already-applied ones, which is idempotent
 (`applyUpdate` put/patch/delete, and a delete of an absent row is a no-op,
 `internal/materialize.ts:102-148`).
 
@@ -374,7 +374,7 @@ writes `cursor(G) = W`, and clears the marker.
   base. Scope eviction restores from the persisted record plus the log tail (`client.ts:1075-1100`), so
   log-backed seeds keep the invariant without a new marker.
 - **Tail guard.** The tail re-delivers Actions in `(W, materialization]` that the listing already
-  folded; skip any delivered Action with `gsn <=` the target row's `last_gsn` (log replay is exempt).
+  applied; skip any delivered Action with `gsn <=` the target row's `last_gsn` (log replay is exempt).
   Otherwise a re-delivered `put` can transiently regress a row seeded ahead of W.
 - **Invalidation.** `cursor_valid: false` means the server lost state (fresh data dir or restore), so
   every group's base is suspect: full local sync reset (`ActionLog.clear()`, replica reset,
@@ -440,7 +440,7 @@ on.
 
 | decision             | answer                                                                             | why                                                                                                                                                           |
 | -------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| W definition         | **resolution frontier**, read once before page 1, every page row materialized      | §2: O(1); unconditional materialization folds every GSN ≤ W and repairs rows left stale by a restart                                                          |
+| W definition         | **resolution frontier**, read once before page 1, every page row materialized      | §2: O(1); unconditional materialization applies every GSN ≤ W and repairs rows left stale by a restart                                                        |
 | page payload         | **entity content in the page**, not ids-only                                       | enumeration is identical either way; #475's fetch loop is sequential, so ids-only is 10k requests for a 10k group (§5)                                        |
 | row set              | `group` + `groupMember` + `entityGroup` + member entities                          | the client reads `groupMember` locally (`permission.ts:508-521`, `membership.ts`, `scope-eviction.ts`) and `entityGroup` rows are #475's candidate set (§4.1) |
 | W vs A′ vs group-max | **B, the frontier**                                                                | A′ needs a whole-group materialize barrier and resumes from further back; C needs a new RocksDB helper (§2)                                                   |
@@ -453,7 +453,7 @@ on.
 | crash mid-seed       | **pin W with page 1**, redo at the same W                                          | re-listing at a new W would skip deletes in between and resurrect (§6.3)                                                                                      |
 | invalidation         | **full local reset** (log, replica, cursors; keep outbox), then re-seed all groups | a server data-dir loss invalidates every base, and the append-only log cannot forget one group's seeded puts (§6.3)                                           |
 | optimistic writes    | **seed, then re-apply live outbox entries**                                        | PUT is full replacement, so the base must land first; echo/catch-up converges (§6.3)                                                                          |
-| tail re-delivery     | **monotonic-gsn guard** at the delivery seam                                       | Actions in `(W, materialization]` are already folded into seeded rows (§6.3)                                                                                  |
+| tail re-delivery     | **monotonic-gsn guard** at the delivery seam                                       | Actions in `(W, materialization]` are already applied to seeded rows (§6.3)                                                                                   |
 | handshake cursors    | **default to persisted cursors**                                                   | today it sends `{}`, so `cursor_valid: false` is unreachable (§6.3)                                                                                           |
 | seed state           | **extend `CursorStore`** with `{cursor?, seed?}` + `clear()`                       | seed and cursor are one resume concept; one read for the trigger                                                                                              |
 | wire                 | rows 200 default / 1000 max, token `{v, group_id, w, key}`, **403** `not_member`   | mirrors catch-up; no existence oracle; heavy-row byte cap deferred to measurement (§5)                                                                        |

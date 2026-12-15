@@ -191,11 +191,11 @@ describe("paging", () => {
     expect(events.at(-1)?.gsn).toBe(2);
   });
 
-  it("returns only events strictly older than `beforeGsn`, still folded from the start", async () => {
+  it("returns only events strictly older than `beforeGsn`, still applied from the start", async () => {
     const events = await readEntityHistory(await pagedLog(), { entityId: WALL, beforeGsn: 3 });
 
     expect(events.map((event) => event.actionId)).toEqual(["a_two", "a_put"]);
-    // The fold starts at the oldest Action even though the create is filtered
+    // The apply starts at the oldest Action even though the create is filtered
     // out, so `a_two` reports a change from "wall" rather than an addition.
     expect(events[0].changes).toEqual([
       { component: "wall/title", path: [], before: "wall", after: "two", kind: "changed" },

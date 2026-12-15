@@ -6,7 +6,7 @@ import type { Action, Update } from "@ebbjs/core";
  * `position` is the log's own monotonic append cursor. It exists because
  * the server `gsn` is not a total log cursor: an Action can arrive once
  * per group (#473), `gsn: 0` is legal (#475 backfill), and a `gsn` cannot
- * distinguish "already folded into the persisted replica" from
+ * distinguish "already applied to the persisted replica" from
  * "appended after it". The replica loads a persisted base at `position`
  * and replays `readTail(position)`.
  */
@@ -19,9 +19,9 @@ export interface LoggedAction {
   /** The log-local append cursor for this Action. Stable across re-delivery. */
   readonly position: number;
   /**
-   * The Updates to fold. For `append`, only those not already logged for
+   * The Updates to apply. For `append`, only those not already logged for
    * this id — a repeated Action id (`#473`) can carry disjoint per-group
-   * copies, and folding a whole re-delivered copy would re-apply an older
+   * copies, and applying a whole re-delivered copy would re-apply an older
    * `put` and revert a newer `patch`. For `readTail`, every Update of the
    * merged Action.
    */

@@ -1447,7 +1447,7 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
         await actionLog.append(buildPutAction());
         await dirtyTracker.mark("todo_1", "todo");
 
-        // A row that exists only in the log is not folded by a component read.
+        // A row that exists only in the log is not applied by a component read.
         expect(await entityStore.readComponent("todo_1", "todo/title")).toBeUndefined();
         expect(await dirtyTracker.isDirty("todo_1")).toBe(true);
 

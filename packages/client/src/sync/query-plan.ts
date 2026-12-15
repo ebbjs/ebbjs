@@ -113,7 +113,7 @@ export const joinReadComponents = (join: Join): readonly string[] => {
  * group's `scope` index (#961), and the rows it returns carry `groupIds`
  * projected from the row index rather than from a component (#1011). The
  * source model's row set is watched separately (a create or delete names no
- * component); only the components this read names are leased. A value-view
+ * component); only the components this read names are held. A value-view
  * chain seeds the exact component it projects.
  */
 export const readComponentsFor = (query: Query): readonly string[] => {

@@ -949,7 +949,7 @@ describe("query results: one inactive lifetime (#941)", () => {
     detach();
     try {
       expect(armed.mock.calls.filter(([, delay]) => delay === 40)).toHaveLength(1);
-      // The result still owns its claim, so the lease table arms nothing.
+      // The result still owns its claim, so the hold table arms nothing.
       expect(replica.stats().residency.timers).toBe(0);
     } finally {
       armed.mockRestore();
@@ -1032,7 +1032,7 @@ describe("query results: change-journal floor (#499)", () => {
     expect(replica.changeFloor).toBeGreaterThan(2);
 
     // The run settles at revision 2, which is now below the floor. Without the
-    // floor the note-only window would not intersect the reads; the gap
+    // floor the note-only change journal would not intersect the reads; the gap
     // forces the full re-run instead.
     source.resolve([row("todo_1", "todo_1 next")]);
     await flushTasks();
@@ -1045,7 +1045,7 @@ describe("query results: change-journal floor (#499)", () => {
   });
 });
 
-describe("query results: lease ownership (#937)", () => {
+describe("query results: hold ownership (#937)", () => {
   /** A replica that does not hold the row, so a claim is observable. */
   const readBackReplica = (): ReturnType<typeof createReplica> => {
     const rows: Record<string, Entity> = { todo_1: row("todo_1") };
@@ -1058,7 +1058,7 @@ describe("query results: lease ownership (#937)", () => {
   const resultsOver = (replica: ReturnType<typeof createReplica>) =>
     createQueryResults(replica, createSubscriptionRegistry(replica, { residencyTtlMs: 20 }));
 
-  it("leases the components a live result read and keeps them through its inactive lifetime", async () => {
+  it("holds the components a live result read and keeps them through its inactive lifetime", async () => {
     const replica = readBackReplica();
     await replica.read("todo_1", ["todo/title"]);
     const results = resultsOver(replica);

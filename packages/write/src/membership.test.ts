@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import { componentName, EBB_COMPONENTS, type EbbComponentKind, type Update } from "@ebbjs/core";
 
 import {
-  foldSubjects,
+  buildSubjectWrites,
   lastGrantViolation,
   lastMembershipViolation,
   membershipScope,
@@ -144,7 +144,7 @@ describe("membership checker — fan-out scope", () => {
   });
 });
 
-describe("membership checker — folding a batch's row facts", () => {
+describe("membership checker — building a batch's subject writes", () => {
   const create = (subjectId: string, model: string): Update => ({
     id: `u_create_${subjectId}`,
     subject_id: subjectId,
@@ -166,10 +166,10 @@ describe("membership checker — folding a batch's row facts", () => {
   it("lets the create decide the row's model, whichever Update arrives first", () => {
     const component = update({ subject_id: "todo_1", kind: "note", value: { title: "x" } });
 
-    expect(foldSubjects([create("todo_1", "todo"), ...component]).get("todo_1")?.model).toBe(
+    expect(buildSubjectWrites([create("todo_1", "todo"), ...component]).get("todo_1")?.model).toBe(
       "todo",
     );
-    expect(foldSubjects([...component, create("todo_1", "todo")]).get("todo_1")?.model).toBe(
+    expect(buildSubjectWrites([...component, create("todo_1", "todo")]).get("todo_1")?.model).toBe(
       "todo",
     );
   });
@@ -179,9 +179,9 @@ describe("membership checker — folding a batch's row facts", () => {
 
     // The overlay never supplies a model, so an unknown row stays unknown and
     // a row another component named keeps that name.
-    expect(foldSubjects(edge).get("todo_1")?.model).toBeUndefined();
+    expect(buildSubjectWrites(edge).get("todo_1")?.model).toBeUndefined();
     expect(
-      foldSubjects([
+      buildSubjectWrites([
         ...update({ subject_id: "todo_1", kind: "note", value: { title: "x" } }),
         ...edge,
       ]).get("todo_1")?.model,

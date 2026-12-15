@@ -13,7 +13,7 @@ import type { CursorRecord, CursorStore } from "../types/cursor-store";
  * as of, used for sync resumption.
  *
  * A record lives as long as it holds anything; a `setRecord` that leaves
- * neither a cursor, a seed marker, nor a folded position drops it, so
+ * neither a cursor, a seed marker, nor an applied position drops it, so
  * `records()` only reports groups with something to resume from.
  */
 interface CursorStoreState {

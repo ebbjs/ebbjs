@@ -266,7 +266,7 @@ export type EntitySnapshot<TFields extends Record<string, TSchema>> = EntitySnap
 /**
  * What a row subscription reports. A `snapshot` is the row's current
  * projection — a tombstone included, because a delete is still a row. An
- * `unloaded` names the component whose lease was released (`component` set),
+ * `unloaded` names the component whose hold was released (`component` set),
  * or the row leaving the replica entirely (`component` absent). An unselected
  * component leaving is not an unload: the subscription never held it.
  */
@@ -286,7 +286,7 @@ export type EntityEvent<TFields extends Record<string, TSchema>> =
 /**
  * Row returned by `client.<entity>.get(id)`, the public single-row read beside
  * `client.<entity>.query()`. A selection narrows the projection and the
- * components the read leases; without one the read returns every component the
+ * components the read holds; without one the read returns every component the
  * stored row carries.
  *
  * `id` is the entity's addressing key, not a wire-envelope passthrough:
@@ -295,7 +295,7 @@ export type EntityEvent<TFields extends Record<string, TSchema>> =
  * accessor named `id`.
  *
  * `subscribe` fires a snapshot on every materialization of the row the
- * read leased, and never on subscribe itself: `get(id)` already
+ * read held, and never on subscribe itself: `get(id)` already
  * materialized before the listener attaches. Emits for a wrong-type row
  * are skipped, mirroring `get`'s own type guard. The trigger is the
  * replica's change listener, not the storage adapter's write path.
@@ -380,7 +380,7 @@ export interface EntityNamespace<
   /**
    * Single-row read with relationship accessors attached. The public row read
    * beside {@link EntityNamespace.query}: a selection narrows both the
-   * projection and the components the read leases, and is required to narrow:
+   * projection and the components the read holds, and is required to narrow:
    * without one the read returns every component the stored row carries.
    */
   get<TSelection extends Selection<TFields>>(
@@ -700,7 +700,7 @@ const toEntitySnapshot = <TWire extends Record<string, TSchema>>(
  * subscription claims the selected components until it is released.
  *
  * A snapshot is the current projection, a tombstone included. An `unloaded`
- * names a component the read leased that the replica released, or the row
+ * names a component the read held that the replica released, or the row
  * itself when it left the replica; a wrong-type row is skipped rather than
  * reported.
  */
@@ -811,7 +811,7 @@ export function createEntityNamespace<
 ): EntityNamespace<TFields, TAccessors, TJoins> {
   const registry = read.registry;
 
-  /** The components a selection leases: a value view's one component, else its fields. */
+  /** The components a selection holds: a value view's one component, else its fields. */
   const componentsForSelection = (fields: readonly string[]): readonly string[] =>
     view === undefined
       ? fields.map((field) => fieldComponent(entityName, field))
@@ -939,7 +939,7 @@ export function createEntityNamespace<
       const meta = await storage.entities.rowMeta(id);
       if (meta === null || meta.model !== entityName) return null;
       const carried = await storage.entities.componentsOf(id);
-      // A row the replica lost (or never folded) is rebuilt from the store's
+      // A row the replica lost (or never applied) is rebuilt from the store's
       // component index, one component read per carried component, so the
       // entry it installs keeps the full carried set.
       const release = await replica.replica.hold(id, carried);

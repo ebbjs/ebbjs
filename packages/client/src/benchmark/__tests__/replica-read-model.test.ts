@@ -151,15 +151,15 @@ describe("replica read-model workspace", () => {
   });
 
   // The record builder in `workspace.ts` mirrors the storage package's
-  // `entryOf`, which is not exported. Folding the same rows through `ingest`
+  // `entryOf`, which is not exported. Applying the same rows through `ingest`
   // and reading `toRecord()` is the shipped answer, so this pins the fixture to
   // it: a shape rule the fixture applies wrongly fails here rather than quietly
   // measuring a record no client would write.
-  it("builds the entries a fold of the same rows produces", () => {
+  it("builds the entries that applying the same rows produces", () => {
     const { workspace } = setup(N);
-    const folded = createReplica();
-    for (const row of workspace.rows.values()) seedReplicaRow(folded, row);
-    const byId = new Map(folded.toRecord().entries.map((entry) => [entry.id, entry]));
+    const applied = createReplica();
+    for (const row of workspace.rows.values()) seedReplicaRow(applied, row);
+    const byId = new Map(applied.toRecord().entries.map((entry) => [entry.id, entry]));
 
     const derived = (entry: RowEntry | undefined) =>
       entry === undefined
@@ -367,7 +367,7 @@ describe("replica read-model workspace", () => {
 
       // Synced through the log, not `load`ed: `load` adopts a record whole and
       // never installs a removable value, so it could not exercise this path.
-      const folded = createReplica({ residencyTtlMs: 1_000 });
+      const applied = createReplica({ residencyTtlMs: 1_000 });
       const action: Action = {
         id: "a_body",
         actor_id: "bench",
@@ -391,12 +391,12 @@ describe("replica read-model workspace", () => {
           },
         ],
       };
-      folded.ingest(action, action.updates, 1);
-      const revision = folded.revision;
+      applied.ingest(action, action.updates, 1);
+      const revision = applied.revision;
 
-      expect(folded.get(body.id)?.data.fields.content).toEqual(content);
-      expect(folded.stats().byModel[BODY_TYPE]).toBe(1);
-      expect(folded.stats().residency).toMatchObject({
+      expect(applied.get(body.id)?.data.fields.content).toEqual(content);
+      expect(applied.stats().byModel[BODY_TYPE]).toBe(1);
+      expect(applied.stats().residency).toMatchObject({
         held: 0,
         inGrace: 1,
         resident: 1,
@@ -408,12 +408,12 @@ describe("replica read-model workspace", () => {
 
       // The value left memory; the row, its carried component, the index and
       // the revision did not move.
-      expect(folded.get(body.id)?.data.fields.content).toBeUndefined();
-      expect(folded.isComponentResident(body.id, componentName(BODY_TYPE, "content"))).toBe(false);
-      expect(folded.stats().byModel[BODY_TYPE]).toBe(1);
-      expect(folded.components(componentName(BODY_TYPE, "content"))).toEqual([body.id]);
-      expect(folded.revision).toBe(revision);
-      expect(folded.stats().residency).toMatchObject({
+      expect(applied.get(body.id)?.data.fields.content).toBeUndefined();
+      expect(applied.isComponentResident(body.id, componentName(BODY_TYPE, "content"))).toBe(false);
+      expect(applied.stats().byModel[BODY_TYPE]).toBe(1);
+      expect(applied.components(componentName(BODY_TYPE, "content"))).toEqual([body.id]);
+      expect(applied.revision).toBe(revision);
+      expect(applied.stats().residency).toMatchObject({
         held: 0,
         inGrace: 0,
         resident: 0,
