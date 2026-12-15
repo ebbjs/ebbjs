@@ -2499,7 +2499,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
     });
   });
 
-  it("keeps a component's value while its claim lives, and drops it when the apply detaches it", async () => {
+  it("keeps a component's value while its claim lives, and drops it when an apply detaches it", async () => {
     const rows = { doc_1: documentRow("doc_1") };
     const replica = createReplica({ readComponent: reader(rows) });
     await replica.read("doc_1", ["document/text"]);

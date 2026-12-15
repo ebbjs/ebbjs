@@ -28,7 +28,7 @@ export const mergeActionUpdates = (
 
 /**
  * The Updates in `incoming` whose id is not already stored. For a repeated
- * Action id (#473) this is the delta an apply may take: the rest are copies
+ * Action id (#473) this is the delta that may be applied: the rest are copies
  * of Updates already in the base, and re-applying them can revert a newer
  * write. A first delivery passes `existing` as `[]`.
  */

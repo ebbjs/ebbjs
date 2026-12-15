@@ -340,7 +340,7 @@ export class SyncClient<
   readonly presence: PresenceApi<PresenceChannelsOf<R>>;
   /**
    * The runtime behind {@link presence}. The client owns it because the stream
-   * does: `handleSSEEvent` routes every `presence` packet to it before the
+   * does: `handleSSEEvent` folds every `presence` packet in before the
    * subscriber sees it, and {@link closeStream} drops the peers because a
    * disconnected client cannot know its peer set.
    */
@@ -921,7 +921,7 @@ export class SyncClient<
     };
 
     // A rejected cursor means the server's log no longer holds a window the
-    // client's bases applied, so every group's base is suspect: reset the
+    // client's bases had applied, so every group's base is suspect: reset the
     // local sync state (keeping the outbox) and let each subscribed group
     // re-seed. Every group is reset, not just the rejected one, because the
     // append-only log cannot forget one group's seeded rows.

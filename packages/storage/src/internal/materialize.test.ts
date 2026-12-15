@@ -308,7 +308,7 @@ describe("applyEntityAction", () => {
 });
 
 /**
- * The whole-read replay both entity stores run: the same per-subject apply,
+ * The whole-read replay both entity stores run: the same per-subject application,
  * across the Actions `getForEntity` returned.
  */
 describe("applyEntityActions", () => {

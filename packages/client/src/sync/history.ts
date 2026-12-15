@@ -46,7 +46,7 @@ export interface HistoryEvent {
   /**
    * The methods of this Action's Updates addressed to the entity, each once
    * and in first-seen order. A create-plus-patch Action reports both. The
-   * method is what the Action attempted: a patch the apply rejected (a
+   * method is what the Action attempted: a patch materialization rejected (a
    * tombstoned or absent row) still appears here with no `changes`.
    */
   readonly methods: readonly Update["method"][];
@@ -99,7 +99,7 @@ const applyEvents = (entityId: string, actions: readonly Action[]): readonly His
 /**
  * Read the entity's events, newest first.
  *
- * `getForEntity` orders by GSN and the apply follows that order, including a
+ * `getForEntity` orders by GSN and applying follows that order, including a
  * backfill Action with `gsn: 0` applying first even though it was delivered
  * later. Reads whatever the local log holds. A just-saved local edit is
  * absent until its echo lands: local Actions are applied to the replica
@@ -132,8 +132,8 @@ export const readEntityHistory = async (
  * The row as of an Action, applying through and including it.
  *
  * Returns `null` when the entity's local log holds no such Action — a
- * compacted id, or one that belongs to another entity — or when the apply
- * never materialized a row at that point (a `patch` or `delete` with no
+ * compacted id, or one that belongs to another entity — or when materialization
+ * never produced a row at that point (a `patch` or `delete` with no
  * earlier base, as a compacted log can leave). A tombstoned row keeps its
  * fields and its `deleted_hlc`: this is the row the log materializes, not a
  * post-delete absence.

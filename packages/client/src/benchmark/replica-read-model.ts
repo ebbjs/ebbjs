@@ -1084,7 +1084,8 @@ const bodyEntries = (): readonly RowEntry[] =>
 
 /**
  * What a replica holds of the fixture's bodies, read the way memory shows it:
- * the row is there, and the value is there only if an apply installed it.
+ * the row is there, and the value is there only if it was applied rather than
+ * read from the store.
  */
 const heldBodies = (probe: Replica): BodyHolding => {
   let residentValues = 0;

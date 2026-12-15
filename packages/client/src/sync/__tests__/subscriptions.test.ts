@@ -836,7 +836,7 @@ describe("subscription registry: consumer-supplied index keys (#1007)", () => {
     expect(subscriptions.stats().dispatch).toEqual({ touched: 0, lookups: 2, scanWork: 2 });
   });
 
-  it("re-indexes a key-only change without re-leasing", async () => {
+  it("re-indexes a key-only change without moving holds", async () => {
     const { replica, subscriptions } = harness({ residencyTtlMs: 0 });
     await replica.read("doc_1", [LAZY]);
     const held = subscriptions.open({ kind: "query", key: "held", reads: ["document/title"] });
@@ -855,7 +855,7 @@ describe("subscription registry: consumer-supplied index keys (#1007)", () => {
 
     // Claims did not move, so nothing was acquired, no claim was released, and
     // the entry's hold bookkeeping is what it was: a key-only call is a
-    // re-index, never a re-hold.
+    // re-index, never a new hold.
     expect(acquire).not.toHaveBeenCalled();
     expect(replica.stats().residency).toEqual(residency);
     expect(held.dependencies).toEqual([{ id: "doc_1", components: [LAZY] }]);
@@ -974,7 +974,7 @@ describe("subscription registry: consumer-supplied index keys (#1007)", () => {
     file(replica, "eg_1", "doc_1", "grp_1", 3);
     expect(seen).toEqual(["row", "row"]);
 
-    // A claims-only `depend` still re-holds the row's components.
+    // A claims-only `depend` still takes holds on the row's components.
     const acquire = vi.spyOn(replica, "hold");
     row.depend([{ id: "doc_1", components: ["document/title"] }]);
     await flushTasks();

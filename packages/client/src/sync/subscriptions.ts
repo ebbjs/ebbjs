@@ -926,9 +926,9 @@ export const createSubscriptionRegistry = (
     // keeps the keys it supplied before, while `[]` is how it withdraws them.
     const nextIndices = indices === undefined ? entry.suppliedIndices : mergeIndices(indices);
     // Keys get their own check rather than joining `sameDependencies`: claims
-    // and keys move independently. A claim move re-holds, recompiles the read
+    // and keys move independently. A claim move re-takes holds, recompiles the read
     // set, and restarts the watchdog's quiet period; a key move only re-indexes
-    // this one entry. Folding the key into the claim check would re-hold for a
+    // this one entry. Folding the key into the claim check would re-take holds for a
     // key-only change and bump the generation of an acquire that has not
     // resolved yet.
     const claimsMoved = !sameDependencies(entry.dependencies, next);
