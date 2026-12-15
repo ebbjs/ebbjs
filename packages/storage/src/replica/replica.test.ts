@@ -1451,6 +1451,67 @@ describe("replica: a write keeps the carried set it did not name (#973)", () => 
         delta: moved({ existence: { added: [], removed: ["document/body"] } }),
       },
     ]);
+
+    for (const expired of [false, true]) {
+      const deleted = createReplica({ residencyTtlMs: 1_000 });
+      replay(deleted, [
+        put({
+          actionId: "a_doc_tomb",
+          updateId: "u_doc_tomb",
+          entityId: "doc_1",
+          model: "document",
+          gsn: 1,
+          ms: 10,
+          fields: {
+            title: leaf("Doc", "u_title", 10),
+            body: map({ intro: leaf("body", "u_body", 10) }),
+          },
+        }),
+        remove({
+          actionId: "a_remove_tomb",
+          updateId: "u_remove_tomb",
+          entityId: "doc_1",
+          gsn: 2,
+          ms: 20,
+        }),
+      ]);
+      if (expired) await vi.advanceTimersByTimeAsync(1_000);
+      const tombRevision = deleted.revision;
+      expect(deleted.get("doc_1")?.deleted_hlc).toBe(makeHlc(20));
+      expect(deleted.isComponentResident("doc_1", "document/body")).toBe(!expired);
+
+      ingest(
+        deleted,
+        drop({
+          actionId: "a_drop_tomb",
+          updateId: "u_drop_tomb",
+          entityId: "doc_1",
+          model: "document",
+          gsn: 3,
+          ms: 30,
+          fields: { body: leaf(null, "u_drop_tomb", 30) },
+        }),
+        3,
+      );
+
+      expect(deleted.get("doc_1")?.exists).toBe(true);
+      expect(deleted.get("doc_1")?.deleted_hlc).toBe(makeHlc(20));
+      expect(deleted.components("document/body")).toEqual([]);
+      expect(deleted.componentVersion("doc_1", "document/body")).toBeUndefined();
+      expect(deleted.components("document/title")).toEqual(["doc_1"]);
+      expect(deleted.stats().residency.resident).toBe(0);
+      expect(deleted.stats().residency.byComponent["document/body"]).toBeUndefined();
+      expect(deleted.changesSince(tombRevision)).toEqual([
+        {
+          revision: tombRevision + 1,
+          id: "doc_1",
+          kind: "content",
+          deleted: true,
+          components: ["document/body"],
+          delta: moved({ existence: { added: [], removed: ["document/body"] } }),
+        },
+      ]);
+    }
   });
 
   it("tombstones the row and keeps its carried set", async () => {
@@ -1488,6 +1549,348 @@ describe("replica: a write keeps the carried set it did not name (#973)", () => 
       "document/title": 7,
       "document/body": 4,
     });
+  });
+});
+
+describe("replica: deleted and placeholder rows follow ordinary residency (#979)", () => {
+  const storedDocument = (id: string): Entity =>
+    entity({
+      id,
+      model: "document",
+      data: { fields: { body: map({ intro: leaf(`body ${id}`, `u_${id}_body`, 10) }) } },
+      last_gsn: 1,
+    });
+
+  const putDocument = (
+    actionId: string,
+    entityId: string,
+    gsn: number,
+    ms: number,
+    fields: Record<string, FieldValue>,
+  ): Action =>
+    put({ actionId, updateId: `u_${actionId}`, entityId, model: "document", gsn, ms, fields });
+
+  const deleteRow = (actionId: string, entityId: string, gsn: number, ms: number): Action =>
+    remove({ actionId, updateId: `u_${actionId}`, entityId, gsn, ms });
+
+  const linkWrite = (
+    actionId: string,
+    entityId: string,
+    targetId: string,
+    gsn: number,
+    ms: number,
+  ): Action => ({
+    id: actionId,
+    actor_id: "user_1",
+    hlc: makeHlc(ms),
+    gsn,
+    updates: [
+      {
+        id: `u_${actionId}`,
+        subject_id: entityId,
+        component: ebbComponent("link"),
+        method: "merge",
+        data: map({
+          author: map({ wrote: map({ [targetId]: leaf(true, `u_${actionId}`, ms) }) }),
+        }),
+      },
+    ],
+  });
+
+  const body = (text = "body"): FieldValue => map({ intro: leaf(text, "u_body", 10) });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** A deleted document and membership row whose removable body has left memory. */
+  const tombstoneFixture = async () => {
+    const reads: string[] = [];
+    const replica = createReplica({
+      residencyTtlMs: 1_000,
+      readComponent: async (id) => {
+        reads.push(id);
+        return storedDocument(id);
+      },
+    });
+    replay(replica, [
+      putDocument("a_doc", "doc_1", 1, 10, {
+        title: leaf("Doc", "u_doc_title", 10),
+        body: map({ intro: leaf("body", "u_doc_body", 10) }),
+      }),
+      linkWrite("a_link", "doc_1", "tgt_1", 2, 20),
+      membership("a_member", "m_1", "grp_1", "e_1", 3, 30),
+      deleteRow("a_remove_doc", "doc_1", 4, 40),
+      deleteRow("a_remove_member", "m_1", 5, 50),
+    ]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    return { replica, reads };
+  };
+
+  it("keeps a tombstone's entry while its removable body leaves", async () => {
+    const replica = createReplica({ residencyTtlMs: 1_000 });
+    ingest(
+      replica,
+      putDocument("a_doc", "doc_1", 1, 10, {
+        title: leaf("Doc", "u_doc_title", 10),
+        body: map({ intro: leaf("body", "u_doc_body", 10) }),
+      }),
+      1,
+    );
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(true);
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 1, resident: 1 });
+
+    // Delete partway through grace: the delete is not a residency event, so the
+    // grace period keeps its original start rather than re-arming.
+    await vi.advanceTimersByTimeAsync(400);
+    ingest(replica, deleteRow("a_remove", "doc_1", 2, 20), 2);
+    const entries = replica.toRecord().entries;
+    const revision = replica.revision;
+    expect(replica.get("doc_1")?.deleted_hlc).toBe(makeHlc(20));
+    expect(replica.components("document/body")).toEqual(["doc_1"]);
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 1, resident: 1 });
+
+    await vi.advanceTimersByTimeAsync(599);
+
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(true);
+    expect(replica.toRecord().entries).toEqual(entries);
+    expect(replica.revision).toBe(revision);
+
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(false);
+    expect(replica.components("document/title")).toEqual(["doc_1"]);
+    expect(replica.components("document/body")).toEqual(["doc_1"]);
+    expect(replica.iterate("document").map((row) => row.id)).toEqual(["doc_1"]);
+    expect(replica.iterate("document")[0]?.deleted_hlc).toBe(makeHlc(20));
+    expect(replica.toRecord().entries).toEqual(entries);
+    expect(replica.revision).toBe(revision);
+    expect(replica.changesSince(revision)).toEqual([]);
+  });
+
+  it("restores a resurrected row's indexed facts from fields without a read", async () => {
+    const { replica, reads } = await tombstoneFixture();
+
+    ingest(
+      replica,
+      patch({
+        actionId: "a_title",
+        updateId: "u_title",
+        entityId: "doc_1",
+        model: "document",
+        gsn: 6,
+        ms: 60,
+        fields: { title: leaf("Edited", "u_title", 60) },
+      }),
+      6,
+    );
+
+    expect(replica.get("doc_1")?.deleted_hlc).toBeNull();
+    expect(replica.get("doc_1")?.data.fields.title).toEqual(leaf("Edited", "u_title", 60));
+    expect(replica.relationships({ as: "author", type: "wrote", sourceId: "doc_1" })).toEqual([
+      "tgt_1",
+    ]);
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(false);
+    expect(replica.components("document/body")).toEqual(["doc_1"]);
+    expect(reads).toEqual([]);
+
+    // Membership is the same re-derivation from `fields` for an `ebb` row.
+    ingest(
+      replica,
+      patch({
+        actionId: "a_member_back",
+        updateId: "u_member_back",
+        entityId: "m_1",
+        model: "ebb",
+        gsn: 7,
+        ms: 70,
+        fields: {
+          membership: leaf({ entity_id: "e_1", group_id: "grp_1" }, "u_member_back", 70),
+        },
+      }),
+      7,
+    );
+    expect(replica.memberships({ groupId: "grp_1" })).toEqual(["e_1"]);
+    expect(replica.membershipRows()).toEqual([
+      { membershipId: "m_1", groupId: "grp_1", entityId: "e_1" },
+    ]);
+    expect(reads).toEqual([]);
+
+    await replica.read("doc_1", ["document/body"]);
+
+    expect(reads).toEqual(["doc_1"]);
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(true);
+    expect(replica.get("doc_1")?.data.fields.body).toEqual(
+      map({ intro: leaf("body doc_1", "u_doc_1_body", 10) }),
+    );
+  });
+
+  it("does not move an already-absent value when the row is deleted", () => {
+    const reads: string[] = [];
+    const replica = createReplica({
+      residencyTtlMs: 1_000,
+      readComponent: async (id) => {
+        reads.push(id);
+        return null;
+      },
+    });
+    const baseline = entity({
+      id: "doc_1",
+      model: "document",
+      data: { fields: { body: map({ intro: leaf("body", "u_body", 10) }) } },
+      last_gsn: 5,
+    });
+    replica.load(recordOf([baseline], { revision: 1 }));
+    const before = replica.toRecord().entries[0]!;
+    const residencyBefore = replica.stats().residency;
+    expect(before.components).toEqual(["document/body"]);
+    expect(before.fields).toEqual({});
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(false);
+
+    ingest(replica, deleteRow("a_remove", "doc_1", 6, 60), 1);
+    const after = replica.toRecord().entries[0]!;
+
+    expect(reads).toEqual([]);
+    expect(replica.stats().residency).toEqual(residencyBefore);
+    expect(after).toEqual({
+      ...before,
+      deleted: true,
+      deletedHlc: makeHlc(60),
+      updatedHlc: makeHlc(60),
+      lastGsn: 6,
+    });
+  });
+
+  it("keeps a held value through a delete and starts grace on release", async () => {
+    const reads: string[] = [];
+    const replica = createReplica({
+      residencyTtlMs: 1_000,
+      readComponent: async (id) => {
+        reads.push(id);
+        return storedDocument(id);
+      },
+    });
+    ingest(replica, putDocument("a_doc", "doc_1", 1, 10, { body: body() }), 1);
+    const release = await replica.hold("doc_1", ["document/body"]);
+    expect(reads).toEqual([]);
+    expect(replica.stats().residency).toMatchObject({ held: 1, inGrace: 0, resident: 1 });
+
+    ingest(replica, deleteRow("a_remove", "doc_1", 2, 20), 2);
+    const revision = replica.revision;
+    expect(replica.get("doc_1")?.deleted_hlc).toBe(makeHlc(20));
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(true);
+    expect(replica.stats().residency).toMatchObject({ held: 1, inGrace: 0, resident: 1 });
+
+    release();
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 1, resident: 1 });
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(false);
+    expect(replica.components("document/body")).toEqual(["doc_1"]);
+    expect(replica.stats().residency.resident).toBe(0);
+    expect(replica.revision).toBe(revision);
+    expect(reads).toEqual([]);
+  });
+
+  it("follows holds and grace on a placeholder until its create adopts it", async () => {
+    const reads: string[] = [];
+    const replica = createReplica({
+      residencyTtlMs: 1_000,
+      readComponent: async (id) => {
+        reads.push(id);
+        return storedDocument(id);
+      },
+    });
+    const patchBody = patch({
+      actionId: "a_patch",
+      updateId: "u_patch",
+      entityId: "doc_1",
+      model: "document",
+      gsn: 1,
+      ms: 10,
+      fields: { body: map({ intro: leaf("draft", "u_patch_body", 10) }) },
+    });
+    const createDocument = create({
+      actionId: "a_create",
+      updateId: "u_create",
+      entityId: "doc_1",
+      model: "document",
+      gsn: 2,
+      ms: 20,
+    });
+
+    ingest(replica, patchBody, 1);
+    expect(replica.get("doc_1")?.exists).toBe(false);
+    expect(replica.iterate("document").map((row) => row.id)).toEqual(["doc_1"]);
+    expect(replica.components("document/body")).toEqual(["doc_1"]);
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(true);
+    expect(replica.stats().residency).toMatchObject({ held: 0, inGrace: 1, resident: 1 });
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(false);
+    expect(replica.components("document/body")).toEqual(["doc_1"]);
+    expect(replica.get("doc_1")?.exists).toBe(false);
+    expect(replica.iterate("document").map((row) => row.id)).toEqual(["doc_1"]);
+
+    ingest(replica, createDocument, 2);
+    expect(replica.get("doc_1")?.exists).toBe(true);
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(false);
+    expect(replica.components("document/body")).toEqual(["doc_1"]);
+
+    await replica.read("doc_1", ["document/body"]);
+    expect(reads).toEqual(["doc_1"]);
+    expect(replica.isComponentResident("doc_1", "document/body")).toBe(true);
+
+    const resident = createReplica({
+      residencyTtlMs: 0,
+      readComponent: async (id) => storedDocument(id),
+    });
+    ingest(resident, patchBody, 1);
+    ingest(resident, createDocument, 2);
+    expect(replica.toRecord().entries).toEqual(resident.toRecord().entries);
+  });
+
+  it("keeps the row-list snapshot entry independent of whether a body is resident", async () => {
+    const log = [
+      putDocument("a_live", "live_1", 1, 10, {
+        title: leaf("Live", "u_live_title", 10),
+        body: map({ intro: leaf("live body", "u_live_body", 10) }),
+      }),
+      patch({
+        actionId: "a_placeholder",
+        updateId: "u_placeholder",
+        entityId: "placeholder_1",
+        model: "document",
+        gsn: 2,
+        ms: 20,
+        fields: { body: map({ intro: leaf("placeholder body", "u_placeholder_body", 20) }) },
+      }),
+      putDocument("a_tombstone", "tombstone_1", 3, 30, {
+        title: leaf("Tombstone", "u_tomb_title", 30),
+        body: map({ intro: leaf("tombstone body", "u_tomb_body", 30) }),
+      }),
+      deleteRow("a_remove", "tombstone_1", 4, 40),
+    ];
+    const resident = createReplica({ residencyTtlMs: 0 });
+    replay(resident, log);
+    const cold = createReplica({ residencyTtlMs: 1_000 });
+    replay(cold, log);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    for (const id of ["live_1", "placeholder_1", "tombstone_1"]) {
+      expect(resident.isComponentResident(id, "document/body")).toBe(true);
+      expect(cold.isComponentResident(id, "document/body")).toBe(false);
+      expect(cold.components("document/body")).toContain(id);
+    }
+    expect(cold.toRecord().entries).toHaveLength(3);
+    expect(cold.toRecord().entries).toEqual(resident.toRecord().entries);
   });
 });
 
