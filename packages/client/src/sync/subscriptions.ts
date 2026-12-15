@@ -3,9 +3,9 @@
  * subscriptions, and the only place a read's component values are claimed.
  *
  * A subscription owns the data it reads. Each entry carries its read set, its
- * own subscription revision, the result its consumer published, the leases its
+ * own subscription revision, the result its consumer published, the holds its
  * dependencies need, and whether it is still live. Claims are refcounted by the
- * replica's lease table, so two subscriptions reading one `(row, component)`
+ * replica's hold table, so two subscriptions reading one `(row, component)`
  * share one resident value and one residency entry.
  *
  * A released query result does not end (#941). It goes inactive and keeps its
@@ -45,7 +45,7 @@
  * idle result stays `current` without a write per entry.
  *
  * A consumer owns the meaning of its own result: a query entry publishes its
- * snapshot and depends on the rows it projected, a row entry is leased on the
+ * snapshot and depends on the rows it projected, a row entry is held on the
  * components its read selected — or on every component its row carries when it
  * selected nothing. The consumer's private run state rides on the entry too,
  * so there is no second table beside the registry.
@@ -293,13 +293,13 @@ export interface SubscriptionStats {
 }
 
 /**
- * The dev-only lease watchdog (#944).
+ * The dev-only hold watchdog (#944).
  *
  * A refcounted, uncapped residency model has no pressure valve, so the leak it
  * cannot heal itself is a subscription that is never released: a mounted reader
  * whose cleanup never ran holds its values for the life of the client. Two
  * reports cover it — a live entry whose claim set has not moved for
- * {@link LeaseWatchdogOptions.staleAfterMs}, and a `close()` that leaves live
+ * {@link HoldWatchdogOptions.staleAfterMs}, and a `close()` that leaves live
  * readers behind.
  *
  * Anti-spam rule: one warning per quiet period. The period runs from the last
@@ -307,7 +307,7 @@ export interface SubscriptionStats {
  * never reported again for it. A claim-set change proves the reader is working,
  * so it starts a new period; nothing re-reports an unchanged set.
  */
-export interface LeaseWatchdogOptions {
+export interface HoldWatchdogOptions {
   /**
    * Whether the watchdog runs. Defaults to the injected `dev` flag — the
    * platform's answer, `false` in a production build — so a shipped app pays
@@ -337,7 +337,7 @@ export interface SubscriptionRegistryOptions {
    */
   readonly residencyTtlMs?: number;
   /** The dev-only leak watchdog; `false` turns it off outright. */
-  readonly watchdog?: LeaseWatchdogOptions | false;
+  readonly watchdog?: HoldWatchdogOptions | false;
   /** Timer seam. Defaults to the host timers. */
   readonly timers?: Timers;
   /** Milliseconds clock; the watchdog reads it unless told otherwise. Defaults to `Date.now`. */
@@ -349,7 +349,7 @@ export interface SubscriptionRegistryOptions {
 export interface SubscriptionRegistry {
   /**
    * Find or create the entry for `spec`, counting one subscriber. Two calls on
-   * one key share one entry, one revision, and one lease set. An inactive entry
+   * one key share one entry, one revision, and one hold set. An inactive entry
    * is taken back as it stands — same result, same claims, same consumer state
    * — and `consumer` is only stored when this call creates the entry.
    */
@@ -484,7 +484,7 @@ export const patchableRows = (
 /**
  * The values a row subscription claims: the components its read selected that
  * the replica holds, or every component the row carries when it selected
- * nothing. A selected component that never arrived was never leased, so
+ * nothing. A selected component that never arrived was never held, so
  * claiming it would invent a release the entry never held; deriving the claim
  * set from residency is what keeps a release reportable exactly once.
  */
@@ -598,7 +598,7 @@ const indexDependencies = (entry: {
       indices: mergeIndices([{ index: MEMBERSHIP_INDEX, key: entry.row }], entry.suppliedIndices),
     };
   }
-  // A component an index read subsumes stays in the read set (it is leased and
+  // A component an index read subsumes stays in the read set (it is held and
   // re-checked there) but not in the dispatch set: the resolver is the
   // narrower key, and a change it names nothing under touches no declarer.
   const covered = new Set(entry.covered);
@@ -677,7 +677,7 @@ interface Entry<TResult, TConsumer = unknown> {
    */
   retentionTimer: unknown;
   /**
-   * Guards the retention callback the same way the lease table guards expiry:
+   * Guards the retention callback the same way the hold table guards expiry:
    * a timer dispatched for one inactive period cannot end an entry that has
    * been reopened since.
    */
@@ -703,7 +703,7 @@ interface Entry<TResult, TConsumer = unknown> {
 /**
  * The selection's share of a row entry's key. Two reads of one row that select
  * different components claim different values, so they must not share an entry:
- * one lease set, one release report, per selection. Sorted, so the same
+ * one hold set, one release report, per selection. Sorted, so the same
  * selection shares whichever order it was declared in; absent (a whole-row
  * read) is a key of its own.
  */
@@ -734,7 +734,7 @@ const DEFAULT_WATCHDOG_STALE_MS = 5 * 60_000;
 const DEFAULT_WATCHDOG_INTERVAL_MS = 60_000;
 
 /** The watchdog settings an entry's lifecycle is measured against. */
-interface LeaseWatchdog {
+interface HoldWatchdog {
   readonly enabled: boolean;
   readonly staleAfterMs: number;
   readonly intervalMs: number;
@@ -749,7 +749,7 @@ const unknownIndexFor = (error: unknown, entry: { readonly key: string }): unkno
 /**
  * Build the registry over a live replica. Every query and row subscription goes
  * through this one table, so this is also the one place that dispatches a
- * change batch and the one place a read's leases are acquired and released.
+ * change batch and the one place a read's holds are acquired and released.
  *
  * A released query result does not end: it owns the claims it read until the
  * residency TTL elapses, then result and claims end together (#941). That is
@@ -772,7 +772,7 @@ export const createSubscriptionRegistry = (
   // `false` is the off switch, not an empty config: falling through to the
   // defaults would let the dev gate turn the watchdog back on.
   const configured = options.watchdog === false ? { enabled: false } : (options.watchdog ?? {});
-  const watchdog: LeaseWatchdog = {
+  const watchdog: HoldWatchdog = {
     enabled: configured.enabled ?? dev,
     staleAfterMs: configured.staleAfterMs ?? DEFAULT_WATCHDOG_STALE_MS,
     intervalMs: configured.intervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS,
@@ -809,7 +809,7 @@ export const createSubscriptionRegistry = (
       if (claims === 0) continue;
       entry.warnedAt = at;
       watchdog.warn(
-        `[Subscriptions] lease watchdog: ${entry.kind} subscription ${JSON.stringify(entry.key)} ` +
+        `[Subscriptions] hold watchdog: ${entry.kind} subscription ${JSON.stringify(entry.key)} ` +
           `has held the same ${claims} claim(s) for ${Math.round(quietMs / 1000)}s with a live ` +
           "subscriber. A mounted reader that never releases leaks what it holds — check that " +
           "its cleanup runs (#944).",
@@ -926,9 +926,9 @@ export const createSubscriptionRegistry = (
     // keeps the keys it supplied before, while `[]` is how it withdraws them.
     const nextIndices = indices === undefined ? entry.suppliedIndices : mergeIndices(indices);
     // Keys get their own check rather than joining `sameDependencies`: claims
-    // and keys move independently. A claim move re-leases, recompiles the read
+    // and keys move independently. A claim move re-holds, recompiles the read
     // set, and restarts the watchdog's quiet period; a key move only re-indexes
-    // this one entry. Folding the key into the claim check would re-lease for a
+    // this one entry. Folding the key into the claim check would re-hold for a
     // key-only change and bump the generation of an acquire that has not
     // resolved yet.
     const claimsMoved = !sameDependencies(entry.dependencies, next);
@@ -1077,7 +1077,7 @@ export const createSubscriptionRegistry = (
     entry.declared = false;
     let lost: readonly string[] = [];
     try {
-      // What the entry held and the replica no longer has, read off the lease
+      // What the entry held and the replica no longer has, read off the hold
       // table rather than the journal: the change that took the value away can
       // be a membership change, a tombstone, or no journal entry at all (#939).
       // Captured before the row preamble moves the claims, and inside it so a
@@ -1318,7 +1318,7 @@ export const createSubscriptionRegistry = (
       // leave the registry closed while its entries still hold their claims.
       if (watchdog.enabled && live.length > 0) {
         watchdog.warn(
-          `[Subscriptions] lease watchdog: close() with ${live.length} live subscription(s) ` +
+          `[Subscriptions] hold watchdog: close() with ${live.length} live subscription(s) ` +
             `holding ${claims} claim(s). The client outlived its mounted readers, so their ` +
             "cleanup will never run (#944).",
         );

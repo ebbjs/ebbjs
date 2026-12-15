@@ -150,7 +150,7 @@ export {
   touchesReadSet,
   type ChangeListener,
   type Dependency,
-  type LeaseWatchdogOptions,
+  type HoldWatchdogOptions,
   type ReadSet,
   type Subscription,
   type SubscriptionId,

@@ -12,7 +12,7 @@
  *
  * - **carried set** — which components a row bears, read from the row index's
  *   entry. A residency move must not touch it; only a `drop` may.
- * - **residency** — whether one value is in memory right now. It is the lease
+ * - **residency** — whether one value is in memory right now. It is the hold
  *   table's answer, it moves on a read and on a grace-period expiry, and it is
  *   the only thing those moves change.
  *
@@ -207,8 +207,8 @@ describe("the carried set is not the resident set (#973)", () => {
       body: await ids(client.doc.query().select({}).has("body")),
     });
 
-    const folded = await found();
-    expect(folded).toEqual({ title: ["doc_1", "doc_2"], body: [docId] });
+    const applied = await found();
+    expect(applied).toEqual({ title: ["doc_1", "doc_2"], body: [docId] });
 
     await evictAndReadBack(client, docId);
     const installed = await found();
@@ -216,8 +216,8 @@ describe("the carried set is not the resident set (#973)", () => {
     await expireBody(client, docId);
     const expired = await found();
 
-    expect(installed).toEqual(folded);
-    expect(expired).toEqual(folded);
+    expect(installed).toEqual(applied);
+    expect(expired).toEqual(applied);
     // The dispatch half is the index's: `has` compiles to one existence
     // predicate per component, resolved against `replica.components`.
     expect(client.doc.query().select({}).has("body").toQuery().groups).toEqual([
@@ -240,8 +240,8 @@ describe("the carried set is not the resident set (#973)", () => {
       body: await ids(client.doc.query().select({}).hasNot("body")),
     });
 
-    const folded = await complement();
-    expect(folded).toEqual({ title: ["doc_3"], body: ["doc_2"] });
+    const applied = await complement();
+    expect(applied).toEqual({ title: ["doc_3"], body: ["doc_2"] });
 
     await evictAndReadBack(client, docId);
     const installed = await complement();
@@ -251,8 +251,8 @@ describe("the carried set is not the resident set (#973)", () => {
 
     // The body's value left memory; the body's existence did not, so the row
     // neither joins nor leaves the complement.
-    expect(installed).toEqual(folded);
-    expect(expired).toEqual(folded);
+    expect(installed).toEqual(applied);
+    expect(expired).toEqual(applied);
   });
 
   it("carried set: `components()` names the row while the value is held and after it is gone", async () => {
@@ -347,14 +347,14 @@ describe("the carried set is not the resident set (#973)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// A row this instance never folded
+// A row this instance never applied
 // ---------------------------------------------------------------------------
 
 describe("a row the store supplies rather than the log", () => {
   it("carried set: a value that only the store ever supplied is still named after it is gone", async () => {
     const { client } = harness({ residencyTtlMs: 10 });
     const docId = "doc_stored";
-    // The durable row, and nothing else: this instance never folded an Action
+    // The durable row, and nothing else: this instance never applied an Action
     // for it, so the component names it reads are the store row's.
     await client.storage.entities.set({
       id: docId,

@@ -224,7 +224,7 @@ const recordOf = (
   ...overrides,
 });
 
-describe("replica: durable fold", () => {
+describe("replica: durable apply", () => {
   it("materializes a put into the base and the model index", () => {
     const replica = createReplica();
     expect(
@@ -682,7 +682,7 @@ describe("replica: durable fold", () => {
     expect(replica.iterate("note")).toEqual([]);
   });
 
-  it("folds only the delta, so a re-delivered put cannot revert a newer patch", () => {
+  it("applies only the delta, so a re-delivered put cannot revert a newer patch", () => {
     const replica = createReplica();
     const base = put({
       actionId: "a_1",
@@ -925,7 +925,7 @@ describe("replica: orphan reconciliation (#475)", () => {
 });
 
 describe("replica: load and toRecord", () => {
-  it("loads a record and folds the tail to match an incremental fold", () => {
+  it("loads a record and applies the tail to match an incremental apply", () => {
     const incremental = createReplica();
     ingest(
       incremental,
@@ -1017,7 +1017,7 @@ describe("replica: load and toRecord", () => {
 /**
  * #977's acceptance fixture, one log every test below replays: a map-shaped
  * body (removable by shape), an `ebb/link` edge, an `ebb/membership` row, and a
- * tombstone. The log is delivered in gsn order, so folding it is a plain
+ * tombstone. The log is delivered in gsn order, so applying it is a plain
  * replay.
  */
 const snapshotLog = (): readonly Action[] => [
@@ -1046,7 +1046,7 @@ const snapshotLog = (): readonly Action[] => [
   remove({ actionId: "a_remove", updateId: "u_remove", entityId: "e_gone", gsn: 5, ms: 50 }),
 ];
 
-/** Fold `log` into `replica`, each Action at its index plus one. */
+/** Apply `log` to `replica`, each Action at its index plus one. */
 const replay = (replica: Replica, log: readonly Action[]): void => {
   log.forEach((write, index) => ingest(replica, write, index + 1));
 };
@@ -1121,10 +1121,10 @@ describe("replica: the row-list snapshot (#977)", () => {
     expect(await observable(hydrated, models)).toEqual(await observable(fromZero, models));
   });
 
-  it("folds the tail past the snapshot into the same view as the full replay", async () => {
+  it("applies the tail past the snapshot into the same view as the full replay", async () => {
     const full = open();
     replay(full, snapshotLog());
-    // The snapshot is taken partway through the log, then the tail is folded
+    // The snapshot is taken partway through the log, then the tail is applied
     // into the incremental replica and the hydrated one alike.
     const head = open();
     const log = snapshotLog();
@@ -1492,7 +1492,7 @@ describe("replica: a write keeps the carried set it did not name (#973)", () => 
 });
 
 describe("replica: change signal", () => {
-  it("notifies after an observable fold settles and stops on unsubscribe", () => {
+  it("notifies after an observable apply settles and stops on unsubscribe", () => {
     const replica = createReplica();
     let fired = 0;
     const unsub = replica.subscribe(() => {
@@ -2045,7 +2045,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
     expect(replica.revision).toBe(revision);
   });
 
-  it("retries the store after a read rejects, and folds the writes that waited", async () => {
+  it("retries the store after a read rejects, and applies the writes that waited", async () => {
     // `note/title` is held, `note/body` is not: a wedged read must lose neither
     // the held write that lands behind it nor the next attempt at the body.
     const stored = entity({
@@ -2484,7 +2484,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
     expect(replica.get("doc_1")).toBeUndefined();
   });
 
-  it("does not read or lease a held component", async () => {
+  it("does not read or hold a component of an absent row", async () => {
     const replica = createReplica();
 
     expect(await replica.read("e_1", ["todo/title"])).toBeNull();
@@ -2499,7 +2499,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
     });
   });
 
-  it("keeps a component's value while its claim lives, and drops it when the fold detaches it", async () => {
+  it("keeps a component's value while its claim lives, and drops it when the apply detaches it", async () => {
     const rows = { doc_1: documentRow("doc_1") };
     const replica = createReplica({ readComponent: reader(rows) });
     await replica.read("doc_1", ["document/text"]);
@@ -2533,7 +2533,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
     });
   });
 
-  it("keeps folding live updates into a read row", async () => {
+  it("keeps applying live updates into a read row", async () => {
     const rows = { doc_1: documentRow("doc_1") };
     const replica = createReplica({ readComponent: reader(rows) });
     await replica.read("doc_1", ["document/text"]);
@@ -2572,7 +2572,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
       7,
     );
 
-    // Nothing declares the component's residency, so the value the log folded
+    // Nothing declares the component's residency, so the value the log applied
     // is the replica's: it becomes a placeholder row and enters the set.
     expect(replica.get("doc_1")?.data.fields.text).toEqual(leaf("cold", "u_cold", 7));
     expect(replica.get("doc_1")?.exists).toBe(false);
@@ -2660,7 +2660,7 @@ describe("replica: a row a read installs from the store (#500)", () => {
     await replica.read("doc_1", ["document/text"]);
 
     // The record is a snapshot of the materialized view, not a durability
-    // claim: what a read installed is on the row exactly as a folded value is.
+    // claim: what a read installed is on the row exactly as an applied value is.
     // The record is written in the index's ascending id order.
     expect(replica.toRecord().entries).toEqual([
       entryOf(documentRow("doc_1")),
@@ -3507,9 +3507,9 @@ describe("replica: the persisted record (#943)", () => {
     ]);
   });
 
-  it("writes the same record whether a value was folded or read back from the store", async () => {
-    const folded = createReplica();
-    sequence(folded);
+  it("writes the same record whether a value was applied or read back from the store", async () => {
+    const applied = createReplica();
+    sequence(applied);
 
     // The same sequence, but the row is evicted and read back from the store:
     // how a value became resident is not part of what the record persists.
@@ -3530,7 +3530,7 @@ describe("replica: the persisted record (#943)", () => {
     await readBack.read("note_1", ["note/title", "note/body"]);
 
     const after = readBack.toRecord();
-    const before = folded.toRecord();
+    const before = applied.toRecord();
     expect(after.entries).toEqual(before.entries);
   });
 });
@@ -3629,7 +3629,7 @@ describe("replica: residency follows the claim (#943)", () => {
     }
   });
 
-  it("does not re-read, or expire, a component the log folded", async () => {
+  it("does not re-read, or expire, a component the log applied", async () => {
     vi.useFakeTimers();
     try {
       const reads: string[] = [];

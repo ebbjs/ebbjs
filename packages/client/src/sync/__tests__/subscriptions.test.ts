@@ -2,7 +2,7 @@
  * Unit tests for the subscription registry (#937).
  *
  * One registry holds every live query and row subscription: its read set, its
- * own subscription revision, the leases its dependencies need, and whether it is
+ * own subscription revision, the holds its dependencies need, and whether it is
  * still live. Claims are refcounted by `(row, component)`, so two
  * subscriptions reading one value share it, and a claim is released — starting
  * the residency grace period — when the subscription ends.
@@ -377,7 +377,7 @@ describe("subscription registry: entries", () => {
     expect(replica.isComponentResident("doc_1", LAZY)).toBe(true);
   });
 
-  it("shares one value and one lease between two subscriptions on one component", async () => {
+  it("shares one value and one hold between two subscriptions on one component", async () => {
     const { replica, subscriptions } = harness();
     await replica.read("doc_1", [LAZY]);
     const query = subscriptions.open({
@@ -854,8 +854,8 @@ describe("subscription registry: consumer-supplied index keys (#1007)", () => {
     await flushTasks();
 
     // Claims did not move, so nothing was acquired, no claim was released, and
-    // the entry's lease bookkeeping is what it was: a key-only call is a
-    // re-index, never a re-lease.
+    // the entry's hold bookkeeping is what it was: a key-only call is a
+    // re-index, never a re-hold.
     expect(acquire).not.toHaveBeenCalled();
     expect(replica.stats().residency).toEqual(residency);
     expect(held.dependencies).toEqual([{ id: "doc_1", components: [LAZY] }]);
@@ -974,7 +974,7 @@ describe("subscription registry: consumer-supplied index keys (#1007)", () => {
     file(replica, "eg_1", "doc_1", "grp_1", 3);
     expect(seen).toEqual(["row", "row"]);
 
-    // A claims-only `depend` still re-leases the row's components.
+    // A claims-only `depend` still re-holds the row's components.
     const acquire = vi.spyOn(replica, "hold");
     row.depend([{ id: "doc_1", components: ["document/title"] }]);
     await flushTasks();
@@ -1153,7 +1153,7 @@ describe("subscription registry at the client seam", () => {
     expect(client.subscriptions.stats().live).toBe(0);
   });
 
-  it("leases the components a row subscription's read selected until it unsubscribes", async () => {
+  it("holds the components a row subscription's read selected until it unsubscribes", async () => {
     const client = mkClient({ residencyTtlMs: 0 });
     await callApplyAction(
       client,
@@ -1164,7 +1164,7 @@ describe("subscription registry at the client seam", () => {
     const row = await client.note.get("note_1");
     expect(row?.body).toBe("300 KB");
     // The row is fully resident, so the read installed nothing and claimed
-    // nothing: there was no value for a lease to keep.
+    // nothing: there was no value for a hold to keep.
     expect(client.replicaStats.residency).toMatchObject({ held: 0, inGrace: 0 });
 
     const off = row!.subscribe(() => {});
@@ -1224,13 +1224,13 @@ describe("subscription registry at the client seam", () => {
 });
 
 /**
- * The dev-only lease watchdog (#944). A subscription that never lets go is the
+ * The dev-only hold watchdog (#944). A subscription that never lets go is the
  * one leak a refcounted, uncapped residency model cannot heal by itself, so the
  * registry reports two shapes of it instead: a live entry whose claim set has
  * not moved for the watchdog horizon, and a `close()` that leaves live readers
  * behind.
  */
-describe("subscription registry: the lease watchdog (#944)", () => {
+describe("subscription registry: the hold watchdog (#944)", () => {
   const HORIZON_MS = 5 * 60_000;
 
   /** A live row entry over the seeded document, on a registry with a spy sink. */
@@ -1261,7 +1261,7 @@ describe("subscription registry: the lease watchdog (#944)", () => {
     const [message] = warn.mock.calls[0] as [string];
     // The report names the reader and how long it has been quiet, so a
     // developer can find the component that owns it.
-    expect(message).toContain("lease watchdog");
+    expect(message).toContain("hold watchdog");
     expect(message).toContain("doc_1");
     expect(message).toContain(String(HORIZON_MS / 1000));
   });

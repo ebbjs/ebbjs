@@ -2,7 +2,7 @@
  * Component selection on reads (#940).
  *
  * One declaration decides three things: the fields a read projects, the
- * components it leases, and the components whose changes invalidate its result.
+ * components it holds, and the components whose changes invalidate its result.
  * `select` names model fields only; the components are `ebb/link`, the joined
  * targets, and the predicate/order fields the planner adds — never selected by
  * the caller. Membership is no component of a read: it is the relation a
@@ -32,7 +32,7 @@ export type Selection<TFields extends Record<string, unknown> = Record<string, u
 
 /**
  * What a read selected, lowered to pure data. `fields` is kept as declared so
- * the projection has the caller's order; `components` is what the read leases
+ * the projection has the caller's order; `components` is what the read holds
  * and invalidates on. Both are empty for `.select({})`, which returns only the
  * structural keys.
  */
@@ -103,10 +103,10 @@ export const selectionFieldKeys = <TFields extends Record<string, TSchema>>(
 };
 
 /**
- * The components a read's selection leases before any predicate, order, or
+ * The components a read's selection holds before any predicate, order, or
  * join is added. A read with no selection reads its source whole; a value view
  * seeds the component it projects; `.select({})` names none, so it projects
- * and leases nothing — the same rule the builder's page acquisition applies.
+ * and holds nothing — the same rule the builder's page acquisition applies.
  */
 export const selectionBase = (query: Query): readonly string[] => {
   if (query.selected !== undefined) return query.selected.components;
@@ -145,7 +145,7 @@ export interface StructuralReads {
   readonly indices: readonly IndexDependency[];
   /**
    * Components the indices replace as the dispatcher's match key. The read set
-   * still names them — they are what the result leases and re-checks — but
+   * still names them — they are what the result holds and re-checks — but
    * dispatch leaves them to a resolver, which is narrower (or, when it cannot
    * resolve a change, exactly as broad).
    */

@@ -99,7 +99,7 @@ export interface Query {
   /** One-level `with(...)` projections applied after the plan narrows rows. */
   readonly joins: readonly Join[];
   /**
-   * The fields this read projects and the components it leases. Absent reads
+   * The fields this read projects and the components it holds. Absent reads
    * the whole row; `{ fields: [], components: [] }` returns only the structural
    * keys (`id`, and `groupIds` on a query row).
    */

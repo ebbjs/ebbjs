@@ -229,7 +229,7 @@ export interface SyncClientOptions<
   /** Maximum reconnect backoff in ms. Defaults to 60000. */
   reconnectMaxMs?: number;
   /**
-   * Number of durable Actions folded between persisted-replica saves.
+   * Number of durable Actions applied between persisted-replica saves.
    * Defaults to 100. A non-positive value disables the count trigger; the
    * interval below still bounds the log tail.
    */
@@ -247,7 +247,7 @@ export interface SyncClientOptions<
    * `DEFAULT_RESIDENCY_TTL_MS` (60s). A non-positive or non-finite value
    * disables expiry: a released value stays resident until a later read claims
    * it, and an inactive result keeps both its result and its claims until a
-   * remount of the same read or `close()`. A leased value is never released by
+   * remount of the same read or `close()`. A held value is never released by
    * the TTL.
    */
   residencyTtlMs?: number;

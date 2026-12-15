@@ -244,7 +244,7 @@ export interface ReplicaLoadReport {
   readonly recordEntities: number;
   /** Log entries replayed after the record's position. */
   readonly tailEntries: number;
-  /** Updates folded from those entries. */
+  /** Updates applied from those entries. */
   readonly tailActions: number;
   /** Durable outbox entries overlaid on the hydrated base. */
   readonly outboxEntries: number;
@@ -326,7 +326,7 @@ export class SyncClient<
   /**
    * Every live query and row subscription (#937): one entry each, with its own
    * revision cursor and the residency claims its dependencies need. Dispatch
-   * and lease ownership live here. A released query result goes inactive rather
+   * and hold ownership live here. A released query result goes inactive rather
    * than away, keeping its result and claims for the one residency TTL, so the
    * registry is also where a remount finds it.
    */
@@ -340,7 +340,7 @@ export class SyncClient<
   readonly presence: PresenceApi<PresenceChannelsOf<R>>;
   /**
    * The runtime behind {@link presence}. The client owns it because the stream
-   * does: `handleSSEEvent` folds every `presence` packet in before the
+   * does: `handleSSEEvent` routes every `presence` packet to it before the
    * subscriber sees it, and {@link closeStream} drops the peers because a
    * disconnected client cannot know its peer set.
    */
@@ -519,15 +519,15 @@ export class SyncClient<
    */
   private readonly groupListing: GroupListing;
   /**
-   * How far each group's seeded base folded, by group id. A delivered Action
-   * above every group's bound cannot have been folded by a listing seed, so
+   * How far each group's seeded base reached, by group id. A delivered Action
+   * above every group's bound cannot have been applied by a listing seed, so
    * the per-row guard can skip the provenance lookup.
    */
   private readonly seededThrough = new Map<string, number>();
   /**
-   * Highest listing-seed position folded into each row, by entity id. A row
+   * Highest listing-seed position applied to each row, by entity id. A row
    * is only protected from a re-delivered `put`/`delete` when its own seed
-   * folded that position; the delivering group's bound is not enough, because
+   * applied that position; the delivering group's bound is not enough, because
    * a shared row can be seeded by a different group's listing.
    */
   private readonly seededEntityThrough = new Map<string, number>();
@@ -535,7 +535,7 @@ export class SyncClient<
   private replicaHydration: Promise<void> | null = null;
   /** True once {@link loadReplica} completed, so synchronous readers can run. */
   private replicaHydrated = false;
-  /** Durable Actions folded since the last persisted-replica save. */
+  /** Durable Actions applied since the last persisted-replica save. */
   private replicaActionsSinceSave = 0;
   /** Periodic save timer; armed by the first unsaved Action. */
   private replicaSaveTimer: unknown = null;
@@ -921,7 +921,7 @@ export class SyncClient<
     };
 
     // A rejected cursor means the server's log no longer holds a window the
-    // client's bases folded, so every group's base is suspect: reset the
+    // client's bases applied, so every group's base is suspect: reset the
     // local sync state (keeping the outbox) and let each subscribed group
     // re-seed. Every group is reset, not just the rejected one, because the
     // append-only log cannot forget one group's seeded rows.
@@ -1522,9 +1522,9 @@ export class SyncClient<
   }
 
   /**
-   * The entity's materialized row as of one Action, folding the local log
+   * The entity's materialized row as of one Action, applying the local log
    * through and including it. `null` when the log holds no such Action for
-   * the entity, or when the fold never produced a row at that point (a
+   * the entity, or when applying never produced a row at that point (a
    * `patch` or `delete` with no earlier base).
    *
    * A tombstoned row keeps its fields and its `deleted_hlc`; this is the
@@ -1667,7 +1667,7 @@ export class SyncClient<
     if (this.writingStore() && tail.length > 0) {
       // The log append and the row-store write are separate durable writes, so
       // a crash can leave the log ahead of the store. The writer repairs that
-      // gap before it folds the tail, so no published revision outruns the
+      // gap before it applies the tail, so no published revision outruns the
       // components it names (#970). Re-applying an already-applied Update is a
       // no-op under the store's merge rule.
       await this.storage.entities.writeComponents(
@@ -2661,7 +2661,7 @@ export class SyncClient<
    * that may have fields the local schema doesn't know about is the
    * common case. The action still materializes regardless.
    *
-   * After the action lands in the action log it is folded into the
+   * After the action lands in the action log it is applied to the
    * replica, whose change listener wakes the results view and row watchers
    * (#512). The `storage.entities` shim keeps its materialize-on-read
    * contract for the remaining internal readers.
@@ -2675,7 +2675,7 @@ export class SyncClient<
     if (action.hlc !== undefined) {
       this.mergeRemoteHLC(action.hlc);
     }
-    const delivered = await this.withoutFoldedUpdates(action);
+    const delivered = await this.withoutAppliedUpdates(action);
     if (delivered.updates.length > 0) {
       const logged = await this.storage.actions.append(delivered);
       this.replica.ingest(logged.action, logged.added, logged.position);
@@ -2704,18 +2704,18 @@ export class SyncClient<
 
   /**
    * Drop the Updates of a delivered Action that its target row already
-   * folded.
+   * applied.
    *
    * A listing seed stamps each base `put` with the entity's true log
-   * position, so the tail then re-delivers Actions at or below it. Folding
+   * position, so the tail then re-delivers Actions at or below it. Applying
    * one would rewrite the row with an older state — a full-replacement
    * `put` above all — until (or unless) the Action that produced the newer
    * state arrives again. `patch` is left alone: it merges field by field by
-   * HLC, so folding an older one cannot regress the row and can supply
+   * HLC, so applying an older one cannot regress the row and can supply
    * content another group's stream never carried (#473).
    *
    * The guard is row-relative and requires seed provenance: a row's
-   * `last_gsn` only means "everything at or below this is folded" when a
+   * `last_gsn` only means "everything at or below this is applied" when a
    * listing seed produced it. A log-derived row's `last_gsn` is the max of
    * this group's partial history, so an older Action from another group can
    * still carry content it lacks (#473/#475). The delivering group's bound is
@@ -2725,7 +2725,7 @@ export class SyncClient<
    * rebuilds a row from whatever the log holds, in log order, and must not
    * second-guess it.
    */
-  private async withoutFoldedUpdates(action: Action): Promise<Action> {
+  private async withoutAppliedUpdates(action: Action): Promise<Action> {
     if (action.gsn <= 0) return action;
     if (action.gsn > this.maxSeededThrough()) return action;
 
@@ -2743,7 +2743,7 @@ export class SyncClient<
         kept.push(update);
         continue;
       }
-      // The row's position is only trustworthy as "already folded" when a
+      // The row's position is only trustworthy as "already applied" when a
       // listing seed put it there: a log-derived row's `last_gsn` is the max
       // of this group's partial history, not the entity's global position.
       if (action.gsn <= (await this.seededThroughForEntity(update.subject_id))) continue;
@@ -2762,13 +2762,13 @@ export class SyncClient<
   private noteSeededAction(action: Action): void {
     if (action.actor_id !== LISTING_SEED_ACTOR_ID) return;
     for (const update of action.updates) {
-      const folded = this.seededEntityThrough.get(update.subject_id) ?? 0;
-      this.seededEntityThrough.set(update.subject_id, Math.max(folded, action.gsn));
+      const applied = this.seededEntityThrough.get(update.subject_id) ?? 0;
+      this.seededEntityThrough.set(update.subject_id, Math.max(applied, action.gsn));
     }
   }
 
   /**
-   * The highest position a listing seed folded into `entityId`.
+   * The highest position a listing seed applied to `entityId`.
    *
    * In-session seeds populate this directly. After a restart the seed Actions
    * are already in the log, so the first guarded delivery reads the row's own
@@ -2778,14 +2778,14 @@ export class SyncClient<
     const cached = this.seededEntityThrough.get(entityId);
     if (cached !== undefined) return cached;
 
-    let folded = 0;
+    let applied = 0;
     for (const candidate of await this.storage.actions.getForEntity(entityId)) {
       if (candidate.actor_id === LISTING_SEED_ACTOR_ID) {
-        folded = Math.max(folded, candidate.gsn);
+        applied = Math.max(applied, candidate.gsn);
       }
     }
-    this.seededEntityThrough.set(entityId, folded);
-    return folded;
+    this.seededEntityThrough.set(entityId, applied);
+    return applied;
   }
 
   /**

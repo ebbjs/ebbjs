@@ -4,7 +4,7 @@
  *
  * A result lives on its registry entry, not here. The registry holds one entry
  * per lowered {@link Query} and surface, and that entry is the result: its
- * snapshot, its revision, and the leases its dependencies need. This module
+ * snapshot, its revision, and the holds its dependencies need. This module
  * only drives one — it runs the source, derives the result status, and tells
  * the registry what to hold — so the lifetime question has one answer.
  *
@@ -164,7 +164,7 @@ export interface QueryResults {
  */
 interface QueryRun<T> {
   readonly surface: QuerySurface;
-  /** The lowered query, kept so a joined target's rows can be leased. */
+  /** The lowered query, kept so a joined target's rows can be held. */
   readonly query: Query;
   /** Component names this result reads, as declared by the query. */
   readonly reads: CompiledReadComponents;
@@ -341,7 +341,7 @@ export const createQueryResults = (
   const isRelevant = <T>(run: QueryRun<T>, from: Revision): boolean => {
     if (replica.revision === from) return false;
     const changes = replica.changesSince(from);
-    // An empty window on an advanced revision is a journal gap (a replica
+    // An empty change journal on an advanced revision is a gap (a replica
     // `load`), so treat it as relevant; otherwise match each change against
     // the read set, by component for content and by model for membership, or
     // against the index keys the result holds. A membership write carries no
@@ -416,7 +416,7 @@ export const createQueryResults = (
       for (const row of data as readonly Record<string, unknown>[]) {
         ids.add(row.id as string);
         // A joined target is a row this result projects too, so its values are
-        // leased exactly as a source row's are.
+        // held exactly as a source row's are.
         for (const join of run.query.joins) {
           const value = row[join.as];
           for (const target of Array.isArray(value) ? value : [value]) {

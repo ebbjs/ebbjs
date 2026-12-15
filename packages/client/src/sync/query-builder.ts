@@ -31,7 +31,7 @@
  * a store read.
  *
  * A read declares the fields it needs with `.select({...})`. The selection is
- * the projection, the lease set, and the invalidation key; system components
+ * the projection, the hold set, and the invalidation key; system components
  * (`ebb/link`, joined targets) are planner-supplied. A projecting terminal
  * narrows the ids first, then acquires the components the page projects —
  * including a store-backed source or join target — while `.count()` / `.exists()`
@@ -504,8 +504,8 @@ export interface QueryBuilder<
   hasNot(field: keyof TFields & string): QueryBuilder<TFields, TJoins, TJoined, TRow>;
   /**
    * Declare the model fields this read projects. The selection is also the
-   * lease set and the invalidation key; an unselected field is neither
-   * returned, leased, nor watched. System components are implicit and cannot
+   * hold set and the invalidation key; an unselected field is neither
+   * returned, held, nor watched. System components are implicit and cannot
    * be selected: `groupIds` is on every query row, projected from the row
    * index rather than from a selectable component; `ebb/link` is added by a
    * relationship predicate or join.
@@ -808,11 +808,11 @@ const projectionComponents = (query: Query, context: QueryContext): readonly str
   expandReads(selectionBase(query), context);
 
 /** The components a join's target rows must hold to project the join. */
-const joinLeaseComponents = (join: Join, context: QueryContext): readonly string[] =>
+const joinHoldComponents = (join: Join, context: QueryContext): readonly string[] =>
   expandReads(joinReadComponents(join), context);
 
 /**
- * Whether the page needs a lease: a selected, projected, or joined component
+ * Whether the page needs a hold: a selected, projected, or joined component
  * some row it projects does not already hold. The answer is per row, not per
  * query, so the check runs on the page the plan narrowed — a page the replica
  * already holds projects synchronously.
@@ -826,7 +826,7 @@ const pageNeedsAcquisition = (
   const source = projectionComponents(query, context);
   const joins = query.joins.map((join) => ({
     join,
-    components: joinLeaseComponents(join, context),
+    components: joinHoldComponents(join, context),
   }));
   return rows.some((row) => {
     if (source.some((component) => !context.replica.isComponentResident(row.id, component))) {
@@ -867,7 +867,7 @@ const acquirePage = async (
   if (context === undefined) return noopRelease;
   const source = projectionComponents(query, context);
   const joins = query.joins
-    .map((join) => ({ join, components: joinLeaseComponents(join, context) }))
+    .map((join) => ({ join, components: joinHoldComponents(join, context) }))
     .filter(({ components }) => components.length > 0);
   if (source.length === 0 && joins.length === 0) return noopRelease;
   const releases: Release[] = [];
