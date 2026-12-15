@@ -24,7 +24,8 @@ defmodule EbbServer.Storage.DirtyTracker do
   values, makes a model scan read only that model's rows instead of the
   whole dirty set. The mark in the index lets a clear remove exactly the
   entry it observed, and a re-mark writes the index before the primary row,
-  so a marked entity is never missing from its model's scan.
+  so a marked entity is never missing from its model's scan. Marks are
+  written by a single writer; readers only clear the exact mark they observed.
 
   ## Provisional marks
 
@@ -170,19 +171,19 @@ defmodule EbbServer.Storage.DirtyTracker do
   @spec dirty_entity_ids_for_models([String.t()], atom()) :: [String.t()]
   def dirty_entity_ids_for_models(models, dirty_set \\ @default_dirty_set_name)
       when is_list(models) do
+    models = Enum.uniq(models)
     index = index_table(dirty_set)
 
-    models
-    |> Enum.uniq()
-    |> Enum.flat_map(fn model ->
-      case :ets.info(index, :name) do
-        :undefined ->
-          []
+    case :ets.info(index, :name) do
+      :undefined ->
+        match_spec = Enum.map(models, fn model -> {{:"$1", model, :_}, [], [:"$1"]} end)
+        :ets.select(dirty_set, match_spec)
 
-        _ ->
+      _ ->
+        Enum.flat_map(models, fn model ->
           :ets.select(index, [{{model, {:"$1", :_}}, [], [:"$1"]}])
-      end
-    end)
+        end)
+    end
   end
 
   @spec dirty_entity_ids_for_model(String.t(), atom()) :: [String.t()]
@@ -197,15 +198,12 @@ defmodule EbbServer.Storage.DirtyTracker do
   defp insert_mark(dirty_set, id, nil, mark) do
     # A mark is one row per id, so a `nil` model would overwrite — and hide —
     # the model an earlier mark recorded, leaving the entity invisible to
-    # `dirty_entity_ids_for_model/2`. Update the mark alone and keep whatever
-    # model the row already carries; `insert_new` covers an id with no mark
-    # yet, and losing that race re-runs the model-preserving update.
-    index = index_table(dirty_set)
-
+    # `dirty_entity_ids_for_model/2`. Keep whatever model the row carries; a
+    # materializer can clear the row between the lookup and the update, so
+    # restore it with that model, or retry if another mark claimed the id.
     case :ets.lookup(dirty_set, id) do
       [{^id, model, old_mark}] ->
-        replace_index_mark(index, id, {model, old_mark}, model, mark)
-        :ets.update_element(dirty_set, id, {3, mark})
+        update_existing_mark(dirty_set, id, model, old_mark, mark)
 
       [] ->
         unless :ets.insert_new(dirty_set, {id, nil, mark}) do
@@ -224,6 +222,22 @@ defmodule EbbServer.Storage.DirtyTracker do
     replace_index_mark(index, id, lookup_mark(dirty_set, id), model, mark)
     :ets.insert(dirty_set, {id, model, mark})
     :ok
+  end
+
+  defp update_existing_mark(dirty_set, id, model, old_mark, mark) do
+    index = index_table(dirty_set)
+    replace_index_mark(index, id, {model, old_mark}, model, mark)
+
+    unless :ets.update_element(dirty_set, id, {3, mark}) do
+      restore_cleared_mark(dirty_set, index, id, model, mark)
+    end
+  end
+
+  defp restore_cleared_mark(dirty_set, index, id, model, mark) do
+    unless :ets.insert_new(dirty_set, {id, model, mark}) do
+      delete_index_mark(index, model, id, mark)
+      insert_mark(dirty_set, id, nil, mark)
+    end
   end
 
   defp lookup_mark(dirty_set, id) do

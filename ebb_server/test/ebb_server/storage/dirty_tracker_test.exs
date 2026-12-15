@@ -398,6 +398,19 @@ defmodule EbbServer.Storage.DirtyTrackerTest do
 
       assert DirtyTracker.dirty_entity_ids_for_models([], dirty_set) == []
     end
+
+    test "falls back to the primary table when the model index is absent" do
+      dirty_set = :"test_primary_only_#{System.unique_integer([:positive])}"
+      :ets.new(dirty_set, [:set, :public, :named_table])
+
+      :ets.insert(dirty_set, {"todo_abc", "todo", 1})
+      :ets.insert(dirty_set, {"post_xyz", "post", 2})
+
+      assert DirtyTracker.dirty_entity_ids_for_model("todo", dirty_set) == ["todo_abc"]
+
+      assert DirtyTracker.dirty_entity_ids_for_models(["todo", "post"], dirty_set)
+             |> Enum.sort() == ["post_xyz", "todo_abc"]
+    end
   end
 
   describe "size/1" do
