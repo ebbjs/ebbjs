@@ -1,6 +1,6 @@
 defmodule EbbServer.Storage.RangeLedger do
   @moduledoc """
-  A public record of contiguous GSN ranges, and the one walk that reads it.
+  A public record of contiguous GSN ranges, and the walks that read it.
 
   A caller records the ranges some policy has *settled* and asks whether every
   GSN up to a value is covered. The ledger has no opinion about what settled
@@ -147,6 +147,41 @@ defmodule EbbServer.Storage.RangeLedger do
           _ -> false
         end
     end
+  end
+
+  @doc """
+  The GSN ranges at or below `gsn` the ledger does not cover, ascending.
+
+  `[]` means the ledger covers the prefix through `gsn`. The first range (when
+  any) starts at the first uncovered GSN, so a caller can begin its scan there
+  rather than at zero. GSN 0 is covered by convention, like `covers?/2`.
+  """
+  @spec gaps(gsn(), t() | nil) :: [{gsn(), gsn()}]
+  def gaps(gsn, _ledger) when gsn <= 0, do: []
+  def gaps(gsn, nil), do: [{1, gsn}]
+
+  def gaps(gsn, %{ranges: ranges}) do
+    {expected, gaps} =
+      ranges
+      |> :ets.tab2list()
+      |> Enum.sort()
+      |> Enum.reduce({1, []}, fn {first, last}, {expected, gaps} ->
+        cond do
+          first > gsn or last < expected ->
+            {expected, gaps}
+
+          first > expected ->
+            {max(last + 1, expected), [{expected, first - 1} | gaps]}
+
+          true ->
+            {max(last + 1, expected), gaps}
+        end
+      end)
+
+    gaps = if expected <= gsn, do: [{expected, gsn} | gaps], else: gaps
+    Enum.reverse(gaps)
+  rescue
+    ArgumentError -> [{1, gsn}]
   end
 
   @doc "The recorded ranges, ascending. Telemetry and test support."

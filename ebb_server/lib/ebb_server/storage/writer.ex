@@ -328,22 +328,36 @@ defmodule EbbServer.Storage.Writer do
 
   # Ranges above the applied set are replayed even when the log stored
   # nothing at them, because the caches may still be missing a range whose
-  # write landed and was then abandoned.
+  # write landed and was then abandoned. A gap with no stored Action is
+  # checked on its own and left unclaimed: a retired committer may still
+  # finish its write there after this scan, and a later start must be able
+  # to discover and apply it.
   defp replay_tail(applied, max_gsn, tables, rocks_name) do
-    Enum.each(action_ranges(rocks_name, max_gsn), fn {first, last} ->
-      unless AppliedRanges.applied?(last, applied) do
-        apply_replayed_range(first, last, tables, rocks_name)
-        # Recorded only now, so a replay that raises leaves the range
-        # unclaimed and the next start retries it rather than skipping it.
-        AppliedRanges.record(first, last, applied)
-      end
-    end)
+    if AppliedRanges.applied?(max_gsn, applied) do
+      :ok
+    else
+      Enum.each(AppliedRanges.gaps(max_gsn, applied), fn gap ->
+        replay_gap(gap, applied, tables, rocks_name)
+      end)
 
-    :ok
+      :ok
+    end
   end
 
-  defp action_ranges(rocks_name, max_gsn) do
-    ActionLog.read(0, max_gsn, rocks_name: rocks_name)
+  # Reading each gap directly keeps startup work proportional to what is
+  # uncovered rather than the covered tail above it. Only stored ranges whose
+  # replay returned are recorded, so an absent GSN stays visible to the next
+  # start until an Action actually lands there.
+  defp replay_gap({first, last}, applied, tables, rocks_name) do
+    action_ranges(rocks_name, first, last)
+    |> Enum.each(fn {from, to} ->
+      apply_replayed_range(from, to, tables, rocks_name)
+      AppliedRanges.record(from, to, applied)
+    end)
+  end
+
+  defp action_ranges(rocks_name, from_gsn, to_gsn) do
+    ActionLog.read(from_gsn, to_gsn, rocks_name: rocks_name)
     |> Enum.map(& &1["gsn"])
     |> Enum.reduce([], fn gsn, acc ->
       case acc do

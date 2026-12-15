@@ -78,6 +78,16 @@ defmodule EbbServer.Storage.RangeLedgerTest do
     assert RangeLedger.ranges(ctx.ledger) == [{1, 9}]
   end
 
+  test "gaps lists what the covered prefix does not reach", ctx do
+    :ok = RangeLedger.record(0, 1, ctx.ledger)
+    :ok = RangeLedger.record(3, 5, ctx.ledger)
+    :ok = RangeLedger.record(8, 9, ctx.ledger)
+
+    assert RangeLedger.gaps(9, ctx.ledger) == [{2, 2}, {6, 7}]
+    assert RangeLedger.gaps(5, ctx.ledger) == [{2, 2}]
+    assert RangeLedger.gaps(9, RangeLedger.open(:missing_ledger)) == [{1, 9}]
+  end
+
   test "a restart of the owner starts empty", ctx do
     :ok = RangeLedger.record(1, 10, ctx.ledger)
     assert RangeLedger.covers?(10, ctx.ledger)

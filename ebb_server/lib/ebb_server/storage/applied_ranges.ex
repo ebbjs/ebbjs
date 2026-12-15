@@ -71,6 +71,16 @@ defmodule EbbServer.Storage.AppliedRanges do
   @spec applied?(RangeLedger.gsn(), RangeLedger.t() | nil) :: boolean()
   def applied?(gsn, applied), do: RangeLedger.covers?(gsn, applied)
 
+  @doc """
+  The GSN ranges at or below `gsn` the record does not cover, ascending.
+
+  The first range starts at the first GSN a replay has to consider.
+  """
+  @spec gaps(RangeLedger.gsn(), RangeLedger.t() | nil) :: [
+          {RangeLedger.gsn(), RangeLedger.gsn()}
+        ]
+  def gaps(gsn, applied), do: RangeLedger.gaps(gsn, applied)
+
   @doc "The recorded ranges, ascending. Telemetry and test support."
   @spec ranges(RangeLedger.t() | nil) :: [{RangeLedger.gsn(), RangeLedger.gsn()}]
   def ranges(applied), do: RangeLedger.ranges(applied)
