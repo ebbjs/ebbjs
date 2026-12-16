@@ -1180,10 +1180,6 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     return row !== null && row.data.fields[componentField(component)] !== undefined;
   };
 
-  /** Whether the replica holds a value for every component `row` carries. */
-  const fullyResident = (row: Entity): boolean =>
-    componentsOf(row).every((component) => isComponentResident(row.id, component));
-
   const residentComponents = (id: string): readonly string[] => {
     const row = viewOf(id);
     return row === null ? [] : componentsOf(row);
@@ -1288,7 +1284,6 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       return base === undefined ? (viewOf(id) ?? undefined) : (base.row ?? undefined);
     },
     iterate,
-    fullyResident,
     read,
     hold,
     isComponentResident,

@@ -83,12 +83,16 @@ import type { IndexRows } from "../internal/reverse-index";
  * record and deletes the `replica` / `replicaCursor` snapshot stores (issue
  * #1038): a row written before the stamp home cannot answer the versions a
  * cold start needs without reading map-valued bodies, and the saved snapshot
- * is no longer read. None of these shapes can be read out of the previous one,
- * so a database below any of them is discarded at open.
+ * is no longer read. Version 22 deletes the entity-store mirror's optimistic
+ * writes (issue #981): a pre-v22 database can carry unconfirmed rows the mirror
+ * wrote into `rows` / `components` with no log provenance, indistinguishable
+ * from committed rows once the mirror is deleted. None of these shapes can be
+ * read out of the previous one, so a database below any of them is discarded
+ * at open.
  * Bump this when adding or changing object stores, or when a persisted row
  * shape changes.
  */
-export const EBB_SCHEMA_VERSION = 21;
+export const EBB_SCHEMA_VERSION = 22;
 
 /**
  * The IndexedDB database name an adapter opens when the caller passes none.
@@ -185,6 +189,13 @@ export const RESET_VERSIONS: readonly ResetGate[] = Object.freeze([
       "`replicaCursor` snapshot stores were deleted: a stored row without the versions cannot " +
       "answer a cold start without reading map-valued bodies, and the saved snapshot is no " +
       "longer read (issue #1038)",
+  },
+  {
+    version: 22,
+    reason:
+      "the entity-store mirror's optimistic writes were deleted: a pre-v22 database can " +
+      "carry unconfirmed rows written with no log provenance, indistinguishable from " +
+      "committed rows once the mirror is gone (issue #981)",
   },
 ]);
 

@@ -26,6 +26,7 @@ const PRE_ROW_LIST_SCHEMA_VERSION = 17;
 const PRE_COMPONENT_STORE_SCHEMA_VERSION = 18;
 const PRE_DIRTY_TRACKER_SCHEMA_VERSION = 19;
 const PRE_SNAPSHOT_REMOVAL_SCHEMA_VERSION = 20;
+const PRE_OPTIMISTIC_MIRROR_SCHEMA_VERSION = 21;
 
 interface LegacyStoredAction extends Action {
   subject_ids: readonly string[];
@@ -58,6 +59,7 @@ interface LegacyDBSchema extends DBSchema {
     value: { id: string; format: number; position: number; revision: number };
   };
   rows: { key: string; value: unknown };
+  components: { key: [string, string]; value: unknown; indexes: { component: string } };
 }
 
 const createLegacyStores = (
@@ -80,6 +82,12 @@ const createLegacyStores = (
     database.createObjectStore("replicaCursor", { keyPath: "id" });
   }
   if (version >= 20) database.createObjectStore("rows", { keyPath: "id" });
+  if (version >= 21) {
+    const components = database.createObjectStore("components", {
+      keyPath: ["id", "component"],
+    });
+    components.createIndex("component", "component");
+  }
 };
 
 /** Every store the current version opens with. */
@@ -326,6 +334,59 @@ describe("IndexedDB v18 → v19 per-component access reset", () => {
     await expectEmptyCurrentSchema(upgraded);
     expect(await upgraded.count("rows")).toBe(0);
     expect(await upgraded.count("components")).toBe(0);
+  });
+});
+
+describe("IndexedDB v21 → v22 optimistic-mirror reset", () => {
+  it("discards a v21 database rather than reading mirrored optimistic rows as committed", async () => {
+    const dbName = legacyDbName();
+    const action = buildPutAction();
+    const outboxEntry = {
+      action,
+      status: "pending" as const,
+      enqueuedAtHlc: action.hlc,
+      basedOnGsn: 0,
+    };
+
+    const v21 = await openDB<LegacyDBSchema>(dbName, PRE_OPTIMISTIC_MIRROR_SCHEMA_VERSION, {
+      upgrade: createLegacyStores,
+    });
+    // An optimistic row the old entity-store mirror wrote ahead of its Action:
+    // it carries no log provenance to tell it from a committed row once the
+    // mirror is gone.
+    await v21.put("rows", {
+      id: "todo_1",
+      model: "todo",
+      exists: true,
+      created_hlc: action.hlc,
+      updated_hlc: action.hlc,
+      deleted_hlc: null,
+      last_gsn: 0,
+      componentVersions: { "todo/title": 1 },
+    });
+    await v21.put("components", {
+      id: "todo_1",
+      component: "todo/title",
+      value: { value: "optimistic title", update_id: "u_local", hlc: action.hlc },
+    });
+    await v21.put("cursors", { groupId: "group_1", cursor: 42 });
+    await v21.put("outbox", outboxEntry);
+    await v21.put("sequence", { id: ACTION_POSITION_SEQUENCE_ID, value: 1 });
+    expect(await v21.count("rows")).toBe(1);
+    expect(await v21.count("components")).toBe(1);
+    expect(await v21.count("outbox")).toBe(1);
+    v21.close();
+
+    const upgraded = await openDB<EbbDBSchema>(dbName, EBB_SCHEMA_VERSION, {
+      upgrade: createEbbStores,
+    });
+
+    await expectEmptyCurrentSchema(upgraded);
+    expect(await upgraded.get("rows", "todo_1")).toBeUndefined();
+    expect(await upgraded.count("components")).toBe(0);
+    expect(await upgraded.get("cursors", "group_1")).toBeUndefined();
+    expect(await upgraded.get("outbox", action.id)).toBeUndefined();
+    expect(await createIndexedDBActionLog(upgraded).lastPosition()).toBe(0);
   });
 });
 

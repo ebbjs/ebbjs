@@ -134,7 +134,6 @@ Permitting it costs more than the type:
 
 | Thing                                                        | Why it exists                                                      | Deleted by                       |
 | ------------------------------------------------------------ | ------------------------------------------------------------------ | -------------------------------- |
-| `storeRows`, `fullyResident`                                 | A row could have values the replica did not hold                   | #981                             |
 | `replica` and `storage.entities.queryBy*` both serve reads   | The per-component store and the row index are both live            | #980, #981                       |
 | `isAlwaysResident`'s unnamed `ebb/` check                    | The shape rule, before ADR 0007 named and tested it                | #975                             |
 | Optional delta parts, `IndexResolver`'s `null`, `byIndexAll` | This decision's starting point                                     | #1024, #1025                     |

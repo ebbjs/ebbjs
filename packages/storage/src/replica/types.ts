@@ -323,13 +323,6 @@ export interface Replica {
    */
   iterate(model: string): readonly Entity[];
   /**
-   * Whether the replica holds a value for every component `row` carries. Asked
-   * of a row read from the local store, it answers whether the replica's own
-   * copy is complete — the rule that keeps a partial copy from standing in for
-   * the store's row.
-   */
-  fullyResident(row: Entity): boolean;
-  /**
    * Read one row for projection: install the named components the replica does
    * not hold, holding each for the duration of the read and releasing it
    * before returning. A released removable value stays resident for one
