@@ -3243,6 +3243,7 @@ export function createClient<
   // The action runtime's two halves: what it commits through, and the
   // local state its verbs resolve against after the callback returns.
   const actionCap: ActionCapability = {
+    hydrate: () => client.hydrateReplica(),
     registry: client.registry,
     submitRelationshipUpdates: client.submitRelationshipUpdates.bind(client),
     freshHlc: () => client.freshHlc(),

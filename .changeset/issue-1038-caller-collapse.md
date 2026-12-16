@@ -17,7 +17,10 @@ the full carried set while reading only the requested component.
 
 Permission predicates are the explicit exception: committed rows, memberships
 and grants are read from the durable store so local checks answer for rows
-outside the resident scope. The path-ledger test pins the read model each
+outside the resident scope. Draft verbs hydrate the replica through the action
+capability before resolving reads, so a cold client resolves its membership
+and relationship targets against the durable view rather than an empty index.
+The path-ledger test pins the read model each
 client path consults, and a local oxlint rule (`read-model/no-store-query-by`)
 bans `*.entities.queryBy*` reads outside the storage package's own tests and
 the permission predicate.
