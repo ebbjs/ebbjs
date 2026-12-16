@@ -225,6 +225,8 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
    * one goes away, and a row's map goes with its last entry.
    */
   const inFlightReads = new Map<string, Map<string, PendingRead>>();
+  /** Carried-set reads in flight for rows whose entry is not in the index yet. */
+  const inFlightCarried = new Map<string, Promise<CarriedSet | null>>();
   /** Updates that landed for a row while a cold read was in flight. */
   const pendingWrites = new Map<string, BufferedUpdate[]>();
   let journal: ReplicaChange[] = [];
@@ -261,6 +263,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       for (const pending of reads.values()) pending.cancelled = true;
       inFlightReads.delete(id);
     }
+    inFlightCarried.delete(id);
     pendingWrites.delete(id);
   };
 
@@ -277,7 +280,9 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
 
   /** Drop every read in flight, so no result lands in a replaced view. */
   const cancelAllReads = (): void => {
-    for (const id of inFlightReads.keys()) cancelReadsFor(id);
+    for (const id of new Set([...inFlightReads.keys(), ...inFlightCarried.keys()])) {
+      cancelReadsFor(id);
+    }
   };
 
   /** Append one content change: the values of a row that stayed in its set. */
@@ -1041,7 +1046,12 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
    * Install a read. A known component is a residency move; an unknown one is a
    * store install that derives a whole entry.
    */
-  const installComponent = (id: string, component: string, loaded: Entity): boolean => {
+  const installComponent = (
+    id: string,
+    component: string,
+    loaded: Entity,
+    carried?: CarriedSet,
+  ): boolean => {
     const field = componentField(component);
     const adopted = withAdoptedMapFields(loaded);
     const value = adopted.data.fields[field];
@@ -1094,10 +1104,10 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     // The adopted row fills in what it brings; it does not drop a component the
     // row already carried, whose value may simply not be in memory.
     if (overlaidBase.has(id)) {
-      overlaidBase.set(id, baseAfter(base ?? NO_CARRIED, row, NO_WRITTEN, []));
+      overlaidBase.set(id, baseAfter(base ?? carried ?? NO_CARRIED, row, NO_WRITTEN, []));
       deriveIndex(id);
     } else {
-      setIndexedRow(id, row, base ?? NO_CARRIED);
+      setIndexedRow(id, row, base ?? carried ?? NO_CARRIED);
     }
     replayBufferedWrites(id);
     notify();
@@ -1109,6 +1119,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     reads: Map<string, PendingRead>,
     id: string,
     component: string,
+    carried?: CarriedSet,
   ): PendingRead => {
     const pending: PendingRead = { cancelled: false, promise: Promise.resolve() };
     reads.set(component, pending);
@@ -1123,7 +1134,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
         if (pending.cancelled) return;
         // A read that installs nothing still leaves the writes that waited
         // behind it: they are content, and none of them may be dropped.
-        const installed = loaded !== null && installComponent(id, component, loaded);
+        const installed = loaded !== null && installComponent(id, component, loaded, carried);
         if (!installed && replayBufferedWrites(id)) notify();
       } catch (thrown) {
         if (replayBufferedWrites(id)) notify();
@@ -1131,6 +1142,25 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       }
     })();
     return pending;
+  };
+
+  /**
+   * Read the carried set of a row whose entry is not in the index yet. Returns
+   * `null` when the row is absent.
+   */
+  const ensureCarried = async (id: string): Promise<CarriedSet | null> => {
+    if (index.get(id) !== undefined || options?.readCarried === undefined) return null;
+    let reading = inFlightCarried.get(id);
+    if (reading === undefined) {
+      reading = options.readCarried(id);
+      inFlightCarried.set(id, reading);
+      void reading
+        .finally(() => {
+          if (inFlightCarried.get(id) === reading) inFlightCarried.delete(id);
+        })
+        .catch(() => {});
+    }
+    return reading;
   };
 
   /**
@@ -1144,9 +1174,15 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       // A resident value is shared, not re-read; holding it refreshes its
       // grace period, which is what makes a remount inside the TTL free.
       if (isComponentResident(id, component)) return;
+      let carried: CarriedSet | undefined;
+      if (index.get(id) === undefined && options?.readCarried !== undefined) {
+        const loaded = await ensureCarried(id);
+        if (loaded === null) return;
+        carried = loaded;
+      }
       let reads = inFlightReads.get(id);
       if (reads === undefined) inFlightReads.set(id, (reads = new Map()));
-      const pending = reads.get(component) ?? startRead(reads, id, component);
+      const pending = reads.get(component) ?? startRead(reads, id, component, carried);
       await pending.promise;
     } finally {
       release();

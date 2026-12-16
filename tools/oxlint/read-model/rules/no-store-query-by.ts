@@ -20,16 +20,17 @@ function memberName(node: {
 }
 
 /**
- * Ban `*.entities.queryBy*` reads outside the storage package. "Which rows
- * carry component X?" is the replica row index's question (#1038); the store's
- * query-by methods remain only for the store's own tests.
+ * Ban `*.entities.queryBy*` reads outside the storage package and the
+ * store-backed permission predicate. "Which rows carry component X?" is the
+ * replica row index's question (#1038), except for a predicate that must
+ * answer outside the resident scope.
  */
 export const noStoreQueryByRule = defineRule({
   meta: {
     type: "problem",
     docs: {
       description:
-        "Disallow entity-store queryBy* index reads outside the storage package in favor of the replica row index.",
+        "Disallow entity-store queryBy* index reads outside storage and the permission predicate in favor of the replica row index.",
     },
     messages: {
       noStoreQueryBy:

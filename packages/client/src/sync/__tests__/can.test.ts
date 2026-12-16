@@ -222,6 +222,51 @@ describe("client.can — per-entity form", () => {
     });
   });
 
+  it("keeps committed memberships when a row is outside the resident replica scope", async () => {
+    const { client } = await mkClient([
+      ["g_1", []],
+      ["g_2", ["todo.update"]],
+    ]);
+    await setRow(client, entityRow("todo_1", "todo", {}));
+    await setRow(
+      client,
+      platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
+    );
+    await setRow(
+      client,
+      platformEntity("eg_2", "membership", { entity_id: "todo_1", group_id: "g_2" }),
+    );
+    client.replica.evict(["eg_2"]);
+
+    await expect(client.can("todo_1", "update")).resolves.toEqual({
+      kind: "allowed",
+      groupIds: ["g_1", "g_2"],
+    });
+  });
+
+  it("merges a local grant whose row is outside the resident replica scope", async () => {
+    const { client } = await mkClient([["g_1", []]]);
+    await setRow(client, entityRow("todo_1", "todo", {}));
+    await setRow(
+      client,
+      platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_2" }),
+    );
+    await setRow(
+      client,
+      platformEntity("gm_1", "grant", {
+        actor_id: ACTOR_ID,
+        group_id: "g_2",
+        permissions: ["todo.update"],
+      }),
+    );
+    client.replica.evict(["eg_1", "gm_1"]);
+
+    await expect(client.can("todo_1", "update")).resolves.toEqual({
+      kind: "allowed",
+      groupIds: ["g_2"],
+    });
+  });
+
   it("accepts an entity-like subject carrying an id", async () => {
     const { client } = await mkClient([["g_1", ["todo.*"]]]);
     await setRow(client, entityRow("todo_1", "todo", {}));

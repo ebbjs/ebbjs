@@ -101,5 +101,12 @@ export default defineConfig({
       files: ["packages/storage/**/*.test.ts", "packages/storage/src/testing/**"],
       rules: { "read-model/no-store-query-by": "off" },
     },
+    {
+      // Permission predicates answer for rows outside the resident scope, so
+      // their committed membership and grant reads come from the durable store
+      // (#1038).
+      files: ["packages/client/src/sync/permission.ts"],
+      rules: { "read-model/no-store-query-by": "off" },
+    },
   ],
 });

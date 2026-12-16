@@ -576,6 +576,7 @@ export class SyncClient<
     this.replica = createReplica({
       versions: { declared: (component) => this.registry.versionOf(component) },
       readComponent: (id, component) => this.readStoredComponent(id, component),
+      readCarried: (id) => this.readStoredCarried(id),
       residencyTtlMs: opts.residencyTtlMs,
       // One host answer for the whole client, the replica's residency timers
       // included: they are the largest timer population on the core path, and
@@ -1203,7 +1204,6 @@ export class SyncClient<
       actorId: this.actorId,
       actorGroups: this.actorGroups,
       storage: this.storage,
-      replica: this.replica,
     });
     if (permissionViolations.length > 0) {
       throw new PermissionError(permissionViolations);
@@ -1311,7 +1311,6 @@ export class SyncClient<
       actorId: this.actorId,
       actorGroups: this.actorGroups,
       storage: this.storage,
-      replica: this.replica,
       handshaken: this.handshakeRan,
     };
     if (verb === undefined) {
@@ -2828,6 +2827,16 @@ export class SyncClient<
     return entityFromMeta(meta, value === undefined ? {} : { [componentField(component)]: value });
   }
 
+  /** The carried set behind a cold read of a row the replica does not hold yet. */
+  private async readStoredCarried(id: string): Promise<{
+    readonly components: readonly string[];
+    readonly versions: Readonly<Record<string, number>>;
+  } | null> {
+    const meta = await this.storage.entities.rowMeta(id);
+    if (meta === null) return null;
+    return { components: await this.storage.entities.componentsOf(id), versions: {} };
+  }
+
   /**
    * Replace the durable rows in the `storage.entities` shim with the
    * replica's composed view.
@@ -3222,7 +3231,7 @@ export function createClient<
     registry: client.registry,
     migrations: client.componentMigrations,
   };
-  const namespaces = buildEntityNamespaces(opts.schema, client.storage, readCap, {
+  const namespaces = buildEntityNamespaces(opts.schema, readCap, {
     replica: client.replica,
     results: client.results,
     subscriptions: client.subscriptions,

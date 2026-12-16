@@ -207,7 +207,7 @@ describe("read-model path ledger", () => {
     expect(ledger.replicaCalls["get"]).toBe(3);
   });
 
-  it("permission reads committed rows from the store and grants/memberships from the replica", async () => {
+  it("permission reads committed subjects, memberships and grants from the store", async () => {
     const { client, ledger, seed } = mkClient();
     await seed(entityRow("todo_1", "todo", { title: "Ship" }));
     await seed(membershipRow("eg_1", "todo_1", "g_1"));
@@ -220,14 +220,12 @@ describe("read-model path ledger", () => {
       groupIds: ["g_1"],
     });
 
-    expect(ledger.storeQueryBy).toBe(0);
+    expect(ledger.storeQueryBy).toBe(2);
     expect(ledger.storeQuery).toBe(0);
     expect(ledger.storeGet).toBe(0);
     expect(ledger.storeRowMeta).toBe(2);
     expect(ledger.storeReadComponent).toBe(8);
-    expect(ledger.replicaReads).toBeGreaterThan(0);
-    expect(ledger.replicaCalls["membershipLinks"]).toBe(1);
-    expect(ledger.replicaCalls["components"]).toBe(1);
+    expect(ledger.replicaReads).toBe(0);
   });
 
   it("pre-sync capture keeps reading the durable pre-image row", async () => {

@@ -21,10 +21,9 @@ import {
   fieldComponent,
   type EbbComponentKind,
   type Entity,
-  type FieldValue,
   type Unset,
 } from "@ebbjs/core";
-import type { Replica, RowMeta, StorageAdapter } from "@ebbjs/storage/types";
+import type { Replica } from "@ebbjs/storage/types";
 import type { Static, TObject, TRecord, TSchema, TString } from "@sinclair/typebox/type";
 
 import type {
@@ -59,7 +58,7 @@ import type { ComponentMigrations } from "./migrations";
 import type { SubscriptionRegistry } from "./subscriptions";
 import { selectionFieldKeys, type Selection } from "./selection";
 import { recordResultRows } from "./traversal-counter";
-import { entityFromMeta, MissingComponentError } from "@ebbjs/storage/replica";
+import { MissingComponentError } from "@ebbjs/storage/replica";
 import { readReplicaRow } from "./replica-row";
 import {
   type AdjacencyReader,
@@ -786,7 +785,6 @@ export function createEntityNamespace<
 >(
   entityName: string,
   shape: TObject<ShapeFields<TFields>>,
-  storage: StorageAdapter,
   read: ReadCapability,
   replica: ReplicaAccess,
   view?: EbbComponentKind,
@@ -859,34 +857,13 @@ export function createEntityNamespace<
   };
 
   /**
-   * Read one stored row from its envelope and the components asked for. Used
-   * only when the replica does not hold the row, so the durable row store is
-   * the source of its carried set and values.
-   */
-  const readStoredRow = async (
-    id: string,
-    meta: RowMeta,
-    carried: readonly string[],
-    components: readonly string[] | null,
-  ): Promise<Entity> => {
-    const wanted = components ?? carried;
-    const fields: Record<string, FieldValue> = {};
-    for (const component of wanted) {
-      const value = await storage.entities.readComponent(id, component);
-      if (value !== undefined) fields[componentField(component)] = value;
-    }
-    return assertCarriedSupplied(entityFromMeta(meta, fields), wanted, carried);
-  };
-
-  /**
    * The single-row read. `select` narrows both the projection and the
    * components held; without one the read returns every component the replica
    * index says the row carries and holds every one that is not resident.
    *
-   * Carried set and presence are the replica index's answers for a held row; a
-   * value it does not hold is installed through the replica's store seam. A
-   * row the replica does not hold at all is store-backed: the store's row
-   * envelope and component index supply its carried set and values.
+   * Carried set and presence are the replica index's answers; a row the
+   * replica does not hold reads as absent. A value it does not hold is
+   * installed through the replica's store seam.
    */
   const getRow = async (
     id: string,
@@ -902,26 +879,7 @@ export function createEntityNamespace<
     await replica.hydrate();
 
     const mirrored = replica.replica.get(id);
-    if (mirrored === undefined) {
-      const meta = await storage.entities.rowMeta(id);
-      if (meta === null || meta.model !== entityName) return null;
-      const carried = await storage.entities.componentsOf(id);
-      const release = await replica.replica.hold(id, carried);
-      try {
-        const row = replica.replica.get(id);
-        if (row !== undefined) {
-          return buildRow(
-            assertCarriedSupplied(row, components ?? carried, carried),
-            fields,
-            components,
-          );
-        }
-        return buildRow(await readStoredRow(id, meta, carried, components), fields, components);
-      } finally {
-        release();
-      }
-    }
-    if (mirrored.model !== entityName) return null;
+    if (mirrored === undefined || mirrored.model !== entityName) return null;
 
     const carried = replica.replica.carriedComponents(id);
     const wanted = components ?? carried;
@@ -1034,15 +992,10 @@ function componentValueShape<TFields extends Record<string, TSchema>>(
 }
 
 /** `client.group`: the read-only namespace over rows carrying `ebb/group`. */
-function createGroupNamespace(
-  storage: StorageAdapter,
-  read: ReadCapability,
-  replica: ReplicaAccess,
-): GroupNamespace {
+function createGroupNamespace(read: ReadCapability, replica: ReplicaAccess): GroupNamespace {
   return createEntityNamespace<GroupFieldMap, MembershipAccessors>(
     EBB_MODEL_NAME,
     componentValueShape<GroupFieldMap>(read, EBB_COMPONENTS.group),
-    storage,
     read,
     replica,
     "group",
@@ -1051,14 +1004,12 @@ function createGroupNamespace(
 
 /** `client.membership`: the read-only namespace over rows carrying `ebb/grant`. */
 function createMembershipNamespace(
-  storage: StorageAdapter,
   read: ReadCapability,
   replica: ReplicaAccess,
 ): MembershipNamespace {
   return createEntityNamespace<GrantFieldMap, MembershipAccessors>(
     EBB_MODEL_NAME,
     componentValueShape<GrantFieldMap>(read, EBB_COMPONENTS.grant),
-    storage,
     read,
     replica,
     "grant",
@@ -1074,26 +1025,19 @@ function createMembershipNamespace(
  */
 export function buildEntityNamespaces<
   S extends Schema<Record<string, ModelDef<Record<string, TSchema>>>, unknown>,
->(
-  schema: S,
-  storage: StorageAdapter,
-  read: ReadCapability,
-  replica: ReplicaAccess,
-): EntityNamespaces<S> {
+>(schema: S, read: ReadCapability, replica: ReplicaAccess): EntityNamespaces<S> {
   const out: Record<string, EntityNamespace<Record<string, TSchema>>> = {};
   for (const [name, def] of Object.entries(schema.models)) {
     // The static accessor record is derived by `EntityNamespaces<S>`
     // from the schema's relationship map; the registry is the runtime
     // authority for which accessors actually attach.
-    out[name] = createEntityNamespace(def.name, def.shape, storage, read, replica);
+    out[name] = createEntityNamespace(def.name, def.shape, read, replica);
   }
-  out["group"] = createGroupNamespace(storage, read, replica) as unknown as EntityNamespace<
+  out["group"] = createGroupNamespace(read, replica) as unknown as EntityNamespace<
     Record<string, TSchema>
   >;
-  out["membership"] = createMembershipNamespace(
-    storage,
-    read,
-    replica,
-  ) as unknown as EntityNamespace<Record<string, TSchema>>;
+  out["membership"] = createMembershipNamespace(read, replica) as unknown as EntityNamespace<
+    Record<string, TSchema>
+  >;
   return out as EntityNamespaces<S>;
 }

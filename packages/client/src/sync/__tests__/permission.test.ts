@@ -217,6 +217,33 @@ describe("collectPermissionViolations — user entities", () => {
     ).resolves.toEqual({ rejected: [] });
   });
 
+  it("authorizes from memberships and grants outside the resident replica scope", async () => {
+    const { client, calls } = await mkClient([["g_1", []]]);
+    await setRow(client, entityRow("todo_1", "todo", { title: "Before" }));
+    await setRow(
+      client,
+      platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_1" }),
+    );
+    await setRow(
+      client,
+      platformEntity("eg_2", "membership", { entity_id: "todo_1", group_id: "g_2" }),
+    );
+    await setRow(
+      client,
+      platformEntity("gm_1", "grant", {
+        actor_id: ACTOR_ID,
+        group_id: "g_2",
+        permissions: ["todo.update"],
+      }),
+    );
+    client.replica.evict(["eg_2", "gm_1"]);
+
+    await expect(
+      client.write([action(update("todo", "todo_1", "patch", { title: "After" }))]),
+    ).resolves.toEqual({ rejected: [] });
+    expect(actionRequests(calls)).toHaveLength(1);
+  });
+
   it("skips a write whose entity resolves to no group", async () => {
     const { client, calls } = await mkClient([["g_1", []]]);
 
