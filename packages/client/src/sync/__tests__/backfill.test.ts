@@ -9,7 +9,8 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { createMemoryAdapter } from "@ebbjs/storage/memory";
-import { applyEntityAction } from "@ebbjs/storage/replica";
+import { applyEntityAction, createReplica } from "@ebbjs/storage/replica";
+import type { Replica } from "@ebbjs/storage/types";
 import {
   componentField,
   componentName,
@@ -26,6 +27,7 @@ import {
   createBackfill,
   snapshotAction,
   toRuntimeEntity,
+  type BackfillOptions,
 } from "../backfill";
 import {
   callApplyAction,
@@ -36,6 +38,7 @@ import {
   linkValue,
   openSseResponse,
   platformEntity,
+  seedReplicaRow,
   waitFor,
 } from "../test-utils";
 
@@ -50,6 +53,46 @@ const asResponse = (entity: Entity): EntityResponse => {
 /** A row as the server knows it, stamped at this fixture's fixed HLC. */
 const serverRow = (id: string, model: string, fields: Record<string, unknown>): Entity =>
   entityRow(id, model, fields, { hlc: HLC, createdHlc: HLC, lastGsn: 1 });
+
+/** Seed a row into both the durable store and the replica read path. */
+const seedRow = async (
+  storage: ReturnType<typeof createMemoryAdapter>,
+  replica: Replica,
+  row: Entity,
+): Promise<void> => {
+  await storage.entities.set(row);
+  seedReplicaRow(replica, row);
+};
+
+/** Seed a placeholder row whose create has not been seen. */
+const seedPlaceholder = (replica: Replica, row: Entity): void => {
+  const updates = Object.entries(row.data.fields).map(([field, value], index) => ({
+    id: `u_placeholder_${index}`,
+    subject_id: row.id,
+    component: componentName(row.model, field),
+    method: "replace" as const,
+    data: value,
+  }));
+  replica.ingest(
+    { id: "a_placeholder", actor_id: "a_peer", hlc: HLC, gsn: 1, updates: [] },
+    updates,
+    1,
+  );
+};
+
+/** A backfill wired to ingest each appended base into the replica. */
+const backfillWith = (
+  opts: Omit<BackfillOptions, "onAppended"> & {
+    readonly onAppended?: NonNullable<BackfillOptions["onAppended"]>;
+  },
+): ReturnType<typeof createBackfill> =>
+  createBackfill({
+    ...opts,
+    onAppended: (entry) => {
+      opts.replica.ingest(entry.action, entry.added, entry.position);
+      opts.onAppended?.(entry);
+    },
+  });
 /** A content `put` as the server would deliver it for a peer's write. */
 const putAction = (opts: {
   actionId: string;
@@ -189,34 +232,43 @@ const dataEvent = (action: Action): string => `event: data\ndata: ${JSON.stringi
 describe("collectBackfillCandidates", () => {
   it("names referenced entities the cache does not hold", async () => {
     const storage = createMemoryAdapter();
-    await storage.entities.set(
+    const replica = createReplica();
+    await seedRow(
+      storage,
+      replica,
       platformEntity("eg_1", "membership", { entity_id: "post_1", group_id: "g_2" }),
     );
-    await storage.entities.set(
+    await seedRow(
+      storage,
+      replica,
       platformEntity("eg_2", "membership", { entity_id: "post_2", group_id: "g_2" }),
     );
-    await storage.entities.set(serverRow("post_2", "blog_post", { title: "known" }));
+    await seedRow(storage, replica, serverRow("post_2", "blog_post", { title: "known" }));
     // A tombstone is a known entity, not a backfill candidate.
-    await storage.entities.set({
-      ...serverRow("post_3", "blog_post", {}),
-      deleted_hlc: HLC,
-    });
+    const live = serverRow("post_3", "blog_post", {});
+    await seedRow(storage, replica, live);
+    await seedRow(storage, replica, { ...live, deleted_hlc: HLC });
 
-    expect(await collectBackfillCandidates(storage)).toEqual(["post_1"]);
+    expect(await collectBackfillCandidates(replica)).toEqual(["post_1"]);
   });
 
   it("names a present placeholder whose create has not been seen", async () => {
     const storage = createMemoryAdapter();
-    await storage.entities.set(
+    const replica = createReplica();
+    await seedRow(
+      storage,
+      replica,
       platformEntity("eg_1", "membership", { entity_id: "post_1", group_id: "g_2" }),
     );
     // A later component write materialized the row without its base.
-    await storage.entities.set({
+    const placeholder = {
       ...serverRow("post_1", "blog_post", { title: "late" }),
       exists: false,
-    });
+    };
+    await storage.entities.set(placeholder);
+    seedPlaceholder(replica, placeholder);
 
-    expect(await collectBackfillCandidates(storage)).toEqual(["post_1"]);
+    expect(await collectBackfillCandidates(replica)).toEqual(["post_1"]);
   });
 });
 
@@ -283,14 +335,18 @@ describe("snapshotAction", () => {
 describe("createBackfill", () => {
   it("reports a read failure only while the caller is still there", async () => {
     const storage = createMemoryAdapter();
-    await storage.entities.set(
+    const replica = createReplica();
+    await seedRow(
+      storage,
+      replica,
       platformEntity("eg_1", "membership", { entity_id: "post_1", group_id: "g_2" }),
     );
     const reported: unknown[] = [];
     let attempts = 0;
     let cancelled = false;
-    const backfill = createBackfill({
+    const backfill = backfillWith({
       storage,
+      replica,
       fetchEntity: async () => {
         attempts += 1;
         throw new Error("connection reset");
@@ -314,12 +370,16 @@ describe("createBackfill", () => {
 
   it("materializes a fetched zero-component base as a live row, once", async () => {
     const storage = createMemoryAdapter();
-    await storage.entities.set(
+    const replica = createReplica();
+    await seedRow(
+      storage,
+      replica,
       platformEntity("eg_1", "membership", { entity_id: "post_1", group_id: "g_2" }),
     );
     let fetches = 0;
-    const backfill = createBackfill({
+    const backfill = backfillWith({
       storage,
+      replica,
       fetchEntity: async () => {
         fetches += 1;
         return asResponse(serverRow("post_1", "blog_post", {}));
@@ -340,12 +400,16 @@ describe("createBackfill", () => {
 
   it("keeps the server's creation time through the round trip, not the base's position", async () => {
     const storage = createMemoryAdapter();
-    await storage.entities.set(
+    const replica = createReplica();
+    await seedRow(
+      storage,
+      replica,
       platformEntity("eg_1", "membership", { entity_id: "post_1", group_id: "g_2" }),
     );
     const createdAt = makeHlc(1711036800001);
-    const backfill = createBackfill({
+    const backfill = backfillWith({
       storage,
+      replica,
       fetchEntity: async () =>
         asResponse({
           ...serverRow("post_1", "blog_post", { title: "Hello" }),
@@ -364,12 +428,16 @@ describe("createBackfill", () => {
 
   it("writes a fetched entity as a snapshot that survives a log replay", async () => {
     const storage = createMemoryAdapter();
-    await storage.entities.set(
+    const replica = createReplica();
+    await seedRow(
+      storage,
+      replica,
       platformEntity("eg_1", "membership", { entity_id: "post_1", group_id: "g_2" }),
     );
     const fetches: string[] = [];
-    const backfill = createBackfill({
+    const backfill = backfillWith({
       storage,
+      replica,
       fetchEntity: async (entityId) => {
         fetches.push(entityId);
         return asResponse(serverRow("post_1", "blog_post", { title: "Hello" }));
@@ -392,10 +460,13 @@ describe("createBackfill", () => {
 
   it("leaves an absent entity absent and appends nothing", async () => {
     const storage = createMemoryAdapter();
-    await storage.entities.set(
+    const replica = createReplica();
+    await seedRow(
+      storage,
+      replica,
       platformEntity("eg_1", "membership", { entity_id: "post_1", group_id: "g_2" }),
     );
-    const backfill = createBackfill({ storage, fetchEntity: async () => null });
+    const backfill = backfillWith({ storage, replica, fetchEntity: async () => null });
 
     await backfill.run();
 
@@ -405,12 +476,16 @@ describe("createBackfill", () => {
 
   it("keeps a local row that lands while the read is in flight", async () => {
     const storage = createMemoryAdapter();
-    await storage.entities.set(
+    const replica = createReplica();
+    await seedRow(
+      storage,
+      replica,
       platformEntity("eg_1", "membership", { entity_id: "post_1", group_id: "g_2" }),
     );
     let release: ((entity: EntityResponse) => void) | undefined;
-    const backfill = createBackfill({
+    const backfill = backfillWith({
       storage,
+      replica,
       fetchEntity: () =>
         new Promise<EntityResponse>((resolve) => {
           release = resolve;
@@ -419,7 +494,7 @@ describe("createBackfill", () => {
 
     const run = backfill.run();
     await waitFor(() => backfill.pending.get().includes("post_1"));
-    await storage.entities.set(serverRow("post_1", "blog_post", { title: "Local" }));
+    await seedRow(storage, replica, serverRow("post_1", "blog_post", { title: "Local" }));
     release?.(asResponse(serverRow("post_1", "blog_post", { title: "Server" })));
     await run;
 
@@ -429,11 +504,15 @@ describe("createBackfill", () => {
 
   it("treats a fetched tombstone as absent", async () => {
     const storage = createMemoryAdapter();
-    await storage.entities.set(
+    const replica = createReplica();
+    await seedRow(
+      storage,
+      replica,
       platformEntity("eg_1", "membership", { entity_id: "post_1", group_id: "g_2" }),
     );
-    const backfill = createBackfill({
+    const backfill = backfillWith({
       storage,
+      replica,
       fetchEntity: async () =>
         asResponse({ ...serverRow("post_1", "blog_post", {}), deleted_hlc: HLC }),
     });
@@ -446,12 +525,16 @@ describe("createBackfill", () => {
 
   it("publishes the in-flight ids and drains them", async () => {
     const storage = createMemoryAdapter();
-    await storage.entities.set(
+    const replica = createReplica();
+    await seedRow(
+      storage,
+      replica,
       platformEntity("eg_1", "membership", { entity_id: "post_1", group_id: "g_2" }),
     );
     let release: ((entity: EntityResponse) => void) | undefined;
-    const backfill = createBackfill({
+    const backfill = backfillWith({
       storage,
+      replica,
       fetchEntity: () =>
         new Promise<EntityResponse>((resolve) => {
           release = resolve;
@@ -587,6 +670,7 @@ describe("client backfill (#475)", () => {
       "g_2",
     );
     await client.storage.entities.set(entity);
+    seedReplicaRow(client.replica, entity);
 
     await client.backfill();
 
@@ -598,11 +682,15 @@ describe("client backfill (#475)", () => {
 describe("snapshot content merges under later writes", () => {
   it("lets a newer patch win over the backfilled base", async () => {
     const storage = createMemoryAdapter();
-    await storage.entities.set(
+    const replica = createReplica();
+    await seedRow(
+      storage,
+      replica,
       platformEntity("eg_1", "membership", { entity_id: "post_1", group_id: "g_2" }),
     );
-    const backfill = createBackfill({
+    const backfill = backfillWith({
       storage,
+      replica,
       fetchEntity: async () => asResponse(serverRow("post_1", "blog_post", { title: "Base" })),
     });
     await backfill.run();
@@ -705,7 +793,7 @@ describe("#789 — a link arrives with its source", () => {
     ).toEqual(["post_1"]);
     // The row is still a placeholder until its base arrives, which is a
     // backfill candidate rather than a blind create.
-    expect(await collectBackfillCandidates(client.storage)).toEqual(["post_1"]);
+    expect(await collectBackfillCandidates(client.replica)).toEqual(["post_1"]);
     unsubscribe();
   });
 });

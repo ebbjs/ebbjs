@@ -229,8 +229,10 @@ describe("client.<entity>.get(id)", () => {
   it("resolves to Todo | null where Todo = Static<typeof schema.models.todo.shape>", async () => {
     const { createMemoryAdapter } = await import("@ebbjs/storage/memory");
     const storage = createMemoryAdapter();
-    await storage.entities.set(entityRow("t1", "todo", { title: "Ship", completed: false }));
+    const stored = entityRow("t1", "todo", { title: "Ship", completed: false });
+    await storage.entities.set(stored);
     const client = createClient({ serverUrl: "http://x", actorId: "a", storage, schema });
+    seedReplicaRow(client.replica, stored);
     type Todo = Static<typeof schema.models.todo.shape>;
     const row: Todo | null = await client.todo.get("t1");
     expect(row).not.toBeNull();
@@ -253,13 +255,15 @@ describe("client.<entity>.get(id)", () => {
     });
     const { createMemoryAdapter } = await import("@ebbjs/storage/memory");
     const storage = createMemoryAdapter();
-    await storage.entities.set(entityRow("t1", "todo", { title: "Ship", completed: false }));
+    const stored = entityRow("t1", "todo", { title: "Ship", completed: false });
+    await storage.entities.set(stored);
     const client = createClient({
       serverUrl: "http://x",
       actorId: "a",
       storage,
       schema: idAccessorSchema,
     });
+    seedReplicaRow(client.replica, stored);
     const row = await client.todo.get("t1");
     // Compile-time proof: the row's `id` stays `string`, not the accessor's promise.
     const entityId: string | undefined = row?.id;
@@ -289,8 +293,10 @@ describe("client.<entity>.get(id)", () => {
   it("does not expose the untyped wire envelope on the projected row", async () => {
     const { createMemoryAdapter } = await import("@ebbjs/storage/memory");
     const storage = createMemoryAdapter();
-    await storage.entities.set(entityRow("t1", "todo", { title: "Ship", completed: false }));
+    const stored = entityRow("t1", "todo", { title: "Ship", completed: false });
+    await storage.entities.set(stored);
     const client = createClient({ serverUrl: "http://x", actorId: "a", storage, schema });
+    seedReplicaRow(client.replica, stored);
     const row = await client.todo.get("t1");
     // `id` is the addressing key, not envelope access; the wire
     // envelope itself (`data`, `type`) stays off the row. Users wanting
@@ -392,11 +398,15 @@ const seedQueryRow = async (
  * shim's link-carrying and membership rows into it. Entity rows that carry
  * neither stay on the shim.
  */
-const syncAdjacency = async (storage: StorageAdapter, replica: Replica): Promise<void> => {
-  for (const component of ["ebb/link", "ebb/membership"]) {
-    for (const id of await storage.entities.queryByComponent(component)) {
+const seedReplicaFromStore = async (
+  storage: StorageAdapter,
+  replica: Replica,
+  models: readonly string[],
+): Promise<void> => {
+  for (const model of models) {
+    for (const id of await storage.entities.idsByModel(model)) {
       const row = await storage.entities.get(id);
-      if (row !== null && row.deleted_hlc === null) seedReplicaRow(replica, row, "replace");
+      if (row !== null) seedReplicaRow(replica, row);
     }
   }
 };
@@ -842,7 +852,7 @@ describe("client.<entity>.get(id) — row with relationship accessors", () => {
       storage,
       schema: schemaWithRels,
     });
-    await syncAdjacency(storage, client.replica);
+    await seedReplicaFromStore(storage, client.replica, client.registry.modelNames());
     const row = await client.todo.get("t1");
     if (row === null) throw new Error("expected row");
     const tags: QueryBuilder<EntityFields<typeof labelEntity>> = row.tags;
@@ -875,7 +885,7 @@ describe("client.<entity>.get(id) — row with relationship accessors", () => {
       storage,
       schema: schemaWithRels,
     });
-    await syncAdjacency(storage, client.replica);
+    await seedReplicaFromStore(storage, client.replica, client.registry.modelNames());
 
     const query = vi.spyOn(storage.entities, "query");
     const storageReverse = vi.spyOn(storage.entities, "queryByRelationship");
@@ -919,7 +929,7 @@ describe("client.<entity>.get(id) — row with relationship accessors", () => {
       storage,
       schema: schemaWithRels,
     });
-    await syncAdjacency(storage, client.replica);
+    await seedReplicaFromStore(storage, client.replica, client.registry.modelNames());
     const row = await client.todo.get("t1");
     if (row === null) throw new Error("expected row");
     const ownerPromise: Promise<Entity | null | undefined> = row.owner;
@@ -939,7 +949,7 @@ describe("client.<entity>.get(id) — row with relationship accessors", () => {
       storage,
       schema: schemaWithRels,
     });
-    await syncAdjacency(storage, client.replica);
+    await seedReplicaFromStore(storage, client.replica, client.registry.modelNames());
     const row = await client.todo.get("t1");
     if (row === null) throw new Error("expected row");
     const parentList: Promise<Entity | null | undefined> = row.parentList;
@@ -963,7 +973,7 @@ describe("client.<entity>.get(id) — row with relationship accessors", () => {
       storage,
       schema: schemaWithRels,
     });
-    await syncAdjacency(storage, client.replica);
+    await seedReplicaFromStore(storage, client.replica, client.registry.modelNames());
     const row = await client.todo.get("t1");
     if (row === null) throw new Error("expected row");
     const owner: Entity | null | undefined = await row.owner;
@@ -999,7 +1009,7 @@ describe("client.<entity>.get(id) — row with relationship accessors", () => {
       storage,
       schema: schemaWithRels,
     });
-    await syncAdjacency(storage, client.replica);
+    await seedReplicaFromStore(storage, client.replica, client.registry.modelNames());
     const list = await client.list.get("l1");
     if (list === null) throw new Error("expected row");
     const todos: QueryBuilder<EntityFields<typeof todoEntity>> = list.parentList;
@@ -1043,7 +1053,7 @@ describe("client.<entity>.get(id) — row with relationship accessors", () => {
       storage,
       schema: schemaWithOverlap,
     });
-    await syncAdjacency(storage, client.replica);
+    await seedReplicaFromStore(storage, client.replica, client.registry.modelNames());
     const row = await client.card.get("c1");
     if (row === null) throw new Error("expected row");
     // The accessor type (a QueryBuilder), not the `string[]` field type.
@@ -1077,7 +1087,7 @@ describe("client.<entity>.get(id) — row with relationship accessors", () => {
       storage,
       schema: schemaWithSelf,
     });
-    await syncAdjacency(storage, client.replica);
+    await seedReplicaFromStore(storage, client.replica, client.registry.modelNames());
     const row = await client.node.get("n1");
     if (row === null) throw new Error("expected row");
     const parent: QueryBuilder<EntityFields<typeof node>> = row.parent;
@@ -1088,13 +1098,15 @@ describe("client.<entity>.get(id) — row with relationship accessors", () => {
   it("row.bogus (un-declared relationship) is a compile error", async () => {
     const { createMemoryAdapter } = await import("@ebbjs/storage/memory");
     const storage = createMemoryAdapter();
-    await storage.entities.set(entityRow("t1", "todo", { title: "Ship", completed: false }));
+    const stored = entityRow("t1", "todo", { title: "Ship", completed: false });
+    await storage.entities.set(stored);
     const client = createClient({
       serverUrl: "http://x",
       actorId: "a",
       storage,
       schema: schemaWithRels,
     });
+    seedReplicaRow(client.replica, stored);
     const row = await client.todo.get("t1");
     expect(row).not.toBeNull();
     // Compile-time check. Declared accessors (`tags`, `parentList`,
@@ -1117,13 +1129,15 @@ describe("client.<entity>.get(id) — row with relationship accessors", () => {
     // carries the reverse `owner` accessor alongside its fields.
     const { createMemoryAdapter } = await import("@ebbjs/storage/memory");
     const storage = createMemoryAdapter();
-    await storage.entities.set(entityRow("u1", "user", { name: "Ada" }));
+    const stored = entityRow("u1", "user", { name: "Ada" });
+    await storage.entities.set(stored);
     const client = createClient({
       serverUrl: "http://x",
       actorId: "a",
       storage,
       schema: schemaWithRels,
     });
+    seedReplicaRow(client.replica, stored);
     const row = await client.user.get("u1");
     expect(row).not.toBeNull();
     expect(row?.name).toBe("Ada");
@@ -1140,8 +1154,10 @@ describe("client.<entity>.get(id) — row with relationship accessors", () => {
     // `client.todo.get(id)` returns the bare projection.
     const { createMemoryAdapter } = await import("@ebbjs/storage/memory");
     const storage = createMemoryAdapter();
-    await storage.entities.set(entityRow("t1", "todo", { title: "Ship", completed: false }));
+    const stored = entityRow("t1", "todo", { title: "Ship", completed: false });
+    await storage.entities.set(stored);
     const client = createClient({ serverUrl: "http://x", actorId: "a", storage, schema });
+    seedReplicaRow(client.replica, stored);
     const row = await client.todo.get("t1");
     expect(row?.title).toBe("Ship");
     const check: () => void = () => {
@@ -1211,7 +1227,7 @@ describe("doc.groups — built-in membership accessor", () => {
       storage,
       schema: groupsSchema,
     });
-    await syncAdjacency(storage, client.replica);
+    await seedReplicaFromStore(storage, client.replica, client.registry.modelNames());
     const row = await client.todo.get("t1");
     if (row === null) throw new Error("expected row");
     const groups: QueryBuilder<GroupFieldMap> = row.groups;
@@ -1222,13 +1238,15 @@ describe("doc.groups — built-in membership accessor", () => {
   it("awaits an empty list for an entity with no membership rows", async () => {
     const { createMemoryAdapter } = await import("@ebbjs/storage/memory");
     const storage = createMemoryAdapter();
-    await storage.entities.set(entityRow("t1", "todo", { title: "Ship", completed: false }));
+    const stored = entityRow("t1", "todo", { title: "Ship", completed: false });
+    await storage.entities.set(stored);
     const client = createClient({
       serverUrl: "http://x",
       actorId: "a",
       storage,
       schema: groupsSchema,
     });
+    seedReplicaRow(client.replica, stored);
     const row = await client.todo.get("t1");
     if (row === null) throw new Error("expected row");
     expect(await row.groups).toEqual([]);

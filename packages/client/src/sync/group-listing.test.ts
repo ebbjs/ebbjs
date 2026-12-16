@@ -1157,7 +1157,7 @@ describe("SyncClient group listing", () => {
     // plans, the reverse index it traverses, and the document row it resolves
     // the link to.
     expect(
-      await client.storage.entities.queryByRelationship({
+      client.replica.relationships({
         as: "body",
         type: body.type,
         targetId: documentId,

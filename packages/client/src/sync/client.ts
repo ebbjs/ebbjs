@@ -35,7 +35,6 @@ import {
   type FieldValue,
   type HLCState,
   isComponentUpdate,
-  linkTargets,
   localEvent,
   receiveRemoteHLC,
   type Update,
@@ -142,6 +141,7 @@ import {
 } from "./relationship";
 import { buildEntityNamespaces, type EntityNamespaces } from "./namespace";
 import { readEntityMemberships } from "./entity-group";
+import { readReplicaRow } from "./replica-row";
 import { grantsOf } from "@ebbjs/write";
 import { createBackfill, type Backfill } from "./backfill";
 import { createGroupListing, LISTING_SEED_ACTOR_ID, type GroupListing } from "./group-listing";
@@ -576,6 +576,7 @@ export class SyncClient<
     this.replica = createReplica({
       versions: { declared: (component) => this.registry.versionOf(component) },
       readComponent: (id, component) => this.readStoredComponent(id, component),
+      readCarried: (id) => this.readStoredCarried(id),
       residencyTtlMs: opts.residencyTtlMs,
       // One host answer for the whole client, the replica's residency timers
       // included: they are the largest timer population on the core path, and
@@ -677,6 +678,7 @@ export class SyncClient<
     });
     this.backfillRunner = createBackfill({
       storage: this.storage,
+      replica: this.replica,
       fetchEntity: (entityId) => this.getEntity(entityId),
       // After teardown every read failure is a consequence of it, not news.
       isCancelled: () => this.abortController.signal.aborted,
@@ -1197,6 +1199,7 @@ export class SyncClient<
       this.emitRegistryViolations(violations, { direction: "outbound" });
       throw new EntityValidationError(violations);
     }
+    await this.hydrateReplica();
     const permissionViolations = await collectPermissionViolations(actions, {
       actorId: this.actorId,
       actorGroups: this.actorGroups,
@@ -1241,7 +1244,7 @@ export class SyncClient<
         // the same entry (a local write's optimistic entry, or a re-delivery);
         // only a different value under an existing key is a rewrite. A key the
         // replica does not know may still be durable, so only that residue pays
-        // for a storage read.
+        // for the component's stored value.
         const incoming = logEntriesOf(update.data);
         const known = logEntriesOf(
           componentValueOf(this.replica.get(update.subject_id), update.component),
@@ -1250,11 +1253,11 @@ export class SyncClient<
         const violated = new Set(logRewrites(incoming, known));
         const unknown = new Map([...incoming].filter(([key]) => !known.has(key)));
         if (unknown.size > 0) {
-          const stored = (await this.storage.entities.get(update.subject_id)) ?? undefined;
-          for (const key of logRewrites(
-            unknown,
-            logEntriesOf(componentValueOf(stored, update.component)),
-          )) {
+          const stored = await this.storage.entities.readComponent(
+            update.subject_id,
+            update.component,
+          );
+          for (const key of logRewrites(unknown, logEntriesOf(stored))) {
             violated.add(key);
           }
         }
@@ -1303,6 +1306,7 @@ export class SyncClient<
   can(permission: string): Promise<CanResult>;
   can(subject: CanSubject, verb: PermissionVerb): Promise<CanResult>;
   async can(first: string | CanSubject, verb?: PermissionVerb): Promise<CanResult> {
+    await this.hydrateReplica();
     const ctx = {
       actorId: this.actorId,
       actorGroups: this.actorGroups,
@@ -1500,7 +1504,8 @@ export class SyncClient<
    * network round trip.
    */
   async readLocalEntity(id: string): Promise<Entity | null> {
-    return this.storage.entities.get(id);
+    await this.hydrateReplica();
+    return readReplicaRow(this.replica, id);
   }
 
   /**
@@ -2822,6 +2827,16 @@ export class SyncClient<
     return entityFromMeta(meta, value === undefined ? {} : { [componentField(component)]: value });
   }
 
+  /** The carried set behind a cold read of a row the replica does not hold yet. */
+  private async readStoredCarried(id: string): Promise<{
+    readonly components: readonly string[];
+    readonly versions: Readonly<Record<string, number>>;
+  } | null> {
+    const meta = await this.storage.entities.rowMeta(id);
+    if (meta === null) return null;
+    return { components: await this.storage.entities.componentsOf(id), versions: {} };
+  }
+
   /**
    * Replace the durable rows in the `storage.entities` shim with the
    * replica's composed view.
@@ -3216,7 +3231,7 @@ export function createClient<
     registry: client.registry,
     migrations: client.componentMigrations,
   };
-  const namespaces = buildEntityNamespaces(opts.schema, client.storage, readCap, {
+  const namespaces = buildEntityNamespaces(opts.schema, readCap, {
     replica: client.replica,
     results: client.results,
     subscriptions: client.subscriptions,
@@ -3228,6 +3243,7 @@ export function createClient<
   // The action runtime's two halves: what it commits through, and the
   // local state its verbs resolve against after the callback returns.
   const actionCap: ActionCapability = {
+    hydrate: () => client.hydrateReplica(),
     registry: client.registry,
     submitRelationshipUpdates: client.submitRelationshipUpdates.bind(client),
     freshHlc: () => client.freshHlc(),
@@ -3240,7 +3256,7 @@ export function createClient<
       preSyncRow: (entityId: string) => findPreSyncRow(client.conflicts, entityId),
       // The draft membership verbs resolve against the local cache after
       // the synchronous callback returns.
-      memberships: (entityId: string) => readEntityMemberships(client.storage, entityId),
+      memberships: (entityId: string) => readEntityMemberships(client.replica, entityId),
       // A `duplicate` copy source, and the grant the membership
       // guard reads. A wrong-type row reads as absent, like a missing one.
       entity: async (model: string, entityId: string) => {
@@ -3248,22 +3264,21 @@ export function createClient<
         return row === null || row.model !== model ? null : row;
       },
       // A link write diffs its keys against the source row's live edges, which
-      // are the `ebb/link` keys on the row itself. A row the local store cannot
-      // see reads as unknown, so a verb that must diff refuses.
+      // are the replica's adjacency index. A row the replica cannot see reads
+      // as unknown, so a verb that must diff refuses.
       relationshipTargets: async (as: string, type: string, sourceId: string) => {
-        const row = await client.storage.entities.get(sourceId);
-        if (row === null) return undefined;
-        return linkTargets(row, as, type);
+        if (client.replica.get(sourceId) === undefined) return undefined;
+        return client.replica.relationships({ as, type, sourceId });
       },
       // The `last_grant` guard reads the group's local member view.
       grants: async (groupId: string) => {
-        // The guard reads grant rows only, so the ids come from the component
-        // index rather than a shared-model scan.
-        const grantIds = await client.storage.entities.queryByComponent(EBB_COMPONENTS.grant);
+        // The guard reads grant rows only, so the ids come from the replica's
+        // component index rather than a shared-model scan.
+        const grantIds = client.replica.components(EBB_COMPONENTS.grant);
         const rows: Entity[] = [];
         for (const id of grantIds) {
-          const row = await client.storage.entities.get(id);
-          if (row !== null) rows.push(row);
+          const row = client.replica.get(id);
+          if (row !== undefined && row.deleted_hlc === null) rows.push(row);
         }
         return grantsOf(rows, groupId);
       },

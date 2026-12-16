@@ -249,6 +249,7 @@ describe("a synced row is resident", () => {
     client.replica.evict([bodyId]);
     expect(client.replica.get(bodyId)).toBeUndefined();
 
+    await client.replica.read(bodyId, [bodyComponent]);
     const body = await client.page_body.get(bodyId);
 
     expect(textOf(body!.content ?? {})).toBe("hello");
@@ -268,6 +269,7 @@ describe("a synced row is resident", () => {
     const { bodyId } = await createPage(client, written, { title: "One", body: "hello" }, 1);
     client.replica.evict([bodyId]);
 
+    await client.replica.read(bodyId, [bodyComponent]);
     await client.page_body.get(bodyId);
     expect(client.replica.isComponentResident(bodyId, bodyComponent)).toBe(true);
     const revision = client.replica.revision;
@@ -287,7 +289,7 @@ describe("a synced row is resident", () => {
     const { client, storage, written } = harness(pageSchema);
     const { bodyId } = await createPage(client, written, { title: "One", body: "hello" }, 1);
     client.replica.evict([bodyId]);
-    await client.page_body.get(bodyId);
+    await client.replica.read(bodyId, [bodyComponent]);
     expect(client.replica.isComponentResident(bodyId, bodyComponent)).toBe(true);
 
     await client.persistReplica();
@@ -314,16 +316,16 @@ describe("store-backed reads with no declaration", () => {
   it("serves a component the replica does not hold from the entity store and makes it resident", async () => {
     const { client, storage } = harness(storeSchema, { residencyTtlMs: 0 });
     await callApplyAction(client, put(1, storedId, "note", { title: "One", body: "300 KB body" }));
-    // Eviction is what a row outside the client's subscribed set looks like:
-    // the store keeps it, the replica does not hold it.
     client.replica.evict([storedId]);
     expect(client.replica.get(storedId)).toBeUndefined();
+    expect(await client.note.get(storedId)).toBeNull();
 
     const served = vi.spyOn(storage.entities, "get");
     const readComponent = vi.spyOn(storage.entities, "readComponent");
-    const row = await client.note.get(storedId);
+    const loaded = await client.replica.read(storedId, ["note/title", "note/body"]);
 
-    expect(row).toMatchObject({ id: storedId, title: "One", body: "300 KB body" });
+    expect(loaded?.data.fields.title?.value).toBe("One");
+    expect(loaded?.data.fields.body?.value).toBe("300 KB body");
     // The store was the row's source, read one component at a time: the values
     // it served are the replica's now, and no whole row was materialized.
     expect(served).not.toHaveBeenCalled();
@@ -331,6 +333,11 @@ describe("store-backed reads with no declaration", () => {
     expect(readComponent).toHaveBeenCalledWith(storedId, "note/body");
     expect(client.replica.isComponentResident(storedId, "note/title")).toBe(true);
     expect(client.replica.isComponentResident(storedId, "note/body")).toBe(true);
+    expect(await client.note.get(storedId)).toMatchObject({
+      id: storedId,
+      title: "One",
+      body: "300 KB body",
+    });
     served.mockRestore();
     readComponent.mockRestore();
   });
@@ -369,6 +376,13 @@ describe("per-component store reads (#980)", () => {
     expect(wholeRow).not.toHaveBeenCalled();
     expect(readComponent).toHaveBeenCalledWith(storedId, "note/body");
     expect(readComponent).not.toHaveBeenCalledWith(storedId, "note/title");
+    // The store's carried set came back with the read, so installing body
+    // leaves title carried but not resident instead of shrinking the set.
+    expect([...client.replica.carriedComponents(storedId)].sort()).toEqual([
+      "note/body",
+      "note/title",
+    ]);
+    expect(client.replica.isComponentResident(storedId, "note/title")).toBe(false);
     wholeRow.mockRestore();
     readComponent.mockRestore();
   });
@@ -469,6 +483,12 @@ describe("residency per row", () => {
     await seedNote(client);
     client.replica.evict([noteId]);
 
+    await client.replica.read(noteId, [
+      "note/title",
+      "note/status",
+      "note/updated_at",
+      "note/body",
+    ]);
     expect(await client.note.get(noteId)).toMatchObject({ body: "300 KB body" });
     await waitFor(() => client.replicaStats.residency.resident === 0);
 
@@ -630,6 +650,10 @@ describe("a row with more components than the old window", () => {
     await callApplyAction(client, put(1, wideNoteId, "wide_note", values));
     client.replica.evict([wideNoteId]);
 
+    await client.replica.read(
+      wideNoteId,
+      fields.map((field) => `wide_note/${field}`),
+    );
     const row = await client.wide_note.get(wideNoteId);
 
     expect(row).toMatchObject({ id: wideNoteId, ...values });
@@ -669,6 +693,11 @@ describe("a row with three components", () => {
     );
     client.replica.evict([threeNoteId]);
 
+    await client.replica.read(threeNoteId, [
+      "three_note/title",
+      "three_note/body",
+      "three_note/appendix",
+    ]);
     const row = await client.three_note.get(threeNoteId);
 
     expect(row).toMatchObject({
@@ -798,8 +827,6 @@ describe("a read that cannot supply a carried component fails loudly (#974)", ()
     for (const action of created) await callApplyAction(client, { ...action, gsn });
     const noteId = created[0]!.updates.find((update) => updateModel(update) === "note")!.subject_id;
 
-    client.replica.evict([noteId]);
-    await client.note.get(noteId);
     await waitFor(() => !client.replica.isComponentResident(noteId, bodyComponentName));
     expect(client.replica.get(noteId)).toBeDefined();
 
@@ -848,13 +875,11 @@ describe("a read that cannot supply a carried component fails loudly (#974)", ()
     expect(failure).toMatchObject({ entityId: noteId, components: [bodyComponentName] });
   });
 
-  it("a selection the store can supply ignores an unsupplied unselected component", async () => {
+  it("a row the replica does not hold reads as absent even for a selection", async () => {
     const { client, noteId } = await withUnsuppliedBody();
     client.replica.evict([noteId]);
 
-    const row = await getSelected(client, noteId, { title: true });
-
-    expect(row).toMatchObject({ id: noteId, title: "One" });
+    expect(await getSelected(client, noteId, { title: true })).toBeNull();
   });
 
   it("a resident row still answers a selection that avoids the missing component", async () => {
@@ -892,31 +917,21 @@ describe("a read that cannot supply a carried component fails loudly (#974)", ()
     detach();
   });
 
-  it("a row the replica does not hold rejects through the store read too", async () => {
+  it("a row the replica does not hold reads as absent instead of falling back to the store", async () => {
     const { client, noteId } = await withUnsuppliedBody();
-    // Hydration is memoized, so evicting the row leaves it out of the replica
-    // and the read falls back to the store's component index.
     client.replica.evict([noteId]);
     expect(client.replica.get(noteId)).toBeUndefined();
 
-    const failure = await client.note.get(noteId).catch((thrown: unknown) => thrown);
-
-    expect(failure).toBeInstanceOf(MissingComponentError);
-    expect(failure).toMatchObject({ entityId: noteId, components: [bodyComponentName] });
+    expect(await client.note.get(noteId)).toBeNull();
+    expect(client.replica.get(noteId)).toBeUndefined();
   });
 
-  it("a row the replica cannot rebuild rejects through the store read", async () => {
+  it("a row the replica cannot rebuild still reads as absent", async () => {
     const { client, noteId, storage } = await withUnsuppliedBody();
     client.replica.evict([noteId]);
-    // With nothing left to install, hold cannot rebuild the row and the read
-    // falls all the way through to the store's component index.
     vi.mocked(storage.entities.readComponent).mockImplementation(async () => undefined);
 
-    const failure = await client.note.get(noteId).catch((thrown: unknown) => thrown);
-
-    expect(failure).toBeInstanceOf(MissingComponentError);
-    const error = failure as MissingComponentError;
-    expect(error.entityId).toBe(noteId);
-    expect(error.components).toEqual(expect.arrayContaining([bodyComponentName, "note/title"]));
+    expect(await client.note.get(noteId)).toBeNull();
+    expect(client.replica.get(noteId)).toBeUndefined();
   });
 });

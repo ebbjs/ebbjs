@@ -156,6 +156,16 @@ export interface ReplicaOptions {
    */
   readonly readComponent?: (id: string, component: string) => Promise<Entity | null>;
   /**
+   * Reads the carried set and version stamps of a row whose entry is not in the
+   * index, so a cold read can install it one component at a time without
+   * deriving the carried set from a partial value. Without it, `readComponent`
+   * must hand over the whole row when it installs a new row.
+   */
+  readonly readCarried?: (id: string) => Promise<{
+    readonly components: readonly string[];
+    readonly versions: Readonly<Record<string, number>>;
+  } | null>;
+  /**
    * How long a removable component's value stays resident after its last hold
    * is released. Defaults to {@link DEFAULT_RESIDENCY_TTL_MS}. A non-positive
    * or non-finite value disables expiry, so an unheld removable value stays
@@ -354,6 +364,11 @@ export interface Replica {
   isComponentResident(id: string, component: string): boolean;
   /** Component names whose value is resident for `id`, in field order. */
   residentComponents(id: string): readonly string[];
+  /**
+   * Components `id`'s index entry carries, whether or not their values are
+   * resident. Empty when the replica holds no entry for `id`.
+   */
+  carriedComponents(id: string): readonly string[];
   /**
    * The declared version `id`'s component was last materialized at, or
    * `undefined` when the replica holds no stamp for it. A composed view with

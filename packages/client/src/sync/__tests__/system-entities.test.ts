@@ -236,6 +236,18 @@ const addToWorkspace = defineAction(
   },
 );
 
+const replicas = new WeakMap<object, import("@ebbjs/storage/types").Replica>();
+
+/** Seed a row into the durable store and the replica the draft reads consult. */
+const setRow = async (
+  storage: ReturnType<typeof import("@ebbjs/storage/memory").createMemoryAdapter>,
+  row: Entity,
+): Promise<void> => {
+  await storage.entities.set(row);
+  const replica = replicas.get(storage);
+  if (replica !== undefined) seedReplicaRow(replica, row);
+};
+
 const mkClientWith = async <TActions extends Record<string, AnyActionDef>>(
   actions: TActions,
   appId?: string,
@@ -252,6 +264,7 @@ const mkClientWith = async <TActions extends Record<string, AnyActionDef>>(
     actions,
     fetchImpl: mkRecordingFetch(seen),
   });
+  replicas.set(storage, client.replica);
   await client.handshake();
   return { client, storage, seen };
 };
@@ -327,7 +340,7 @@ describe("draft group.create — app scope (#732)", () => {
 
   it("rewrites the whole group value when the app scope changes", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(platformEntity("g_1", "group", { name: "Team" }));
+    await setRow(storage, platformEntity("g_1", "group", { name: "Team" }));
 
     await client.actions.updateGroupApps({ id: "g_1", apps: ["issues"] });
 
@@ -371,7 +384,7 @@ describe("draft membership — last_grant refusal", () => {
 
   it("delete() of the group's last capable member is refused with last_grant", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(mkMember("gm_1", ["grant.*"]));
+    await setRow(storage, mkMember("gm_1", ["grant.*"]));
 
     const error = await client.actions
       .deleteMembership({ id: "gm_1" })
@@ -384,7 +397,7 @@ describe("draft membership — last_grant refusal", () => {
 
   it("update() emptying the group's only permission list is refused with last_grant", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(mkMember("gm_1", ["grant.*"]));
+    await setRow(storage, mkMember("gm_1", ["grant.*"]));
 
     const error = await client.actions
       .updateMembership({ id: "gm_1", patch: { permissions: [] } })
@@ -397,8 +410,8 @@ describe("draft membership — last_grant refusal", () => {
 
   it("delete() of a non-last member still submits one Action", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(mkMember("gm_1", ["grant.*"]));
-    await storage.entities.set(mkMember("gm_2", ["profile.*"]));
+    await setRow(storage, mkMember("gm_1", ["grant.*"]));
+    await setRow(storage, mkMember("gm_2", ["profile.*"]));
 
     await expect(client.actions.deleteMembership({ id: "gm_1" })).resolves.toBeUndefined();
     expect(actionCalls(seen)).toHaveLength(1);
@@ -415,7 +428,7 @@ describe("draft membership — last_grant refusal", () => {
 describe("draft system — shared verbs", () => {
   it("group.update emits one patch for the named group", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(platformEntity("g_1", "group", { name: "Team" }));
+    await setRow(storage, platformEntity("g_1", "group", { name: "Team" }));
 
     await client.actions.updateGroup({ id: "g_1", name: "Renamed" });
 
@@ -432,7 +445,7 @@ describe("draft system — shared verbs", () => {
 
   it("group.delete emits one delete Update carrying no data", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(platformEntity("g_1", "group", { name: "Team" }));
+    await setRow(storage, platformEntity("g_1", "group", { name: "Team" }));
 
     await client.actions.deleteGroup({ id: "g_1" });
 
@@ -443,7 +456,7 @@ describe("draft system — shared verbs", () => {
 
   it("group.duplicate copies the row into the requested groups", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(platformEntity("g_src", "group", { name: "Team" }));
+    await setRow(storage, platformEntity("g_src", "group", { name: "Team" }));
 
     const copy = await client.actions.duplicateGroup({ id: "g_src", groups: ["g_1"] });
 
@@ -461,7 +474,8 @@ describe("draft system — shared verbs", () => {
 
   it("membership.duplicate copies the member row onto the handle id", async () => {
     const { client, storage, seen } = await mkClient();
-    await storage.entities.set(
+    await setRow(
+      storage,
       platformEntity("gm_src", "grant", {
         group_id: "g_1",
         actor_id: "actor_2",
@@ -496,7 +510,7 @@ describe("draft system — shared verbs", () => {
   it("group.unlink tombstones the live key on the group row", async () => {
     const { client, storage, seen } = await mkClient();
     const group = platformEntity("g_1", "group", { name: "Team" });
-    await storage.entities.set({
+    await setRow(storage, {
       ...group,
       data: {
         fields: {
@@ -630,7 +644,7 @@ describe("client.group read path", () => {
 
     const groupRow = platformEntity("g_1", "group", { name: "Team" });
     seedReplicaRow(client.replica, groupRow);
-    await storage.entities.set(groupRow);
+    await setRow(storage, groupRow);
     const row = await client.group.get("g_1");
     expect(row?.id).toBe("g_1");
     expect(row?.name).toBe("Team");

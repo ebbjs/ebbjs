@@ -248,6 +248,8 @@ export interface ActionReads {
 
 /** The committer plus the local reads the planner resolves an intent against. */
 export interface ActionCapability extends CommitCapability {
+  /** Bring the replica-backed reads current before the planner resolves intents. */
+  hydrate(): Promise<void>;
   readonly read: ActionReads;
 }
 
@@ -1214,6 +1216,7 @@ export function createActionRuntime<S extends Schema<Record<string, AnyModelDef>
     const collector: DraftCollector = { steps: [], batching: new Map() };
     const drafts = buildDrafts(entityDefs, cap, collector);
     const result = build(drafts as ActionDrafts<S>);
+    await cap.hydrate();
     const committed = await commit(await resolveSteps(collector, cap), cap);
     if (committed.response.rejected.length > 0) {
       throw new ActionRejectedError(committed.response.rejected);

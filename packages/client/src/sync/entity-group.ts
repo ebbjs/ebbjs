@@ -6,7 +6,7 @@
  */
 
 import { carriesComponent, systemValueString, type Entity } from "@ebbjs/core";
-import type { StorageAdapter } from "@ebbjs/storage/types";
+import type { Replica } from "@ebbjs/storage/types";
 
 /** A live `ebb/membership` row, reduced to the ids it carries. */
 export interface LiveMembership {
@@ -46,14 +46,14 @@ export function liveMemberships(rows: readonly Entity[]): readonly LiveMembershi
  * needs the row id a delete addresses, which the `groups` accessor's
  * projected group entities do not carry.
  *
- * Reads the member-keyed membership index, so the cost is the row's
- * membership count rather than the size of the `ebb` model.
+ * Reads the replica's member-keyed membership index, so the cost is the
+ * row's membership count rather than the size of the `ebb` model.
  */
 export async function readEntityMemberships(
-  storage: StorageAdapter,
+  replica: Replica,
   entityId: string,
 ): Promise<readonly LiveMembership[]> {
-  const links = await storage.entities.queryByMembershipEntity(entityId);
+  const links = replica.membershipLinks(entityId);
   return links.map((link) => ({
     membershipId: link.membershipId,
     entityId,
@@ -67,10 +67,10 @@ export async function readEntityMemberships(
  * is tombstoned / malformed.
  */
 export async function readMembership(
-  storage: StorageAdapter,
+  replica: Replica,
   membershipId: string,
 ): Promise<LiveMembership | null> {
-  const row = await storage.entities.get(membershipId);
-  if (row === null) return null;
+  const row = replica.get(membershipId);
+  if (row === undefined) return null;
   return liveMembership(row);
 }

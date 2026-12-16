@@ -170,6 +170,7 @@ const ids = async (chain: PromiseLike<readonly { readonly id: string }[]>): Prom
  */
 const evictAndReadBack = async (client: Client, docId: string): Promise<void> => {
   client.replica.evict([docId]);
+  await client.replica.read(docId, [BODY, TITLE]);
   const installed = await client.doc.get(docId);
   expect(Object.keys(installed?.body ?? {})).toEqual(["run_1"]);
   expect(client.replica.isComponentResident(docId, BODY)).toBe(true);
@@ -369,6 +370,8 @@ describe("a row the store supplies rather than the log", () => {
       last_gsn: 1,
     });
 
+    expect(await client.doc.get(docId)).toBeNull();
+    await client.replica.read(docId, [BODY, TITLE]);
     const installed = await client.doc.get(docId);
     expect(Object.keys(installed?.body ?? {})).toEqual(["run_1"]);
 

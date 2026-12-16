@@ -3,9 +3,9 @@
  *
  * `client.<entity>.query()` returns the same typed thenable chain
  * the relationship accessors consume — one chain, one projection. The
- * namespace is a thin layer over the client's `storage` adapter and
- * `replica`; a query lowers to a serializable value, is planned, and
- * executes synchronously over the replica (hydrated first).
+ * namespace is a thin layer over the client's `replica`; a query lowers to a
+ * serializable value, is planned, and executes synchronously over the replica
+ * (hydrated first).
  *
  * `client.<entity>.get(id)` returns the typed projection for a
  * single row with relationship accessors attached for every
@@ -19,13 +19,11 @@ import {
   EBB_COMPONENTS,
   EBB_MODEL_NAME,
   fieldComponent,
-  linkTargets,
   type EbbComponentKind,
   type Entity,
-  type FieldValue,
   type Unset,
 } from "@ebbjs/core";
-import type { Replica, RowMeta, StorageAdapter } from "@ebbjs/storage/types";
+import type { Replica } from "@ebbjs/storage/types";
 import type { Static, TObject, TRecord, TSchema, TString } from "@sinclair/typebox/type";
 
 import type {
@@ -60,7 +58,8 @@ import type { ComponentMigrations } from "./migrations";
 import type { SubscriptionRegistry } from "./subscriptions";
 import { selectionFieldKeys, type Selection } from "./selection";
 import { recordResultRows } from "./traversal-counter";
-import { entityFromMeta, MissingComponentError } from "@ebbjs/storage/replica";
+import { MissingComponentError } from "@ebbjs/storage/replica";
+import { readReplicaRow } from "./replica-row";
 import {
   type AdjacencyReader,
   forwardMany,
@@ -526,9 +525,7 @@ export interface ReplicaAccess {
 
 /**
  * Wrap the replica's synchronous adjacency reads in the async
- * {@link AdjacencyReader} the traversal helpers consume. The replica is
- * the materialized read path after #496, so its indices replace the
- * storage adapter's async index reads.
+ * {@link AdjacencyReader} the traversal helpers consume.
  */
 function replicaAdjacency(access: ReplicaAccess): AdjacencyReader {
   return {
@@ -559,34 +556,23 @@ function replicaAdjacency(access: ReplicaAccess): AdjacencyReader {
  * for both directions — a relationship declared with `as: "x"` is
  * reachable as `<source>.x` (forward) and `<target>.x` (reverse).
  *
- * The accessor functions close over `storage` and resolve ids
- * lazily; awaiting them hits the cache on demand.
+ * The accessor functions close over the replica binding and resolve ids
+ * lazily; awaiting them hits the replica on demand.
  */
 function buildRowAccessors(
   entityName: string,
   sourceId: string,
-  storage: StorageAdapter,
   registry: ModelRegistry,
+  replica: ReplicaAccess,
   migrations?: ComponentMigrations,
-  replica?: ReplicaAccess,
 ): Record<string, RowAccessor> {
   const out: Record<string, RowAccessor> = {};
-  const readLocalEntity = (id: string): Promise<Entity | null> => storage.entities.get(id);
-  // Traversals read the adjacency index rather than scanning the
-  // `relationship` / `membership` type, so their cost tracks the
-  // source row's degree. The replica owns the index once supplied;
-  // otherwise the storage adapter's async index stays the default.
-  const adjacency: AdjacencyReader =
-    replica !== undefined
-      ? replicaAdjacency(replica)
-      : {
-          forwardTargets: async (sourceId, as, type) => {
-            const row = await storage.entities.get(sourceId);
-            return row === null || row.deleted_hlc !== null ? [] : linkTargets(row, as, type);
-          },
-          reverseSourceIds: (query) => storage.entities.queryByRelationship(query),
-          membershipsOf: (entityId) => storage.entities.queryByMembershipEntity(entityId),
-        };
+  const readLocalEntity = (id: string): Promise<Entity | null> =>
+    readReplicaRow(replica.replica, id);
+  // Traversals read the replica's adjacency index rather than scanning the
+  // `relationship` / `membership` type, so their cost tracks the source row's
+  // degree.
+  const adjacency: AdjacencyReader = replicaAdjacency(replica);
 
   // Forward accessors — relationships where this entity is the source.
   for (const rel of registry.getRelationshipsForSource(entityName)) {
@@ -695,9 +681,8 @@ const toEntitySnapshot = <TWire extends Record<string, TSchema>>(
 });
 
 /**
- * Mount a row subscription for `id` on the registry. A namespace built without
- * a replica binding has no trigger, so the returned unsubscribe is a no-op. The
- * subscription claims the selected components until it is released.
+ * Mount a row subscription for `id` on the registry. The subscription claims the
+ * selected components until it is released.
  *
  * A snapshot is the current projection, a tombstone included. An `unloaded`
  * names a component the read held that the replica released, or the row
@@ -705,7 +690,7 @@ const toEntitySnapshot = <TWire extends Record<string, TSchema>>(
  * reported.
  */
 const subscribeToEntity = <TWire extends Record<string, TSchema>>(
-  access: ReplicaAccess | null,
+  access: ReplicaAccess,
   entityName: string,
   id: string,
   shape: TObject<TWire>,
@@ -715,7 +700,6 @@ const subscribeToEntity = <TWire extends Record<string, TSchema>>(
   fields?: readonly string[] | null,
   components?: readonly string[] | null,
 ): (() => void) => {
-  if (access === null) return () => {};
   const fire = (released: readonly string[]): void => {
     const row = access.replica.get(id);
     if (row === undefined) {
@@ -750,11 +734,8 @@ const subscribeToEntity = <TWire extends Record<string, TSchema>>(
  * Mount the accessor listener for `id`. It is the same row subscription
  * `subscribe` uses, so the row's components are claimed once for both.
  */
-const subscribeToAccessors = (
-  access: ReplicaAccess | null,
-  id: string,
-  cb: () => void,
-): (() => void) => (access === null ? () => {} : mountRowSubscription(access, id, cb));
+const subscribeToAccessors = (access: ReplicaAccess, id: string, cb: () => void): (() => void) =>
+  mountRowSubscription(access, id, cb);
 
 /** Open the row entry and attach one listener; the detach releases the share. */
 const mountRowSubscription = (
@@ -804,9 +785,8 @@ export function createEntityNamespace<
 >(
   entityName: string,
   shape: TObject<ShapeFields<TFields>>,
-  storage: StorageAdapter,
   read: ReadCapability,
-  replica?: ReplicaAccess,
+  replica: ReplicaAccess,
   view?: EbbComponentKind,
 ): EntityNamespace<TFields, TAccessors, TJoins> {
   const registry = read.registry;
@@ -830,17 +810,10 @@ export function createEntityNamespace<
     if (entity.model !== entityName) return null;
     const row = visibleRow(entity, view);
     if (row === null) return null;
-    const accessors = buildRowAccessors(
-      entityName,
-      entity.id,
-      storage,
-      registry,
-      read.migrations,
-      replica,
-    );
+    const accessors = buildRowAccessors(entityName, entity.id, registry, replica, read.migrations);
     const subscribe = (cb: (event: EntityEvent<TFields>) => void): (() => void) =>
       subscribeToEntity(
-        replica ?? null,
+        replica,
         entityName,
         entity.id,
         shape,
@@ -851,7 +824,7 @@ export function createEntityNamespace<
         components,
       );
     const subscribeAccessors = (cb: () => void): (() => void) =>
-      subscribeToAccessors(replica ?? null, entity.id, cb);
+      subscribeToAccessors(replica, entity.id, cb);
     // Accessors spread last so a declared relationship shadows a
     // same-named field; the entity id spreads after them so it wins
     // over both.
@@ -884,34 +857,13 @@ export function createEntityNamespace<
   };
 
   /**
-   * Read one stored row from its envelope and the components asked for. Used by
-   * the dual read path when a row is only in the durable store (a direct
-   * adapter-backed namespace, or a row not yet mirrored into the replica).
-   */
-  const readStoredRow = async (
-    id: string,
-    meta: RowMeta,
-    carried: readonly string[],
-    components: readonly string[] | null,
-  ): Promise<Entity> => {
-    const wanted = components ?? carried;
-    const fields: Record<string, FieldValue> = {};
-    for (const component of wanted) {
-      const value = await storage.entities.readComponent(id, component);
-      if (value !== undefined) fields[componentField(component)] = value;
-    }
-    return assertCarriedSupplied(entityFromMeta(meta, fields), wanted, carried);
-  };
-
-  /**
    * The single-row read. `select` narrows both the projection and the
-   * components held; without one the read returns every component the stored
-   * row carries and holds every one that is not resident.
+   * components held; without one the read returns every component the replica
+   * index says the row carries and holds every one that is not resident.
    *
-   * The carried-set, hold and short-read guard half is transitional: it moves
-   * onto the replica with #1038, which collapses the two read models
-   * (`rowMeta` / `componentsOf` plus the replica index stay separate here only
-   * until then).
+   * Carried set and presence are the replica index's answers; a row the
+   * replica does not hold reads as absent. A value it does not hold is
+   * installed through the replica's store seam.
    */
   const getRow = async (
     id: string,
@@ -924,59 +876,20 @@ export function createEntityNamespace<
     const components = fields === null ? null : componentsForSelection(fields);
     // The accessors read the replica's adjacency, so bring it up to date
     // before building them. Memoized on the client, so this is one real await.
-    if (replica === undefined) {
-      const meta = await storage.entities.rowMeta(id);
-      if (meta === null || meta.model !== entityName) return null;
-      const carried = await storage.entities.componentsOf(id);
-      return buildRow(await readStoredRow(id, meta, carried, components), fields, components);
-    }
     await replica.hydrate();
 
-    // Presence and model are index questions (row envelope or replica row),
-    // never a whole-row store read.
     const mirrored = replica.replica.get(id);
-    if (mirrored === undefined) {
-      const meta = await storage.entities.rowMeta(id);
-      if (meta === null || meta.model !== entityName) return null;
-      const carried = await storage.entities.componentsOf(id);
-      // A row the replica lost (or never applied) is rebuilt from the store's
-      // component index, one component read per carried component, so the
-      // entry it installs keeps the full carried set.
-      const release = await replica.replica.hold(id, carried);
-      try {
-        const row = replica.replica.get(id);
-        if (row !== undefined) {
-          return buildRow(
-            assertCarriedSupplied(row, components ?? carried, carried),
-            fields,
-            components,
-          );
-        }
-        return buildRow(await readStoredRow(id, meta, carried, components), fields, components);
-      } finally {
-        release();
-      }
-    }
-    if (mirrored.model !== entityName) return null;
+    if (mirrored === undefined || mirrored.model !== entityName) return null;
 
-    // The carried set comes from the store's component index, plus whatever
-    // the replica already composes. A component with no value in memory is
-    // read from the per-component store through a hold.
-    const stored = await storage.entities.componentsOf(id);
-    const residentFields = Object.keys(mirrored.data.fields).map((field) =>
-      fieldComponent(entityName, field),
-    );
-    const carried = [...new Set([...stored, ...residentFields])];
+    const carried = replica.replica.carriedComponents(id);
     const wanted = components ?? carried;
-    if (
-      fields === null &&
-      wanted.every((component) => replica.replica.isComponentResident(id, component))
-    ) {
-      return buildRow(mirrored, null, null);
-    }
     const missing = wanted.filter(
-      (component) => !replica.replica.isComponentResident(id, component),
+      (component) =>
+        carried.includes(component) && !replica.replica.isComponentResident(id, component),
     );
+    if (missing.length === 0) {
+      return buildRow(assertCarriedSupplied(mirrored, wanted, carried), fields, components);
+    }
     const release = await replica.replica.hold(id, missing);
     try {
       const row = replica.replica.get(id) ?? mirrored;
@@ -988,14 +901,6 @@ export function createEntityNamespace<
 
   return {
     query(): QueryBuilder<TFields, TJoins, NoJoins, QueryRow<TFields>> {
-      // Only a directly-constructed namespace can lack the binding;
-      // `createClient` always supplies one. Falling back to the storage
-      // shim here would silently read a stale, scan-based path.
-      if (replica === undefined) {
-        throw new Error(
-          `client.${entityName}.query(): no replica binding — build the namespace through createClient (or pass a ReplicaAccess)`,
-        );
-      }
       const binding = {
         entityName,
         registry,
@@ -1021,13 +926,6 @@ export function createEntityNamespace<
       filter: QueryFilter<TFields>,
       cb: (snapshot: CollectionSnapshot<TFields>) => void,
     ): () => void {
-      if (replica === undefined) {
-        // No replica binding → no engine binding for a change event. A
-        // one-shot read is still available through `client.<entity>.query()`.
-        return () => {
-          // no-op
-        };
-      }
       const query = queryForFilter(entityName, filter, view);
       // The retained result is the matching id list, so the listener fires only
       // when the set of matching ids changes: a field edit that leaves a row
@@ -1094,15 +992,10 @@ function componentValueShape<TFields extends Record<string, TSchema>>(
 }
 
 /** `client.group`: the read-only namespace over rows carrying `ebb/group`. */
-function createGroupNamespace(
-  storage: StorageAdapter,
-  read: ReadCapability,
-  replica?: ReplicaAccess,
-): GroupNamespace {
+function createGroupNamespace(read: ReadCapability, replica: ReplicaAccess): GroupNamespace {
   return createEntityNamespace<GroupFieldMap, MembershipAccessors>(
     EBB_MODEL_NAME,
     componentValueShape<GroupFieldMap>(read, EBB_COMPONENTS.group),
-    storage,
     read,
     replica,
     "group",
@@ -1111,14 +1004,12 @@ function createGroupNamespace(
 
 /** `client.membership`: the read-only namespace over rows carrying `ebb/grant`. */
 function createMembershipNamespace(
-  storage: StorageAdapter,
   read: ReadCapability,
-  replica?: ReplicaAccess,
+  replica: ReplicaAccess,
 ): MembershipNamespace {
   return createEntityNamespace<GrantFieldMap, MembershipAccessors>(
     EBB_MODEL_NAME,
     componentValueShape<GrantFieldMap>(read, EBB_COMPONENTS.grant),
-    storage,
     read,
     replica,
     "grant",
@@ -1134,26 +1025,19 @@ function createMembershipNamespace(
  */
 export function buildEntityNamespaces<
   S extends Schema<Record<string, ModelDef<Record<string, TSchema>>>, unknown>,
->(
-  schema: S,
-  storage: StorageAdapter,
-  read: ReadCapability,
-  replica?: ReplicaAccess,
-): EntityNamespaces<S> {
+>(schema: S, read: ReadCapability, replica: ReplicaAccess): EntityNamespaces<S> {
   const out: Record<string, EntityNamespace<Record<string, TSchema>>> = {};
   for (const [name, def] of Object.entries(schema.models)) {
     // The static accessor record is derived by `EntityNamespaces<S>`
     // from the schema's relationship map; the registry is the runtime
     // authority for which accessors actually attach.
-    out[name] = createEntityNamespace(def.name, def.shape, storage, read, replica);
+    out[name] = createEntityNamespace(def.name, def.shape, read, replica);
   }
-  out["group"] = createGroupNamespace(storage, read, replica) as unknown as EntityNamespace<
+  out["group"] = createGroupNamespace(read, replica) as unknown as EntityNamespace<
     Record<string, TSchema>
   >;
-  out["membership"] = createMembershipNamespace(
-    storage,
-    read,
-    replica,
-  ) as unknown as EntityNamespace<Record<string, TSchema>>;
+  out["membership"] = createMembershipNamespace(read, replica) as unknown as EntityNamespace<
+    Record<string, TSchema>
+  >;
   return out as EntityNamespaces<S>;
 }
