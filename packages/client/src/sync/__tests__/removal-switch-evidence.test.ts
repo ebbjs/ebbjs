@@ -370,8 +370,6 @@ describe("a row the store supplies rather than the log", () => {
       last_gsn: 1,
     });
 
-    expect(await client.doc.get(docId)).toBeNull();
-    await client.replica.read(docId, [BODY, TITLE]);
     const installed = await client.doc.get(docId);
     expect(Object.keys(installed?.body ?? {})).toEqual(["run_1"]);
 

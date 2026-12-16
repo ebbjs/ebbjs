@@ -2755,7 +2755,7 @@ export class SyncClient<
   } | null> {
     const meta = await this.storage.entities.rowMeta(id);
     if (meta === null) return null;
-    return { components: await this.storage.entities.componentsOf(id), versions: {} };
+    return { components: await this.storage.entities.componentsOf(id), versions: meta.versions };
   }
 
   /**
