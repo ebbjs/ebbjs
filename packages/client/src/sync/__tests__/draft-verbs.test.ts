@@ -18,7 +18,7 @@ import {
   type Update,
 } from "@ebbjs/core";
 import { createMemoryAdapter } from "@ebbjs/storage/memory";
-import { applyUpdate, createReplica } from "@ebbjs/storage/replica";
+import { applyUpdate } from "@ebbjs/storage/replica";
 import type { Replica } from "@ebbjs/storage/types";
 
 import { defineComponent, defineModel, e } from "@ebbjs/schema";
@@ -408,14 +408,7 @@ describe("drafts — drop", () => {
 describe("drafts — duplicate", () => {
   it("hydrates the durable replica before resolving a cold action's reads", async () => {
     const storage = createMemoryAdapter();
-    const row = syncedRow("todo_1", "todo", { tags: [], title: "Ship", completed: false });
-    const membership = membershipRow("eg_todo_1_0", "todo_1", "g_1");
-    await storage.entities.set(row);
-    await storage.entities.set(membership);
-    const seeded = createReplica();
-    seedReplicaRow(seeded, row);
-    seedReplicaRow(seeded, membership);
-    await storage.replica.save(seeded.toRecord());
+    await seedTodo(storage, "todo_1", { title: "Ship", completed: false }, ["g_1"]);
     const seen: RecordedRequest[] = [];
     const client = createClient({
       serverUrl: "http://localhost:4000",
