@@ -108,6 +108,32 @@ export const buildPatchAction = (counter = 1): Action => {
   };
 };
 
+/**
+ * A `delete` for `todo_1`, applied after {@link buildPutAction} — its one
+ * Update names no component, so it only retires the row. It sets
+ * `deleted_hlc` and leaves the row's `exists` bit alone; see
+ * {@link buildPutAction} for how `counter` orders the HLC independently of
+ * GSN.
+ */
+export const buildDeleteAction = (counter = 2): Action => {
+  const hlc = makeHlc(HLC_BASE, counter);
+
+  return {
+    id: "a_2_delete",
+    actor_id: "a_user1",
+    hlc,
+    gsn: 2,
+    updates: [
+      {
+        id: "u_2_delete",
+        subject_id: "todo_1",
+        method: "delete",
+        data: null,
+      },
+    ],
+  };
+};
+
 /** One atomic component Update: the whole value at one leaf. */
 const systemRowUpdate = (
   kind: EbbComponentKind,

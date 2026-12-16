@@ -201,6 +201,11 @@ export interface EntityStore {
    * names the appended log position, the durable applied position advances in
    * the same transaction, and when `options.versionOf` is supplied the written
    * components' version stamps land in the same transaction.
+   *
+   * The batch and its `appliedPosition` are one step under the adapter's write
+   * queue, next to the log append that produced them. Calling this directly is
+   * not a serialization point: it does not order itself against an in-flight
+   * `append`.
    */
   writeComponents(
     writes: readonly ComponentWrite[],
