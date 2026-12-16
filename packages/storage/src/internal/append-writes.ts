@@ -1,12 +1,18 @@
 import type { LoggedAction } from "../types/action-log";
 import type { ComponentWrite } from "../types/entity-store";
 
-/** The durable row-store writes a batch of appended Actions carries. */
-export const componentWritesOf = (entries: readonly LoggedAction[]): ComponentWrite[] => {
+/**
+ * The row-store writes for a batch of logged Actions. A fallback HLC covers a
+ * repair of an Action that carries none; it is called once per Update.
+ */
+export const componentWritesOf = (
+  entries: readonly LoggedAction[],
+  fallbackHlc?: () => string,
+): ComponentWrite[] => {
   const writes: ComponentWrite[] = [];
   for (const entry of entries) {
     for (const update of entry.added) {
-      writes.push({ update, gsn: entry.action.gsn, hlc: entry.action.hlc });
+      writes.push({ update, gsn: entry.action.gsn, hlc: entry.action.hlc ?? fallbackHlc?.() });
     }
   }
   return writes;

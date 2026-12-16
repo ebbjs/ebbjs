@@ -87,17 +87,18 @@ writers whose component writes race.
   queue could go stale and re-plan an append from a position the store has
   passed. Removing the read needs the watermark read inside the write's own
   transaction (the single-transaction append below), or the store ceasing to
-  accept direct writes.
+  accept direct writes. Tracked by #1069.
 - The client still writes the row store outside the queue in one place:
   `mirrorReplicaRows` calls `entities.set`. A queued append can still interleave
   with it; this ADR does not close that path, and the queue is not the seam that
-  should swallow the whole `EntityStore`.
+  should swallow the whole `EntityStore`. Tracked by #981.
 - Two tests force the interleaving and one covers rejection isolation, all in
   the shared adapter suite, so memory and IndexedDB cannot drift apart again.
   The ordering test asserts that no later append has written rows while one
   append holds the store — an assertion, not a race margin. `readBase` has its
-  own member test: a rebuild held in flight leaves the append queued behind it
-  unincluded in the base it returns.
+  own member tests: a rebuild held in flight leaves the append queued behind it
+  unincluded in the base it returns, and an append cannot land while a non-empty
+  tail repair is writing it.
 
 ## Alternatives
 
@@ -114,7 +115,7 @@ writers whose component writes race.
   `ActionLog.append` and `EntityStore.writeComponents` with the watermark and
   tail read inside one IndexedDB readwrite transaction. The memory adapter needs
   none of it, and the invariant must not come to depend on IndexedDB's
-  transaction scheduling.
+  transaction scheduling. Tracked by #1069.
 - _Serializing in the client instead of the adapter_: rejected. The invariant
   belongs to the store the two writers share, and the next caller — a second
   backfill, a seed, a repair — would reopen it.
@@ -126,4 +127,4 @@ writers whose component writes race.
   move to `readBase`. Composed by the client, the rebuild and the tail it
   ingests are two observations of a store another append can move between.
 
-References: #1063, #473, #1060; ADR 0003, ADR 0009.
+References: #1063, #1069, #981, #473, #1060; ADR 0003, ADR 0009.

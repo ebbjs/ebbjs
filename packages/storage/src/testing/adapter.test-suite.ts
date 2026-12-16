@@ -374,7 +374,6 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         expect(base.entries.map((entry) => entry.id)).toEqual(["todo_1"]);
         expect(base.leafComponentsRead).toBe(1);
         expect(base.tail).toEqual([]);
-        expect(base.repaired).toBe(false);
         // An empty tail must not open a component write.
         expect(write).not.toHaveBeenCalled();
         write.mockRestore();
@@ -403,7 +402,6 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         expect(base.rows).toBe(0);
         expect(base.entries).toEqual([]);
         expect(base.tail.map((entry) => entry.position)).toEqual([1, 2]);
-        expect(base.repaired).toBe(true);
         expect(await adapter.entities.appliedPosition()).toBe(2);
         expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
           value: "Updated",
@@ -427,7 +425,6 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         expect(base.appliedPosition).toBe(0);
         expect(base.rows).toBe(0);
         expect(base.tail).toHaveLength(1);
-        expect(base.repaired).toBe(false);
         expect(spy).not.toHaveBeenCalled();
         expect(await adapter.entities.appliedPosition()).toBe(0);
         expect(await adapter.entities.rowMeta("todo_1")).toBe(null);
@@ -475,13 +472,67 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         expect(base.rows).toBe(1);
         expect(base.entries.map((entry) => entry.id)).toEqual(["todo_1"]);
         expect(base.tail).toEqual([]);
-        expect(base.repaired).toBe(false);
         expect(writeCalls).toBe(1);
         expect(await adapter.entities.appliedPosition()).toBe(2);
         expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
           value: "Updated",
         });
         rebuild.mockRestore();
+        write.mockRestore();
+      });
+
+      it("holds an append queued behind a non-empty tail repair", async () => {
+        const adapter = await factory();
+
+        // Leave the log one entry ahead of the store so the base has a real tail.
+        const failed = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockRejectedValueOnce(new Error("write failed"));
+        await expect(adapter.actions.append(buildPutAction())).rejects.toThrow("write failed");
+        failed.mockRestore();
+
+        const repairStarted = deferred();
+        const gate = deferred();
+        const writeThrough = adapter.entities.writeComponents.bind(adapter.entities);
+        let repairHeld = false;
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockImplementation(async (writes, options) => {
+            if (!repairHeld) {
+              repairHeld = true;
+              repairStarted.resolve();
+              await gate.promise;
+            }
+            await writeThrough(writes, options);
+          });
+
+        const reading = adapter.readBase({
+          repair: { versionOf: () => 1, hlc: () => makeHlc(HLC_BASE, 9) },
+        });
+        await repairStarted.promise;
+        const appended = adapter.actions.append(buildPatchAction());
+
+        await waitForUnreachable();
+        // The repair holds the queue member, so neither the append's log entry
+        // nor its rows can land before the tail is written.
+        expect(repairHeld).toBe(true);
+        expect(write).toHaveBeenCalledTimes(1);
+        expect(await adapter.actions.lastPosition()).toBe(1);
+        expect(await adapter.entities.appliedPosition()).toBe(0);
+
+        gate.resolve();
+        const base = await reading;
+        await appended;
+
+        expect(base.appliedPosition).toBe(0);
+        expect(base.lastPosition).toBe(1);
+        expect(base.tail.map((entry) => entry.position)).toEqual([1]);
+        expect(write).toHaveBeenCalledTimes(2);
+        expect(await adapter.actions.lastPosition()).toBe(2);
+        expect(await adapter.entities.appliedPosition()).toBe(2);
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
+          value: "Updated",
+        });
         write.mockRestore();
       });
     });

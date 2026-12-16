@@ -1,6 +1,7 @@
 import type { ActionLog } from "../types/action-log";
 import type { EntityStore } from "../types/entity-store";
 import type { BaseRead, ReadBaseOptions, StorageAdapter } from "../types/storage-adapter";
+import { componentWritesOf } from "./append-writes";
 import type { WriteQueue } from "./write-queue";
 
 export interface CreateReadBaseOptions {
@@ -27,23 +28,12 @@ export const createReadBase = ({
       const rebuilt = await entityStore.rebuildRows({ readValue: options?.readValue });
       const tail = await actionLog.readTail(appliedPosition);
       const repair = options?.repair;
-      let repaired = false;
       if (repair !== undefined && tail.length > 0) {
         const last = tail[tail.length - 1];
-        await entityStore.writeComponents(
-          tail.flatMap((entry) =>
-            entry.added.map((update) => ({
-              update,
-              gsn: entry.action.gsn,
-              hlc: entry.action.hlc ?? repair.hlc(entry),
-            })),
-          ),
-          {
-            appliedPosition: last.position,
-            versionOf: repair.versionOf,
-          },
-        );
-        repaired = true;
+        await entityStore.writeComponents(componentWritesOf(tail, repair.hlc), {
+          appliedPosition: last.position,
+          versionOf: repair.versionOf,
+        });
       }
       return {
         appliedPosition,
@@ -52,7 +42,6 @@ export const createReadBase = ({
         rows: rebuilt.rows,
         leafComponentsRead: rebuilt.leafComponentsRead,
         tail,
-        repaired,
       };
     });
 };

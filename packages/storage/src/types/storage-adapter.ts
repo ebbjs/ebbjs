@@ -8,8 +8,8 @@ import type { RowEntry } from "../replica/row-index";
 export interface BaseRepairOptions {
   /** The declared version of each written component. */
   readonly versionOf?: VersionOf;
-  /** The HLC for a tail Action that carries none; used only when repairing. */
-  readonly hlc: (entry: LoggedAction) => string;
+  /** The HLC for an Update whose Action carries none; called once per Update while repairing. */
+  readonly hlc: () => string;
 }
 
 /** What reading the durable base may do beyond observing it. */
@@ -26,16 +26,14 @@ export interface BaseRead {
   readonly appliedPosition: number;
   /** The log's head when the base was read (the replica's load revision). */
   readonly lastPosition: number;
-  /** One entry per durable row, ascending by id. */
+  /** Rows rebuilt from the store at `appliedPosition`, ascending by id; tail entries are separate. */
   readonly entries: readonly RowEntry[];
-  /** Rows rebuilt (tombstones included). */
+  /** Rows rebuilt at `appliedPosition` (tombstones included). */
   readonly rows: number;
   /** Component values read to build the entries. */
   readonly leafComponentsRead: number;
   /** Entries past `appliedPosition`, in order; empty when the store is current. */
   readonly tail: readonly LoggedAction[];
-  /** True when the tail's component writes were landed. */
-  readonly repaired: boolean;
 }
 
 /**
