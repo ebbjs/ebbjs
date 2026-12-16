@@ -142,7 +142,7 @@ describe("QueryBuilder.subscribe", () => {
     expect(seen).toHaveLength(0);
   });
 
-  it("does not fire for a storage shim write the replica never sees", async () => {
+  it("does not fire for a committed-store write the replica never sees", async () => {
     const storage = createMemoryAdapter();
     const client = createClient({
       serverUrl: "http://localhost:4000",

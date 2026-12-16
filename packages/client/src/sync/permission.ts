@@ -12,11 +12,13 @@
  * `can()` asks the same question as a query, so an app can decide what
  * to render *before* attempting a write. Both paths resolve a subject's
  * rule through {@link resolveRule} and decide it through
- * {@link decideRule}, so they cannot disagree on the rule table. The
- * write path additionally unions the Action's in-flight bootstrap grant
- * and in-flight `membership` puts, which a query over committed state
- * cannot see; `can()` is correspondingly conservative and reports
- * `unknown` where it cannot resolve a subject.
+ * {@link decideRule}, so they cannot disagree on the rule table. Both read
+ * the local view — the replica's composed rows and indices when it holds
+ * the subject, the committed store for evicted or out-of-scope rows — so a
+ * pending local write is visible before its echo. The write path additionally
+ * unions the Action's own in-flight bootstrap grant and in-flight
+ * `membership` puts, which the local view cannot see until the Action is
+ * applied; `can()` reports `unknown` where it cannot resolve a subject.
  *
  * A permission is held in a group when one of its grants covers the
  * write's subject: the grant's subject is the write's subject or an
@@ -57,7 +59,7 @@ import {
   type FieldValue,
 } from "@ebbjs/core";
 import { entityFromMeta } from "@ebbjs/storage/replica";
-import type { StorageAdapter } from "@ebbjs/storage/types";
+import type { Replica, StorageAdapter } from "@ebbjs/storage/types";
 import { buildSubjectWrites, type SubjectWrites } from "@ebbjs/write";
 
 import { liveMembership, type LiveMembership } from "./entity-group";
@@ -176,11 +178,16 @@ const describeViolation = (violation: PermissionViolation): string => {
   }
 };
 
-/** The actor's cached groups plus the stores the read model consults. */
+/**
+ * The actor's cached groups plus the read sources a local check consults: the
+ * replica local view when it holds the subject, and the committed store as the
+ * fallback for evicted or out-of-scope rows.
+ */
 export interface PermissionContext {
   readonly actorId: string;
   readonly actorGroups: readonly { id: string; permissions: readonly string[] }[];
   readonly storage: StorageAdapter;
+  readonly replica: Replica;
 }
 
 const VERBS: ReadonlySet<string> = new Set(["create", "update", "delete"]);
@@ -299,13 +306,13 @@ interface RuleInputs {
   /** The entity's group set (its `membership` memberships). */
   readonly groupSetFor: (id: string) => Promise<readonly string[]>;
   /**
-   * The entity's **committed** group set: its local `membership` rows,
-   * never the puts riding in the same Action. The share rule reads this,
-   * because an entity the store has not filed yet is new to it and the
-   * target gate stands alone (#623) — the server reads its caches the same
-   * way.
+   * The entity's **filed** group set: the memberships the local view already
+   * holds for it, never the puts riding in the same Action. The share rule
+   * reads this, because an entity the local view has not filed yet is new to
+   * it and the target gate stands alone (#623) — the server reads its caches
+   * the same way.
    */
-  readonly committedGroupSetFor: (id: string) => Promise<readonly string[]>;
+  readonly filedGroupSetFor: (id: string) => Promise<readonly string[]>;
   readonly readMembership: (membershipId: string) => Promise<LiveMembership | null>;
 }
 
@@ -361,19 +368,119 @@ const readCommittedMembership = async (
 };
 
 /**
- * The store half of {@link RuleInputs}, shared by the write path and the query
- * path so a subject's `exists` / `readMembership` lookups have one
- * implementation. Callers supply `fieldValue` and override `resolveModel` /
- * `groupSetFor` / `committedGroupSetFor` with their own source (the Action's
- * in-flight context, or committed state).
+ * The committed store plus the replica local view a permission check reads.
+ * Predicates inspect row metadata and always-resident leaf/`ebb/*` values, so
+ * the local read is the composed `get` without materializing removable values.
  */
-const storageInputs = (
+interface LocalView {
+  readonly storage: StorageAdapter;
+  readonly replica: Replica;
+}
+
+const localViewOf = (ctx: PermissionContext): LocalView => ({
+  storage: ctx.storage,
+  replica: ctx.replica,
+});
+
+/** One row from the local view, falling back to the committed store for an evicted or out-of-scope id. */
+const readLocalRow = async (view: LocalView, id: string): Promise<Entity | null> => {
+  const row = view.replica.get(id);
+  return row !== undefined ? row : readCommittedRow(view.storage, id);
+};
+
+/** One local-view `ebb/*` kind, falling back to the committed store for an absent row. */
+const readLocalKind = async (
+  view: LocalView,
+  id: string,
+  kind: EbbComponentKind,
+): Promise<Entity | null> => {
+  const row = view.replica.get(id);
+  return row !== undefined ? row : readCommittedKind(view.storage, id, kind);
+};
+
+/** One local-view membership row, falling back to the committed store for an absent row. */
+const readLocalMembership = async (
+  view: LocalView,
+  membershipId: string,
+): Promise<LiveMembership | null> => {
+  const row = view.replica.get(membershipId);
+  return row !== undefined
+    ? liveMembership(row)
+    : readCommittedMembership(view.storage, membershipId);
+};
+
+/**
+ * Live memberships of `entityId` from the local view. Replica links cover every
+ * row the replica holds, including optimistic ones; committed store links cover
+ * evicted/out-of-scope rows the replica never knew, never resurrecting a row
+ * the replica holds as tombstoned or dropped.
+ */
+const readLocalMemberships = async (
+  view: LocalView,
+  entityId: string,
+): Promise<readonly LiveMembership[]> => {
+  const byId = new Map<string, LiveMembership>();
+  for (const link of view.replica.membershipLinks(entityId)) {
+    byId.set(link.membershipId, {
+      membershipId: link.membershipId,
+      entityId,
+      groupId: link.groupId,
+    });
+  }
+  for (const link of await readCommittedMemberships(view.storage, entityId)) {
+    if (byId.has(link.membershipId)) continue;
+    if (view.replica.get(link.membershipId) !== undefined) continue;
+    byId.set(link.membershipId, link);
+  }
+  return [...byId.values()].sort((a, b) =>
+    a.groupId === b.groupId
+      ? a.membershipId.localeCompare(b.membershipId)
+      : a.groupId.localeCompare(b.groupId),
+  );
+};
+
+/**
+ * Grant rows from the local view. The replica index covers every row the
+ * replica holds, including optimistic ones; the committed store's grant index
+ * adds evicted/out-of-scope rows the replica never knew. A row the replica
+ * holds wins over the committed copy.
+ */
+const localGrantRows = async (view: LocalView): Promise<readonly Entity[]> => {
+  const ids = new Set([
+    ...view.replica.components(ebbComponent("grant")),
+    ...(await view.storage.entities.queryByComponent(ebbComponent("grant"))),
+  ]);
+  const rows: Entity[] = [];
+  for (const id of ids) {
+    const row = await readLocalKind(view, id, "grant");
+    if (row !== null) rows.push(row);
+  }
+  return rows;
+};
+
+/**
+ * Grant rows of every group for the draft `last_grant` guard, read from the
+ * replica local view with the committed store as the evicted-row fallback.
+ */
+export const readLocalGrants = (
+  replica: Replica,
   storage: StorageAdapter,
+): Promise<readonly Entity[]> => localGrantRows({ storage, replica });
+
+/**
+ * The local-view half of {@link RuleInputs}, shared by the write path and the
+ * query path so a subject's `exists` / `readMembership` lookups have one
+ * implementation. Callers supply `fieldValue` and override `resolveModel` /
+ * `groupSetFor` / `filedGroupSetFor` with their own source (the Action's
+ * in-flight context, or the local view).
+ */
+const localInputs = (
+  view: LocalView,
   fieldValue: (name: string) => unknown,
-): Omit<RuleInputs, "resolveModel" | "groupSetFor" | "committedGroupSetFor"> => ({
+): Omit<RuleInputs, "resolveModel" | "groupSetFor" | "filedGroupSetFor"> => ({
   fieldValue,
-  exists: (id) => readCommittedRow(storage, id),
-  readMembership: (membershipId) => readCommittedMembership(storage, membershipId),
+  exists: (id) => readLocalRow(view, id),
+  readMembership: (membershipId) => readLocalMembership(view, membershipId),
 });
 
 const asString = (value: unknown): string | null => (typeof value === "string" ? value : null);
@@ -422,9 +529,9 @@ const rowSystemField = (
 };
 
 /**
- * The value a platform row is committed with for one key field, or `null` when
- * the local store knows no live row carrying `kind` (a new row, or one whose
- * row is tombstoned — the server's by-id row is gone too).
+ * The value the local view holds for one platform row key field, or `null` when
+ * it knows no live row carrying `kind` (a new row, or one whose row is
+ * tombstoned — the server's by-id row is gone too).
  */
 const committedSystemField = async (
   subjectId: string,
@@ -637,7 +744,7 @@ async function resolveMembershipRule(
       cachedOnly: true,
     },
   ];
-  const sourceGroups = await inputs.committedGroupSetFor(declaredEntityId);
+  const sourceGroups = await inputs.filedGroupSetFor(declaredEntityId);
   if (sourceGroups.length > 0) {
     rules.push({
       subject: model,
@@ -836,7 +943,8 @@ const collectActionViolations = async (
   const cached = new Map(ctx.actorGroups.map((g) => [g.id, g.permissions]));
   await mergeLocalMemberships(cached, ctx);
 
-  const exists = async (id: string): Promise<Entity | null> => readCommittedRow(ctx.storage, id);
+  const view = localViewOf(ctx);
+  const exists = async (id: string): Promise<Entity | null> => readLocalRow(view, id);
 
   // A row exists because the batch carries its create, and a write to a row
   // that exists is an update. The batch has not materialized anything, so a
@@ -883,7 +991,7 @@ const collectActionViolations = async (
   // The entity's group set: its local membership rows plus the
   // `ebb/membership` writes riding along in the same Action.
   const groupSetFor = async (entityId: string): Promise<readonly string[]> => {
-    const memberships = await readCommittedMemberships(ctx.storage, entityId);
+    const memberships = await readLocalMemberships(view, entityId);
     const groupIds = new Set(memberships.map((m) => m.groupId));
     for (const [, writes] of subjects) {
       if (writes.deleted || writes.kind !== "membership") continue;
@@ -942,11 +1050,11 @@ const collectActionViolations = async (
     // absence is not the same as the row's (`ebb/link` is one).
     const verb: PermissionVerb = writes.deleted ? "delete" : writes.created ? "create" : "update";
     const resolution = await resolveRule(kind, model, subjectId, verb, writes.written, {
-      ...storageInputs(ctx.storage, (name) => subjectField(writes, name)),
+      ...localInputs(view, (name) => subjectField(writes, name)),
       resolveModel,
       groupSetFor,
-      committedGroupSetFor: async (entityId) =>
-        (await readCommittedMemberships(ctx.storage, entityId)).map((m) => m.groupId),
+      filedGroupSetFor: async (entityId) =>
+        (await readLocalMemberships(view, entityId)).map((m) => m.groupId),
     });
     const decision = decideRule(
       resolution,
@@ -982,10 +1090,8 @@ const mergeLocalMemberships = async (
   cached: Map<string, readonly string[]>,
   ctx: PermissionContext,
 ): Promise<void> => {
-  const grantIds = await ctx.storage.entities.queryByComponent(ebbComponent("grant"));
-  for (const id of grantIds) {
-    const row = await readCommittedKind(ctx.storage, id, "grant");
-    if (row === null || row.deleted_hlc !== null) continue;
+  for (const row of await localGrantRows(localViewOf(ctx))) {
+    if (row.deleted_hlc !== null) continue;
     if (systemValueField(row, "grant", "actor_id") !== ctx.actorId) continue;
     const groupId = asString(systemValueField(row, "grant", "group_id"));
     if (groupId === null) continue;
@@ -1082,7 +1188,8 @@ export async function queryEntityPermission(
     return { kind: "unknown", reason: "no-handshake" };
   }
   const id = typeof subject === "string" ? subject : subject.id;
-  const row = await readCommittedRow(ctx.storage, id);
+  const view = localViewOf(ctx);
+  const row = await readLocalRow(view, id);
   if (row === null) {
     return { kind: "unknown", reason: "entity-unknown" };
   }
@@ -1093,7 +1200,7 @@ export async function queryEntityPermission(
   const permissionsFor = buildPermissionsFor(cached, NO_BOOTSTRAP);
 
   const kind = platformKindOf(row);
-  const inputs = storageInputs(ctx.storage, (name) =>
+  const inputs = localInputs(view, (name) =>
     kind === null
       ? row.data?.fields?.[name]?.value
       : (systemValueField(row, kind, name) ?? undefined),
@@ -1101,11 +1208,11 @@ export async function queryEntityPermission(
   const resolution = await resolveRule(kind, row.model, id, verb, NO_WRITTEN, {
     ...inputs,
     resolveModel: async (entityId) => (await inputs.exists(entityId))?.model ?? null,
-    // The query path sees committed state only, so both reads agree.
+    // The query path reads the same local view, so both sources agree.
     groupSetFor: async (entityId) =>
-      (await readCommittedMemberships(ctx.storage, entityId)).map((m) => m.groupId),
-    committedGroupSetFor: async (entityId) =>
-      (await readCommittedMemberships(ctx.storage, entityId)).map((m) => m.groupId),
+      (await readLocalMemberships(view, entityId)).map((m) => m.groupId),
+    filedGroupSetFor: async (entityId) =>
+      (await readLocalMemberships(view, entityId)).map((m) => m.groupId),
   });
   const decision = decideRule(
     resolution,

@@ -79,6 +79,17 @@ const deleteTodo = defineAction(schema, ({ todo: todos }, params: { id: string }
   todos.delete(params.id);
 });
 
+const createNote = defineAction(
+  schema,
+  ({ note: notes }, params: { title: string; draft: string }) => {
+    const created = notes.create(
+      { title: params.title, draft: { text: params.draft } },
+      { groups: ["g_1"] },
+    );
+    return { id: created.id };
+  },
+);
+
 const dropNoteDraft = defineAction(schema, ({ note: notes }, params: { id: string }): void => {
   notes.drop(params.id, ["draft"]);
 });
@@ -197,6 +208,7 @@ const removeMember = defineAction(schema, ({ membership }, params: { memberId: s
 const actions = {
   patchTodo,
   deleteTodo,
+  createNote,
   dropNoteDraft,
   duplicateTodo,
   linkTodoList,
@@ -390,6 +402,31 @@ describe("drafts — drop", () => {
     expect(after.deleted_hlc).toBeNull();
     expect(after.exists).toBe(true);
     expect(after.data.fields).toEqual({});
+  });
+
+  it("sees and drops a component of a pending-created row before its echo", async () => {
+    const { client, storage, seen } = await mkClient();
+    const created = await client.actions.createNote({ title: "New", draft: "hello" });
+    // The create is only in the replica overlay; the committed store has no
+    // row for it yet.
+    expect(await storage.entities.get(created.id)).toBeNull();
+    expect((await client.readLocalEntity(created.id))?.data.fields.title?.value).toBe("New");
+    const before = actionCalls(seen).length;
+
+    await client.actions.dropNoteDraft({ id: created.id });
+
+    const calls = actionCalls(seen);
+    expect(calls).toHaveLength(before + 1);
+    const submitted = decodeActions(calls.at(-1)!);
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]!.updates).toHaveLength(1);
+    expect(submitted[0]!.updates[0]).toMatchObject({
+      subject_id: created.id,
+      component: "note/draft",
+      method: "drop",
+      data: null,
+    });
+    expect(await storage.entities.get(created.id)).toBeNull();
   });
 
   it("refuses a drop of a row the replica cannot see", async () => {
@@ -806,6 +843,25 @@ describe("drafts — membership.update / membership.delete", () => {
   it("membership.delete refuses the group's last capable member locally", async () => {
     const { client, storage, seen } = await mkClient();
     await setRow(storage, mkMember("gm_1", "g_1", ["ebb/grant.*"]));
+
+    const error = await client.actions
+      .removeMember({ memberId: "gm_1" })
+      .catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ActionRejectedError);
+    expect((error as ActionRejectedError).rejections.map((rejection) => rejection.reason)).toEqual([
+      "last_grant",
+    ]);
+    expect(actionCalls(seen)).toHaveLength(0);
+  });
+
+  it("membership.delete refuses a last capable member whose grant row is only in the committed store", async () => {
+    const { client, storage, seen } = await mkClient();
+    await client.hydrateReplica();
+    // An evicted/out-of-scope grant row is absent from the replica; the guard
+    // must still see it through the committed-store fallback.
+    await storage.entities.set(mkMember("gm_1", "g_1", ["ebb/grant.*"]));
+    expect(client.replica.get("gm_1")).toBeUndefined();
 
     const error = await client.actions
       .removeMember({ memberId: "gm_1" })

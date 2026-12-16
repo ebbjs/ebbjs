@@ -224,6 +224,54 @@ describe("the append-only guard", () => {
     expect(h.client.outbox.size()).toBe(queuedBefore);
   });
 
+  it("reads a pending append from a nonresident log map and refuses its rewrite", async () => {
+    const h = harness();
+    // The cold start names the map-shaped log without reading its value, so
+    // the committed key is not in the replica's resident row.
+    await h.storage.entities.set(
+      stampedRow("note_1", "note", {
+        entries: mapOf({ a: entry("first", "u_a") }),
+      }),
+    );
+    await h.client.handshake();
+    expect(h.client.replica.isComponentResident("note_1", "note/entries")).toBe(false);
+
+    const pendingAppend = componentWrite({
+      actionId: "act_pending_append",
+      subjectId: "note_1",
+      field: "entries",
+      data: mapOf({ b: entry("second", "u_b") }),
+    });
+    await h.client.outbox.enqueue(pendingAppend);
+    expect(h.client.replica.isComponentResident("note_1", "note/entries")).toBe(false);
+    const queuedBefore = h.client.outbox.size();
+
+    const rewritePending = componentWrite({
+      actionId: "act_pending_rewrite",
+      subjectId: "note_1",
+      field: "entries",
+      data: mapOf({ b: entry("changed", "u_b2", LATER_HLC) }),
+      hlc: LATER_HLC,
+    });
+    const pendingRefusal = await refusalOf(h, rewritePending);
+    expect(pendingRefusal).toBeInstanceOf(AppendOnlyViolationError);
+    expect(pendingRefusal).toMatchObject({ component: "note/entries", keys: ["b"] });
+
+    const rewriteCommitted = componentWrite({
+      actionId: "act_committed_rewrite",
+      subjectId: "note_1",
+      field: "entries",
+      data: mapOf({ a: entry("changed", "u_a2", LATER_HLC) }),
+      hlc: LATER_HLC,
+    });
+    const committedRefusal = await refusalOf(h, rewriteCommitted);
+    expect(committedRefusal).toBeInstanceOf(AppendOnlyViolationError);
+    expect(committedRefusal).toMatchObject({ component: "note/entries", keys: ["a"] });
+
+    expect(h.client.outbox.size()).toBe(queuedBefore);
+    expect(h.submitted).toHaveLength(0);
+  });
+
   it("does not guard a plain e.map component carrying the same data", async () => {
     const h = harness();
     await h.client.handshake();

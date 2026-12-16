@@ -4,7 +4,7 @@
  *
  * Every locally-authored Action is `enqueue`d — persisted to the
  * injected `OutboxStore`, appended to the in-memory queue, and
- * optimistically applied to the local cache — and then `flush`ed to
+ * optimistically applied to the replica overlay — and then `flush`ed to
  * the server. The store is durable, so construction rehydrates buffered
  * entries back into the queue.
  *
@@ -45,7 +45,7 @@
  *
  * The module depends only on injected seams: the store, an HLC source
  * for the ordering key, `applyOptimistic` (the client wires it to the
- * replica + shim), and `submit` (the network write).
+ * replica overlay), and `submit` (the network write).
  * The client remains the only place that knows about the concrete
  * storage adapter and fetch.
  */
@@ -220,8 +220,9 @@ export interface DetectedConflict {
  */
 export interface OutboxDependencies {
   /**
-   * Optimistically apply an Action's Updates to the local read model
-   * so local reads reflect the write before the server echo.
+   * Optimistically apply an Action's Updates to the replica overlay so local
+   * reads reflect the write before the server echo. The committed store is
+   * never written until the echo lands.
    */
   applyOptimistic(action: Action): Promise<void>;
   /**
@@ -276,14 +277,16 @@ export interface OutboxDependencies {
   /** Mint an id for one detected conflict entry. */
   conflictId: () => string;
   /**
-   * The row captured for `subjectId` immediately before this pass's
-   * window; `null` when none was captured. Keyed by `catchUpId` so one
-   * pass's capture cannot satisfy another pass's read.
+   * The local-view row captured for `subjectId` immediately before this
+   * pass's window — the replica overlay over the committed base; `null` when
+   * none was captured. Keyed by `catchUpId` so one pass's capture cannot
+   * satisfy another pass's read.
    */
   preSyncRow: (catchUpId: string, subjectId: string) => Entity | null;
   /**
-   * The materialized row for `subjectId` at detection — the server's view
-   * once the window landed; `null` when replay yields no row.
+   * The committed-store row for `subjectId` at detection — the server's view
+   * once the window landed, with no local optimistic overlay; `null` when the
+   * store holds no row.
    */
   readEntity: (subjectId: string) => Promise<Entity | null>;
 }
@@ -425,9 +428,9 @@ export interface Outbox {
   releaseConflict(actionId: string): Promise<void>;
   /**
    * Delete a conflicted entry from memory and the store without
-   * touching the local cache. `clearLocalActions` re-materializes
-   * first; this is the row removal both verbs end with. A no-op for an
-   * unknown or non-conflicted id.
+   * touching the replica. `clearLocalActions` re-materializes first; this is
+   * the row removal both verbs end with. A no-op for an unknown or
+   * non-conflicted id.
    */
   clearConflict(actionId: string): Promise<void>;
   /**

@@ -10,7 +10,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import type { Entity } from "@ebbjs/core";
+import { EBB_MODEL_NAME, makeHlc, type Entity } from "@ebbjs/core";
 import type { Replica } from "@ebbjs/storage/types";
 
 import { createClient } from "../client";
@@ -260,6 +260,55 @@ describe("client.can — per-entity form", () => {
       }),
     );
     client.replica.evict(["eg_1", "gm_1"]);
+
+    await expect(client.can("todo_1", "update")).resolves.toEqual({
+      kind: "allowed",
+      groupIds: ["g_2"],
+    });
+  });
+
+  it("reads a pending local create and its membership from the local view", async () => {
+    const { client } = await mkClient([["g_2", ["todo.update"]]]);
+    const hlc = makeHlc(1_711_036_800_000);
+    await client.outbox.enqueue({
+      id: "act_pending",
+      actor_id: ACTOR_ID,
+      hlc,
+      gsn: 0,
+      updates: [
+        {
+          id: "u_todo_create",
+          subject_id: "todo_1",
+          model: "todo",
+          method: "create",
+          hlc,
+          data: null,
+        },
+        {
+          id: "u_todo_title",
+          subject_id: "todo_1",
+          component: "todo/title",
+          method: "replace",
+          data: { value: "Ship", update_id: "u_todo_title", hlc },
+        },
+        {
+          id: "u_membership_create",
+          subject_id: "eg_1",
+          model: EBB_MODEL_NAME,
+          method: "create",
+          hlc,
+          data: null,
+        },
+        {
+          id: "u_membership",
+          subject_id: "eg_1",
+          component: "ebb/membership",
+          method: "replace",
+          data: { value: { entity_id: "todo_1", group_id: "g_2" }, update_id: "u_m", hlc },
+        },
+      ],
+    });
+    expect(await client.storage.entities.get("todo_1")).toBeNull();
 
     await expect(client.can("todo_1", "update")).resolves.toEqual({
       kind: "allowed",

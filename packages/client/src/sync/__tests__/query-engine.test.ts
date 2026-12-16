@@ -88,8 +88,8 @@ const seed = async (client: Client, actions: readonly Action[]): Promise<void> =
 const ids = (rows: readonly { readonly id: string }[]): readonly string[] =>
   rows.map((row) => row.id);
 
-/** The wire entity a direct `storage.entities.set` writes — shim-only. */
-const shimIssue = (id: string, title: string): Entity => ({
+/** The wire entity a direct `storage.entities.set` writes — store-only, not in the replica. */
+const storeOnlyIssue = (id: string, title: string): Entity => ({
   id,
   model: "issue",
   data: { fields: { title: field(title, `u_${id}`), status: field("open", `u_${id}`) } },
@@ -101,10 +101,10 @@ const shimIssue = (id: string, title: string): Entity => ({
 });
 
 describe("client.<entity>.query() — replica read path", () => {
-  it("reads the replica: a shim-only row is invisible, the funneled row is returned", async () => {
+  it("reads the replica: a store-only row is invisible, the funneled row is returned", async () => {
     const client = makeClient();
     await client.hydrateReplica();
-    await client.storage.entities.set(shimIssue("issue_shim", "Shim only"));
+    await client.storage.entities.set(storeOnlyIssue("issue_store_only", "Store only"));
 
     expect(await client.issue.query()).toEqual([]);
 
@@ -240,7 +240,7 @@ describe("QueryBuilder.toQuery() — the serializable value", () => {
   });
 
   it("a chain over materialized rows names no source type", () => {
-    const seedRow = shimIssue("issue_1", "Ship");
+    const seedRow = storeOnlyIssue("issue_1", "Ship");
     // A bare builder has no schema context; field predicates stay valid.
     const query = buildQueryBuilder([seedRow], issue.shape).where("status", "open").toQuery();
     expect(query.source).toBe("");

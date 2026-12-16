@@ -433,9 +433,9 @@ const seedQueryRow = async (
 
 /**
  * The row accessors read the replica (#520): a source's edges are a component
- * read of its own row and the reverse index is replica state, so mirror the
- * shim's link-carrying and membership rows into it. Entity rows that carry
- * neither stay on the shim.
+ * read of its own row and the reverse index is replica state, so seed the
+ * store's link-carrying and membership rows into it. Entity rows that carry
+ * neither stay in the store.
  */
 const seedReplicaFromStore = async (
   storage: StorageAdapter,
@@ -1448,15 +1448,15 @@ describe("draft create / update — runtime validation", () => {
   it("create() omits a defaulted field from the wire so the default stands", async () => {
     const seen: string[] = [];
     const { client, storage } = await mkClient(seen);
-    await expect(
-      client.actions.createTodo({
-        input: { title: "Ship", completed: false },
-        ...createOpts,
-      }),
-    ).resolves.toBeDefined();
-    const rows = await storage.entities.query("todo");
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.data?.fields).not.toHaveProperty("priority");
+    const created = await client.actions.createTodo({
+      input: { title: "Ship", completed: false },
+      ...createOpts,
+    });
+    // Before the echo the row is only in the local view; its wire fields
+    // carry no defaulted field, so the default stands on the server.
+    expect(await storage.entities.query("todo")).toEqual([]);
+    const row = await client.readLocalEntity(created.id);
+    expect(row?.data.fields).not.toHaveProperty("priority");
   });
 
   it("create() requires a field with no default", async () => {

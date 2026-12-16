@@ -419,6 +419,77 @@ describe("client.conflicts (#781)", () => {
     ]);
   });
 
+  it("captures before from the local view and after from the committed store", async () => {
+    const storage = createMemoryAdapter();
+    const stub = mkStubFetch();
+    const client = mkClient(stub.fn, storage);
+    await client.outbox.enqueue(
+      mkTodoWrite({ id: "act_local", value: "mine", updateId: "u_local", hlc: LATER_HLC, gsn: 0 }),
+    );
+    expect(await storage.entities.get("todo_1")).toBeNull();
+    await (
+      client as unknown as { capturePreSyncSnapshots(catchUpId: string): Promise<void> }
+    ).capturePreSyncSnapshots("cu_1");
+
+    const peer = mkTodoWrite({
+      id: "act_peer",
+      value: "theirs",
+      updateId: "u_peer",
+      hlc: PEER_HLC,
+      gsn: 9,
+    });
+    await callApplyAction(client, peer, "g_1");
+    await client.outbox.detectConflicts([peer], "cu_1");
+
+    const state = (await onlyConflict(client)).subjectStates[0];
+    // The local overlay still wins the HLC merge, while `after` is the
+    // committed store's row the server wrote.
+    expect(state?.before?.data.fields.title.value).toBe("mine");
+    expect(state?.after?.data.fields.title.value).toBe("theirs");
+    expect((await storage.entities.get("todo_1"))?.data.fields.title.value).toBe("theirs");
+    expect((await client.readLocalEntity("todo_1"))?.data.fields.title.value).toBe("mine");
+  });
+
+  it("captures a cold client's local view from the committed store plus outbox overlay", async () => {
+    const storage = createMemoryAdapter();
+    const stub = mkStubFetch();
+    const clientA = mkClient(stub.fn, storage);
+    await callApplyAction(
+      clientA,
+      mkTodoWrite({
+        id: "act_base",
+        value: "base",
+        updateId: "u_base",
+        hlc: makeHlc(1_711_036_799_000),
+        gsn: 1,
+      }),
+      "g_1",
+    );
+    await clientA.outbox.enqueue(
+      mkTodoWrite({ id: "act_local", value: "mine", updateId: "u_local", hlc: LATER_HLC, gsn: 0 }),
+    );
+    clientA.close();
+
+    const clientB = mkClient(stub.fn, storage);
+    await (
+      clientB as unknown as { capturePreSyncSnapshots(catchUpId: string): Promise<void> }
+    ).capturePreSyncSnapshots("cu_cold");
+    const peer = mkTodoWrite({
+      id: "act_peer",
+      value: "theirs",
+      updateId: "u_peer",
+      hlc: PEER_HLC,
+      gsn: 9,
+    });
+    await callApplyAction(clientB, peer, "g_1");
+    await clientB.outbox.detectConflicts([peer], "cu_cold");
+
+    const state = (await onlyConflict(clientB)).subjectStates[0];
+    expect(state?.before?.data.fields.title.value).toBe("mine");
+    expect(state?.after?.data.fields.title.value).toBe("theirs");
+    expect((await storage.entities.get("todo_1"))?.data.fields.title.value).toBe("theirs");
+  });
+
   it("duplicate({ at: preSync }) copies the captured row over a real detected conflict", async () => {
     const storage = createMemoryAdapter();
     const stub = mkStubFetch();
@@ -751,15 +822,13 @@ describe("client.conflicts (#781)", () => {
     expect(state?.before?.data.fields.content).toEqual({
       map: { a: { value: "mine", update_id: "u_local", hlc: LOCAL_HLC } },
     });
-    // The eager store still holds the mirrored optimistic entry until #981
-    // deletes the mirror, so the peer's map key lands beside it.
+    // `after` is read from the committed store: the optimistic local key never
+    // entered it, so the server's row carries only the peer's key.
     expect(state?.after?.data.fields.content).toEqual({
-      map: {
-        a: { value: "mine", update_id: "u_local", hlc: LOCAL_HLC },
-        b: { value: "theirs", update_id: "u_peer", hlc: PEER_HLC },
-      },
+      map: { b: { value: "theirs", update_id: "u_peer", hlc: PEER_HLC } },
     });
     expect(state?.diff).toEqual([
+      { component: "doc/content", path: ["a"], before: "mine", after: undefined, kind: "removed" },
       { component: "doc/content", path: ["b"], before: undefined, after: "theirs", kind: "added" },
     ]);
 

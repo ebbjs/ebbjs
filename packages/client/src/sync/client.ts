@@ -41,7 +41,6 @@ import {
 } from "@ebbjs/core";
 import { createMemoryAdapter } from "@ebbjs/storage/memory";
 import {
-  applyUpdate,
   createReplica,
   entityFromMeta,
   type Replica,
@@ -137,7 +136,7 @@ import {
 } from "./relationship";
 import { buildEntityNamespaces, type EntityNamespaces } from "./namespace";
 import { readEntityMemberships } from "./entity-group";
-import { readReplicaRow } from "./replica-row";
+import { readLocalViewRow, readReplicaRow } from "./replica-row";
 import { grantsOf } from "@ebbjs/write";
 import { createBackfill, type Backfill } from "./backfill";
 import { createGroupListing, LISTING_SEED_ACTOR_ID, type GroupListing } from "./group-listing";
@@ -160,6 +159,7 @@ import {
   collectPermissionViolations,
   queryActorPermission,
   queryEntityPermission,
+  readLocalGrants,
   type CanResult,
   type CanSubject,
   type PermissionQuery,
@@ -313,9 +313,8 @@ export class SyncClient<
   /**
    * The engine's materialized read model (#496): a mutable set of rows with
    * a per-model index, a monotonic revision, and a change journal. Reads are
-   * synchronous and return shared rows. Hydrated by {@link hydrateReplica};
-   * the async `storage.entities` shim keeps non-engine callers working until
-   * the engine signal re-homes them (#512/#520).
+   * synchronous and return shared rows. Hydrated by {@link hydrateReplica}
+   * from the committed store plus the durable outbox overlay.
    */
   readonly replica: Replica;
   /** Read migrations for stored component versions (#804); absent without a schema. */
@@ -1058,8 +1057,7 @@ export class SyncClient<
 
   /**
    * Seed one group from the listing when its view is not complete yet,
-   * then restore the optimistic rows the seed's full-replacement `put`s
-   * would otherwise hide from the async `entities` shim.
+   * then re-place every live outbox Action over the freshly seeded base.
    *
    * Runs inside the rebase phase, before the flush gate releases: a pending
    * write is stamped with the base GSN, so it must not be posted while the
@@ -1087,14 +1085,12 @@ export class SyncClient<
    * The composed replica already stacks its optimistic overlay over the
    * seeded rows, but an overlay `put` was authored against the previous
    * base and the seed's full-replacement `put` lands under it either way —
-   * so the overlay is rebuilt and mirrored into the shim, which has no
-   * overlay of its own.
+   * so the overlay is rebuilt over the seeded base.
    */
   private async reapplyOutbox(): Promise<void> {
     for (const entry of await this.storage.outbox.list()) {
       this.replica.discard(entry.action.id);
       this.replica.optimistic(entry.action);
-      await this.mirrorReplicaRows(entry.action);
     }
   }
 
@@ -1189,6 +1185,7 @@ export class SyncClient<
       actorId: this.actorId,
       actorGroups: this.actorGroups,
       storage: this.storage,
+      replica: this.replica,
     });
     if (permissionViolations.length > 0) {
       throw new PermissionError(permissionViolations);
@@ -1224,16 +1221,16 @@ export class SyncClient<
         if (update.method === "drop") continue;
         if (!this.registry.isLogField(componentModel(update.component), update.component)) continue;
 
-        // The replica is the read path, but a store-backed row may not be
-        // resident there yet. An identical value under an existing key is
-        // the same entry (a local write's optimistic entry, or a re-delivery);
-        // only a different value under an existing key is a rewrite. A key the
-        // replica does not know may still be durable, so only that residue pays
-        // for the component's stored value.
+        // Read the log from the local view, materializing a non-resident map
+        // through the replica's store seam with the overlay composed. An
+        // identical value under an existing key is the same entry (a local
+        // write's optimistic entry, or a re-delivery); only a different value
+        // under an existing key is a rewrite. A key the local view does not
+        // know may still be durable for an evicted or out-of-scope row, so
+        // only that residue pays for the component's stored value.
         const incoming = logEntriesOf(update.data);
-        const known = logEntriesOf(
-          componentValueOf(this.replica.get(update.subject_id), update.component),
-        );
+        const local = await readReplicaRow(this.replica, update.subject_id, [update.component]);
+        const known = logEntriesOf(componentValueOf(local ?? undefined, update.component));
 
         const violated = new Set(logRewrites(incoming, known));
         const unknown = new Map([...incoming].filter(([key]) => !known.has(key)));
@@ -1284,9 +1281,10 @@ export class SyncClient<
    * the missing permission, plus the consulted groups — and `unknown`
    * (no handshake, an unresolvable entity, or an entity with no local
    * owner) means the server remains the authority — it is never reported
-   * as `denied`. The query reflects committed state, so it does not see
-   * an Action's in-flight group bootstrap; the write path is the
-   * authority on that.
+   * as `denied`. The query reads the local view (the replica overlay over
+   * the committed store), so it sees a pending local write before its echo;
+   * it does not see an Action's own in-flight group bootstrap, which the
+   * write path is the authority on.
    */
   can(permission: string): Promise<CanResult>;
   can(subject: CanSubject, verb: PermissionVerb): Promise<CanResult>;
@@ -1296,6 +1294,7 @@ export class SyncClient<
       actorId: this.actorId,
       actorGroups: this.actorGroups,
       storage: this.storage,
+      replica: this.replica,
       handshaken: this.handshakeRan,
     };
     if (verb === undefined) {
@@ -1482,11 +1481,9 @@ export class SyncClient<
   }
 
   /**
-   * Read a materialized entity from the local storage adapter.
-   *
-   * This is the read path the storage layer exposes — for client-driven
-   * reads (e.g., rendering), prefer this over `getEntity` to avoid a
-   * network round trip.
+   * Read a materialized entity from the local view: the replica's composed
+   * row when it holds the id, materializing carried components through the
+   * committed store. A row the replica does not hold reads as absent.
    */
   async readLocalEntity(id: string): Promise<Entity | null> {
     await this.hydrateReplica();
@@ -2380,27 +2377,30 @@ export class SyncClient<
 
   /**
    * Capture the row behind every buffered local write before the missed
-   * window is applied, under this pass's `catchUpId`. Only `pending` /
+   * window is applied, under this pass's `catchUpId`. `before` comes from
+   * the local view at capture time — the replica overlay over the committed
+   * base, materializing carried components as needed. Only `pending` /
    * `acknowledged` / `conflicted` entries are at risk — a rejected entry
-   * never reaches the wire. Best-effort: a store read failure captures
-   * nothing rather than breaking the loop.
+   * never reaches the wire. Best-effort: a read failure captures nothing
+   * rather than breaking the loop.
    */
   private async capturePreSyncSnapshots(catchUpId: string): Promise<void> {
     try {
+      await this.hydrateReplica();
       await this.outbox.rehydrate();
+      const atRisk = new Set<string>();
+      for (const entry of this.outbox.unrejected()) {
+        for (const entityId of subjectIds(entry.action)) atRisk.add(entityId);
+      }
+      const captured = new Map<string, Entity>();
+      for (const entityId of atRisk) {
+        const row = await readLocalViewRow(this.replica, this.storage, entityId);
+        if (row !== null) captured.set(entityId, row);
+      }
+      this.preSyncCaptures.set(catchUpId, captured);
     } catch {
       return;
     }
-    const atRisk = new Set<string>();
-    for (const entry of this.outbox.unrejected()) {
-      for (const entityId of subjectIds(entry.action)) atRisk.add(entityId);
-    }
-    const captured = new Map<string, Entity>();
-    for (const entityId of atRisk) {
-      const row = await this.storage.entities.get(entityId);
-      if (row !== null) captured.set(entityId, row);
-    }
-    this.preSyncCaptures.set(catchUpId, captured);
   }
 
   /**
@@ -2576,10 +2576,10 @@ export class SyncClient<
    * that may have fields the local schema doesn't know about is the
    * common case. The action still materializes regardless.
    *
-   * After the action lands in the action log it is applied to the
-   * replica, whose change listener wakes the results view and row watchers
-   * (#512). The `storage.entities` shim keeps its materialize-on-read
-   * contract for the remaining internal readers.
+   * After the action lands in the action log it is applied to the replica,
+   * whose change listener wakes the results view and row watchers (#512).
+   * The action log's append is what writes the committed row store; local
+   * reads project the replica.
    */
   private async _applyAction(action: Action, groupId?: string): Promise<{ entityId: string }[]> {
     await this.hydrateReplica();
@@ -2705,23 +2705,15 @@ export class SyncClient<
   }
 
   /**
-   * Optimistically apply a locally-authored Action to the replica and
-   * mirror the composed rows into the `storage.entities` shim, so local
-   * reads and replica subscribers reflect the write before the server echo. The Action is not
-   * appended to the action log: the log is the replay source the
-   * materializer orders by GSN, and an unacknowledged Action has no
-   * GSN to order by. The echo — appended with its server GSN — is what
-   * eventually lands in the log, and re-deriving from it converges on
-   * the same state.
-   *
-   * A patch or delete whose base row is not cached has nothing to
-   * apply to; it is skipped and the echo (or a later catch-up)
-   * supplies the base.
+   * Optimistically apply a locally-authored Action to the replica overlay,
+   * so local reads and replica subscribers reflect the write before the
+   * server echo. The committed store and the action log are untouched until
+   * the echo lands: the log is the replay source the materializer orders by
+   * GSN, and an unacknowledged Action has no GSN to order by.
    */
   private async applyLocalAction(action: Action): Promise<void> {
     await this.hydrateReplica();
     this.replica.optimistic(action);
-    await this.mirrorReplicaRows(action);
   }
 
   /**
@@ -2747,59 +2739,12 @@ export class SyncClient<
   }
 
   /**
-   * Replace the durable rows in the `storage.entities` shim with the
-   * replica's composed view.
-   *
-   * Mirroring replaces a stored row, so whether it can truncate the store is
-   * a question about the store's row: mirror only when
-   * `fullyResident(storeRow)`, meaning the replica covers every component
-   * the durable row carries. Asking it of the replica's own row proves
-   * nothing, because a row the replica holds carries a value for every
-   * component it knows — including a placeholder a single component write
-   * created before the replica had the row. The store row is then whole
-   * while the replica's is not, so the update is applied to the store row
-   * instead of replacing it.
-   *
-   * A subject the replica drops is normally left untouched — the shim
-   * cannot represent absence, and the echo corrects it. A `delete` is the
-   * exception: the shim *can* represent a tombstone, and leaving the row
-   * live keeps local membership checks seeing a row the server no longer
-   * has (a re-share then silently no-ops against a stale row, #623). A
-   * revert deliberately keeps the old behaviour: the row the revert
-   * converges on is the one the replica restored.
-   */
-  private async mirrorReplicaRows(
-    action: Action,
-    options: { readonly revert?: boolean } = {},
-  ): Promise<void> {
-    for (const update of action.updates) {
-      const replicaRow = this.replica.get(update.subject_id);
-      const base = await this.storage.entities.get(update.subject_id);
-      // Mirroring over a store row that carries a component this view lacks
-      // would drop that component durably.
-      if (replicaRow !== undefined && (base === null || this.replica.fullyResident(base))) {
-        await this.storage.entities.set(replicaRow);
-        continue;
-      }
-      const row = applyUpdate(base ?? replicaRow ?? null, update, 0, action.hlc);
-      if (row === null) continue;
-      if (options.revert === true && replicaRow === undefined && update.method === "delete") {
-        continue;
-      }
-      await this.storage.entities.set(row);
-    }
-  }
-
-  /**
    * Drop a losing Action's optimistic writes, converging the replica on the
-   * durable base, and mirror the reverted rows into the async
-   * `storage.entities` shim. An entity the server never echoed has no base
-   * row: the replica drops it, but the shim cannot represent absence and
-   * keeps the stale optimistic row until a durable touch.
+   * durable base. Reverting is overlay-only: the committed store was never
+   * written by the optimistic Action.
    */
   private async reMaterializeFromLog(action: Action): Promise<void> {
     this.replica.discard(action.id);
-    await this.mirrorReplicaRows(action, { revert: true });
   }
 
   /**
@@ -3158,13 +3103,13 @@ export function createClient<
       // `findPreSyncRow` reads the entity's earliest unresolved conflict's
       // `before` row (the conflicts view owns the detection-HLC ordering).
       preSyncRow: (entityId: string) => findPreSyncRow(client.conflicts, entityId),
-      // The draft membership verbs resolve against the local cache after
-      // the synchronous callback returns.
+      // The draft membership verbs resolve against the local view after the
+      // synchronous callback returns.
       memberships: (entityId: string) => readEntityMemberships(client.replica, entityId),
       // A `duplicate` copy source, and the grant the membership
       // guard reads. A wrong-type row reads as absent, like a missing one.
       entity: async (model: string, entityId: string) => {
-        const row = await client.storage.entities.get(entityId);
+        const row = await readLocalViewRow(client.replica, client.storage, entityId);
         return row === null || row.model !== model ? null : row;
       },
       // A link write diffs its keys against the source row's live edges, which
@@ -3174,18 +3119,10 @@ export function createClient<
         if (client.replica.get(sourceId) === undefined) return undefined;
         return client.replica.relationships({ as, type, sourceId });
       },
-      // The `last_grant` guard reads the group's local member view.
-      grants: async (groupId: string) => {
-        // The guard reads grant rows only, so the ids come from the replica's
-        // component index rather than a shared-model scan.
-        const grantIds = client.replica.components(EBB_COMPONENTS.grant);
-        const rows: Entity[] = [];
-        for (const id of grantIds) {
-          const row = client.replica.get(id);
-          if (row !== undefined && row.deleted_hlc === null) rows.push(row);
-        }
-        return grantsOf(rows, groupId);
-      },
+      // The `last_grant` guard reads the group's grants from the local view,
+      // with the committed store's grant index as the evicted-row fallback.
+      grants: async (groupId: string) =>
+        grantsOf(await readLocalGrants(client.replica, client.storage), groupId),
     },
   };
   const actionRuntime = createActionRuntime(opts.schema, actionCap);
