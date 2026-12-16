@@ -11,8 +11,7 @@ import {
   type Update,
 } from "@ebbjs/core";
 
-import { REPLICA_RECORD_FORMAT } from "../internal/replica-record";
-import type { ReplicaRecord } from "../types/replica-store";
+import type { ReplicaRecord } from "../types/replica-record";
 import { createReplica } from "./replica";
 import { entryOf } from "./row-index";
 import type { Replica } from "./types";
@@ -388,7 +387,6 @@ const membershipRow = (id: string, groupId: string, entityId: string): Entity =>
 });
 
 const record = (rows: readonly Entity[]): ReplicaRecord => ({
-  format: REPLICA_RECORD_FORMAT,
   position: 0,
   revision: 1,
   entries: rows.map((row) => entryOf(row)),

@@ -921,7 +921,7 @@ describe("SyncClient group listing", () => {
     await waitFor(async () => (await storage.cursors.get("g_1")) === 40);
     unsubscribeFirst();
     // The seed persisted both the row and the bound the guard needs.
-    await waitFor(async () => (await storage.replica.load()) !== null);
+    await waitFor(async () => (await storage.entities.rowMeta("post_1")) !== null);
     first.close();
 
     const second = mkClient(

@@ -163,7 +163,6 @@ describe("a supplied LiveStreamFactory drives the client", () => {
       stream: factory,
       reconnectInitialMs: 1,
       reconnectMaxMs: 5,
-      replicaSaveIntervalMs: 0,
     });
 
     const events: SSEEvent[] = [];
@@ -200,7 +199,6 @@ describe("a supplied LiveStreamFactory drives the client", () => {
       actorId: ACTOR_ID,
       fetchImpl: catchUpFetch(),
       stream: factory,
-      replicaSaveIntervalMs: 0,
     });
 
     const unsubscribe = client.subscribe(["grp_1"], 0, () => {});
@@ -250,7 +248,6 @@ describe("a supplied LiveStreamFactory drives the client", () => {
       actorId: ACTOR_ID,
       fetchImpl,
       stream: factory,
-      replicaSaveIntervalMs: 0,
     });
 
     await client.handshake();
@@ -277,7 +274,6 @@ describe("teardown closes the supplied stream", () => {
       actorId: ACTOR_ID,
       fetchImpl: catchUpFetch(),
       stream: factory,
-      replicaSaveIntervalMs: 0,
     });
 
     const events: SSEEvent[] = [];
@@ -305,7 +301,6 @@ describe("teardown closes the supplied stream", () => {
       actorId: ACTOR_ID,
       fetchImpl: catchUpFetch(),
       stream: factory,
-      replicaSaveIntervalMs: 0,
     });
 
     client.subscribe(["grp_1"], 0, () => {});
@@ -358,7 +353,6 @@ describe("a factory that runs no stream", () => {
       reconnectInitialMs: 1,
       reconnectMaxMs: 5,
       platform,
-      replicaSaveIntervalMs: 0,
     });
 
     const states: string[] = [];
@@ -395,7 +389,6 @@ describe("a factory that runs no stream", () => {
       actorId: ACTOR_ID,
       fetchImpl,
       stream: factory,
-      replicaSaveIntervalMs: 0,
     });
 
     client.subscribe(["grp_1"], 0, () => {});
@@ -438,7 +431,6 @@ describe("the default stream factory", () => {
       serverUrl: SERVER_URL,
       actorId: ACTOR_ID,
       fetchImpl,
-      replicaSaveIntervalMs: 0,
     });
 
     const events: SSEEvent[] = [];
@@ -488,7 +480,6 @@ describe("reconnect and backoff through the injected factory", () => {
       reconnectInitialMs: 1,
       reconnectMaxMs: 100,
       platform,
-      replicaSaveIntervalMs: 0,
     });
 
     const states: string[] = [];
@@ -528,7 +519,6 @@ describe("reconnect and backoff through the injected factory", () => {
       reconnectInitialMs: 1,
       reconnectMaxMs: 100,
       platform,
-      replicaSaveIntervalMs: 0,
     });
 
     const states: string[] = [];

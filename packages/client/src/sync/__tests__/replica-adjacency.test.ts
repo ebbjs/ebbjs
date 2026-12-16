@@ -16,20 +16,12 @@
 import { describe, expect, it } from "vitest";
 import { makeHlc, type Action, type FieldValue, type Update } from "@ebbjs/core";
 import { createMemoryAdapter } from "@ebbjs/storage/memory";
-import { createReplica } from "@ebbjs/storage/replica";
 
 import { defineModel, e } from "@ebbjs/schema";
 import { defineRelationship } from "@ebbjs/schema";
 import { defineSchema } from "@ebbjs/schema";
 import { createClient } from "../client";
-import {
-  callApplyAction,
-  entityRow,
-  linkAction,
-  platformEntity,
-  rowComponents,
-  testActions,
-} from "../test-utils";
+import { callApplyAction, linkAction, rowComponents, testActions } from "../test-utils";
 
 const SERVER_URL = "http://localhost:4000";
 const ACTOR_ID = "actor_1";
@@ -148,30 +140,21 @@ const mkClient = (storage: ReturnType<typeof createMemoryAdapter>) =>
       new Response(JSON.stringify({ rejected: [] }), { status: 200 })) as unknown as typeof fetch,
   });
 
-/** Apply `actions` to a replica, as hydration would from the log. */
-const seedReplica = (actions: readonly Action[]) => {
-  const replica = createReplica();
-  actions.forEach((a, i) => replica.ingest(a, a.updates, i + 1));
-  return replica;
-};
-
 describe("replica adjacency accessors (#520)", () => {
-  it("reads adjacency from a persisted replica record without a manual hydrate", async () => {
+  it("reads adjacency from the durable store without a manual hydrate", async () => {
     const storage = createMemoryAdapter();
-    const replica = seedReplica([
+    const writer = mkClient(storage);
+    const actions = [
       put("todo_1", "todo", { title: "Ship" }, { actionId: "a_1", gsn: 1, ms: 10 }),
       put("user_1", "user", { name: "Ada" }, { actionId: "a_2", gsn: 2, ms: 20 }),
       put("group_1", "group", { name: "Work" }, { actionId: "a_3", gsn: 3, ms: 30 }),
       putRel("todo_1", "user_1", "owner", "todo", { actionId: "a_4", gsn: 4, ms: 40 }),
       putMembership("eg_1", "todo_1", "group_1", { actionId: "a_5", gsn: 5, ms: 50 }),
-    ]);
-    await storage.replica.save(replica.toRecord());
-    // The shim holds the entity rows so `get` can project them; the
-    // adjacency rows live only in the replica record.
-    await storage.entities.set(entityRow("todo_1", "todo", { title: "Ship" }));
-    await storage.entities.set(entityRow("user_1", "user", { name: "Ada" }));
-    await storage.entities.set(platformEntity("group_1", "group", { name: "Work" }));
+    ];
+    for (const action of actions) await callApplyAction(writer, action);
 
+    // A second client over the same store rebuilds the rows and adjacency from
+    // it; `get` hydrates the replica itself.
     const client = mkClient(storage);
     const row = await client.todo.get("todo_1");
     if (row === null) throw new Error("expected row");

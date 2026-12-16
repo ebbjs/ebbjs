@@ -1,6 +1,6 @@
 import { openDB, type IDBPDatabase } from "idb";
 import type { Action } from "@ebbjs/core";
-import type { LoggedAction } from "../types/action-log";
+import type { AppendOptions, LoggedAction } from "../types/action-log";
 import type { StorageAdapter } from "../types/storage-adapter";
 import { appendWritePlanFor } from "../internal/append-writes";
 import { createEbbStores, DEFAULT_DB_NAME, EBB_SCHEMA_VERSION, type EbbDBSchema } from "./schema";
@@ -9,7 +9,6 @@ import { createIndexedDBActionLog } from "./action-log.indexeddb";
 import { createIndexedDBCursorStore } from "./cursor-store.indexeddb";
 import { createIndexedDBEntityStore } from "./entity-store.indexeddb";
 import { createIndexedDBOutboxStore } from "./outbox-store.indexeddb";
-import { createIndexedDBReplicaStore } from "./replica-store.indexeddb";
 
 export interface IndexedDBAdapterOptions {
   /** The database to open. Defaults to `DEFAULT_DB_NAME`. */
@@ -51,11 +50,10 @@ export const createIndexedDBAdapter = async (
   const entityStore = createIndexedDBEntityStore(db);
   const cursorStore = createIndexedDBCursorStore(db);
   const outboxStore = createIndexedDBOutboxStore(db);
-  const replicaStore = createIndexedDBReplicaStore(db);
 
   return {
     actions: {
-      async append(action: Action): Promise<LoggedAction> {
+      async append(action: Action, options?: AppendOptions): Promise<LoggedAction> {
         const entry = await actionLog.append(action);
         const plan = await appendWritePlanFor(
           [entry],
@@ -64,11 +62,15 @@ export const createIndexedDBAdapter = async (
         );
         await entityStore.writeComponents(plan.writes, {
           appliedPosition: plan.appliedPosition,
+          versionOf: options?.versionOf,
         });
         return entry;
       },
 
-      async appendMany(actions: readonly Action[]): Promise<readonly LoggedAction[]> {
+      async appendMany(
+        actions: readonly Action[],
+        options?: AppendOptions,
+      ): Promise<readonly LoggedAction[]> {
         const entries = await actionLog.appendMany(actions);
         // The page's component writes land in one pass: batched append must not
         // fall back to a write per Update.
@@ -79,6 +81,7 @@ export const createIndexedDBAdapter = async (
         );
         await entityStore.writeComponents(plan.writes, {
           appliedPosition: plan.appliedPosition,
+          versionOf: options?.versionOf,
         });
         return entries;
       },
@@ -102,7 +105,6 @@ export const createIndexedDBAdapter = async (
       async clear(): Promise<void> {
         await actionLog.clear();
         await entityStore.reset();
-        await replicaStore.clear();
       },
     },
 
@@ -112,12 +114,9 @@ export const createIndexedDBAdapter = async (
 
     outbox: outboxStore,
 
-    replica: replicaStore,
-
     async reset(): Promise<void> {
       await actionLog.clear();
       await entityStore.reset();
-      await replicaStore.clear();
       // A wiped log invalidates every group's cursor: resuming from one would
       // claim a view complete that is no longer held.
       await cursorStore.clear();

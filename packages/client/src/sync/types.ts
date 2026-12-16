@@ -229,18 +229,6 @@ export interface SyncClientOptions<
   /** Maximum reconnect backoff in ms. Defaults to 60000. */
   reconnectMaxMs?: number;
   /**
-   * Number of durable Actions applied between persisted-replica saves.
-   * Defaults to 100. A non-positive value disables the count trigger; the
-   * interval below still bounds the log tail.
-   */
-  replicaSaveEvery?: number;
-  /**
-   * Maximum wall-clock time between persisted-replica saves, in ms.
-   * Defaults to 5000. A non-positive or non-finite value disables the
-   * interval trigger.
-   */
-  replicaSaveIntervalMs?: number;
-  /**
    * How long an unwatched read stays warm, in ms: one lifetime for both a
    * released component value and an inactive query result, which owns the
    * claims its result read until it ends. Defaults to

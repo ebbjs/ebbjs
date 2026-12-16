@@ -11,8 +11,7 @@ import {
   type Update,
 } from "@ebbjs/core";
 
-import { REPLICA_RECORD_FORMAT } from "../internal/replica-record";
-import type { ReplicaRecord } from "../types/replica-store";
+import type { ReplicaRecord } from "../types/replica-record";
 import { MissingComponentError } from "./missing-component-error";
 import { createReplica } from "./replica";
 import { entryOf } from "./row-index";
@@ -217,7 +216,6 @@ const recordOf = (
   rows: readonly Entity[],
   overrides: Partial<ReplicaRecord> = {},
 ): ReplicaRecord => ({
-  format: REPLICA_RECORD_FORMAT,
   position: 0,
   revision: 1,
   entries: rows.map((row) => entryOf(row)),
@@ -945,7 +943,6 @@ describe("replica: load and toRecord", () => {
       2,
     );
     const record = incremental.toRecord();
-    expect(record.format).toBe(REPLICA_RECORD_FORMAT);
 
     const hydrated = createReplica();
     expect(hydrated.load(record)).toBe(record.revision);
@@ -998,20 +995,6 @@ describe("replica: load and toRecord", () => {
     hydrated.load(record);
     expect(hydrated.get("e_1")?.data.fields.title).toEqual(leaf("Fetched", "u_bf", 10));
     expect(hydrated.get("e_1")?.last_gsn).toBe(0);
-  });
-
-  it("ignores an invalid record and leaves the replica untouched", () => {
-    const replica = createReplica();
-    ingest(
-      replica,
-      put({ actionId: "a_1", updateId: "u_1", ms: 10, fields: { title: leaf("Base", "u_1", 10) } }),
-      1,
-    );
-    const before = replica.get("e_1");
-    const revision = replica.revision;
-    expect(replica.load({ format: 99 } as unknown as ReplicaRecord)).toBe(revision);
-    expect(replica.get("e_1")).toBe(before);
-    expect(replica.iterate("todo")).toHaveLength(1);
   });
 });
 
@@ -1216,7 +1199,7 @@ describe("replica: the row-list snapshot (#977)", () => {
       versions: {},
     };
     const replica = createReplica({ versions: { declared: () => 4 } });
-    replica.load({ format: REPLICA_RECORD_FORMAT, position: 0, revision: 1, entries: [entry] });
+    replica.load({ position: 0, revision: 1, entries: [entry] });
 
     expect(replica.componentVersion("e_1", "note/title")).toBe(4);
   });
@@ -3903,12 +3886,7 @@ describe("replica: the persisted record (#943)", () => {
     const replica = createReplica();
     sequence(replica);
 
-    expect(Object.keys(replica.toRecord()).sort()).toEqual([
-      "entries",
-      "format",
-      "position",
-      "revision",
-    ]);
+    expect(Object.keys(replica.toRecord()).sort()).toEqual(["entries", "position", "revision"]);
   });
 
   it("writes the same record whether a value was applied or read back from the store", async () => {

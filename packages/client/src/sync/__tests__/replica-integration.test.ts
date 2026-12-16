@@ -1,13 +1,13 @@
 /**
  * Client-level integration for the materialized replica (#496).
  *
- * The engine read path is `client.replica`. Hydration is the persisted
- * record ⊕ the action-log tail ⊕ the durable outbox overlay; the sync
- * lifecycle persists the record as a fast path, and an engine reading
- * the replica directly awaits `hydrateReplica`.
+ * The engine read path is `client.replica`. Hydration rebuilds the row list
+ * from the durable row store, applies the action-log tail past the store's
+ * applied position, and overlays the durable outbox; an engine reading the
+ * replica directly awaits `hydrateReplica`.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { makeHlc, type Action } from "@ebbjs/core";
 import { createMemoryAdapter } from "@ebbjs/storage/memory";
 
@@ -52,7 +52,7 @@ const mkClient = (storage: ReturnType<typeof createMemoryAdapter>) =>
   });
 
 describe("client replica (#496)", () => {
-  it("hydrates from the persisted record plus the action-log tail", async () => {
+  it("hydrates from the durable store rows plus the action-log tail", async () => {
     const storage = createMemoryAdapter();
     const client = mkClient(storage);
     await callApplyAction(
@@ -65,15 +65,25 @@ describe("client replica (#496)", () => {
     );
     expect(client.replica.get("todo_1")?.data.fields.title.value).toBe("Hello");
 
-    // Snapshot here, then advance the log behind the record.
-    await client.persistReplica();
+    // Skip the row-store write for the third action, so the log is ahead of
+    // the store and a cold start has to ingest the tail.
+    const writes = vi.spyOn(storage.entities, "writeComponents");
+    writes.mockImplementationOnce(async () => {});
     await callApplyAction(
       client,
       put({ id: "a_3", entityId: "todo_3", value: "Third", gsn: 3, ms: 30 }),
     );
+    writes.mockRestore();
 
     const reloaded = mkClient(storage);
     await reloaded.hydrateReplica();
+    expect(reloaded.replicaLoad).toMatchObject({
+      rowsRebuilt: 2,
+      leafComponentsRead: 2,
+      tailEntries: 1,
+      tailActions: 1,
+      position: 3,
+    });
     expect(reloaded.replica.get("todo_1")?.data.fields.title.value).toBe("Hello");
     expect(reloaded.replica.get("todo_3")?.data.fields.title.value).toBe("Third");
     expect(reloaded.replica.iterate("todo")).toHaveLength(3);

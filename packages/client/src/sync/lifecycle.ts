@@ -5,7 +5,7 @@
  * stops the process politely: timers stop firing, the live stream dies quietly,
  * and the client learns about it only on the next reconnect attempt. That is
  * two bugs in one — writes sitting behind a debounce timer that will never run,
- * and a replica whose last unsaved Actions are lost with the process.
+ * and a connection that looks live after the host has frozen the process.
  *
  * #984 gave the core a `Platform` for the clocks and timers it reads; this is
  * the other half of the same seam: whether the app is running at all. The host
@@ -27,7 +27,7 @@
  *
  * | event        | client action                                                                                                                                    | connection state                |
  * | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------- |
- * | `suspend`    | flush pending writes, persist the replica, close the live stream and park the reconnect loop — no timer armed, no attempt counted                  | `reconnecting`, gate held        |
+ * | `suspend`    | flush pending writes, close the live stream and park the reconnect loop — no timer armed, no attempt counted                  | `reconnecting`, gate held        |
  * | `background` | the same, for a host that only ever backgrounds                                                                                                   | `reconnecting`, gate held        |
  * | `resume`     | re-handshake, catch up the missed window, re-run the conflict sweep, reopen the stream, release the gate; the suspension spends no attempt budget | `live`, or `connecting` with no stream |
  * | `foreground` | the same, for a host that only ever backgrounds                                                                                                   | `live`, or `connecting` with no stream |
@@ -59,8 +59,8 @@ export interface AppLifecycle {
 export interface LifecycleActions {
   /**
    * Record that the host reports the app as away. Called as the event
-   * arrives, before the flush, because a wake can land while the flush and the
-   * save are still outstanding and has to be able to drop the park.
+   * arrives, before the flush, because a wake can land while the flush is still
+   * outstanding and has to be able to drop the park.
    */
   park(): void;
   /**
@@ -69,8 +69,6 @@ export interface LifecycleActions {
    * session it was written in.
    */
   flush(): Promise<unknown>;
-  /** Save the replica record, awaited so a suspending host finishes the write. */
-  persist(): Promise<void>;
   /** Whether the park still applies. Read after the awaits, never before. */
   stillParked(): boolean;
   /** Stop the live stream and park the reconnecting loop. Idempotent. */
@@ -92,18 +90,18 @@ export interface WakeOptions {
  * Map one lifecycle event onto the client's answer.
  *
  * The park is recorded and then re-read, never decided once: `park()` runs as
- * the event arrives, and whether to sleep is asked again after the flush and
- * the save settle. A `resume` or an `online` can land inside that chain, and a
- * park that took effect anyway would strand the flush gate until the host
- * reported another transition it has no reason to report.
+ * the event arrives, and whether to sleep is asked again after the flush
+ * settles. A `resume` or an `online` can land inside that chain, and a park
+ * that took effect anyway would strand the flush gate until the host reported
+ * another transition it has no reason to report.
  *
- * The flush and the replica save are awaited before the stream closes, so a
- * host that freezes the process the moment the listener returns still keeps its
- * writes. A wake is not awaited: reopening the stream is a background activity
- * of the client's own, and the host's listener should not wait on it. A wake
- * that arrives with nothing recorded as parked is a no-op — a browser that
- * reports `visibilitychange` on a client that never parked would otherwise run
- * a catch-up and open a stream the app never asked for.
+ * The flush is awaited before the stream closes, so a host that freezes the
+ * process the moment the listener returns still keeps its writes. A wake is not
+ * awaited: reopening the stream is a background activity of the client's own,
+ * and the host's listener should not wait on it. A wake that arrives with
+ * nothing recorded as parked is a no-op — a browser that reports
+ * `visibilitychange` on a client that never parked would otherwise run a
+ * catch-up and open a stream the app never asked for.
  */
 export const applyLifecycleEvent = (
   event: AppLifecycleEvent,
@@ -114,12 +112,9 @@ export const applyLifecycleEvent = (
     case "background":
     case "offline":
       actions.park();
-      return actions
-        .flush()
-        .then(actions.persist)
-        .then(() => {
-          if (actions.stillParked()) actions.sleep();
-        });
+      return actions.flush().then(() => {
+        if (actions.stillParked()) actions.sleep();
+      });
     case "resume":
     case "foreground":
     case "online":

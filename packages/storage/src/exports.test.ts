@@ -36,7 +36,6 @@ describe("@ebbjs/storage subpaths", () => {
       "DEFAULT_JOURNAL_CAPACITY",
       "DEFAULT_RESIDENCY_TTL_MS",
       "MissingComponentError",
-      "REPLICA_RECORD_FORMAT",
       "applyEntityAction",
       "applyUpdate",
       "contentChanged",

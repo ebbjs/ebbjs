@@ -258,7 +258,6 @@ const twoInstances = async (server: ReturnType<typeof stubServer>) => {
       coordination,
       reconnectInitialMs: 1,
       reconnectMaxMs: 5,
-      replicaSaveIntervalMs: 0,
     });
 
   await expect(writer.claim()).resolves.toBe(true);
@@ -428,7 +427,6 @@ describe("A writer that parks on a suspend and wakes a reader", () => {
       lifecycle,
       reconnectInitialMs: 1,
       reconnectMaxMs: 5,
-      replicaSaveIntervalMs: 0,
     });
 
     await expect(coordination.claim()).resolves.toBe(true);
@@ -469,7 +467,6 @@ describe("A client with the default coordination", () => {
       stream: server.factory,
       reconnectInitialMs: 1,
       reconnectMaxMs: 5,
-      replicaSaveIntervalMs: 0,
     });
 
     client.subscribe(["grp_1"], 0, () => {});
@@ -508,7 +505,6 @@ describe("A client claims the store for itself", () => {
       coordination,
       reconnectInitialMs: 1,
       reconnectMaxMs: 5,
-      replicaSaveIntervalMs: 0,
     });
 
     // Nothing has asked for the store yet: the election starts inactive.
@@ -550,7 +546,6 @@ describe("A client claims the store for itself", () => {
         coordination,
         reconnectInitialMs: 1,
         reconnectMaxMs: 5,
-        replicaSaveIntervalMs: 0,
       });
     const one = clientFor(first);
     const two = clientFor(second);
@@ -599,7 +594,6 @@ describe("A reader holds its wire until a promotion", () => {
       coordination,
       reconnectInitialMs: 1,
       reconnectMaxMs: 5,
-      replicaSaveIntervalMs: 0,
     });
     const backfill = vi.spyOn(client, "backfill");
 
@@ -642,7 +636,6 @@ describe("A reader holds its wire until a promotion", () => {
       coordination,
       reconnectInitialMs: 1,
       reconnectMaxMs: 5,
-      replicaSaveIntervalMs: 0,
     });
     const unsubscribe = client.subscribe(["grp_1"], 0, () => {});
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -703,7 +696,6 @@ describe("A reader holds its wire until a promotion", () => {
       coordination: writerRole,
       reconnectInitialMs: 1,
       reconnectMaxMs: 5,
-      replicaSaveIntervalMs: 0,
     });
     const backfill = vi.spyOn(writer, "backfill");
 

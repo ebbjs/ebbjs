@@ -1,5 +1,10 @@
 import type { Entity, FieldValue, Update } from "@ebbjs/core";
 
+import type { RowEntry } from "../replica/row-index";
+
+/** The declaration that gives a component its version stamp; absent means unstamped. */
+export type VersionOf = (component: string) => number | undefined;
+
 /** The envelope of one durable row: everything except its component values. */
 export interface RowMeta {
   readonly id: string;
@@ -9,6 +14,13 @@ export interface RowMeta {
   readonly updated_hlc: string;
   readonly deleted_hlc: string | null;
   readonly last_gsn: number;
+  /**
+   * The declared version each carried component was written at, keyed by
+   * component name. It lives on the row so a cold start can stamp the row
+   * index without reading map-shaped component values; a missing stamp falls
+   * back to the replica's declared version.
+   */
+  readonly versions: Readonly<Record<string, number>>;
 }
 
 /** One Update to write against the durable row store. */
@@ -26,6 +38,33 @@ export interface WriteComponentsOptions {
    * as the writes; omitted when the caller writes components outside the log.
    */
   readonly appliedPosition?: number;
+  /**
+   * The declared version of each written component. When supplied, a written
+   * component is stamped in its row's `versions` map and a dropped component's
+   * stamp is removed in the same transaction; omitted, existing stamps are left
+   * alone (a newly written component stays unstamped).
+   */
+  readonly versionOf?: VersionOf;
+}
+
+/** What rebuilding the replica's row list from the durable store may read. */
+export interface RebuildRowsOptions {
+  /**
+   * Whether a component's value may be read to build its row entry. Defaults
+   * to every component. A map-shaped user component answers `false` so a cold
+   * start never reads its value.
+   */
+  readonly readValue?: (component: string) => boolean;
+}
+
+/** The row list rebuilt from the durable store, and how much it read. */
+export interface RebuiltRows {
+  /** One entry per durable row, ascending by id. */
+  readonly entries: readonly RowEntry[];
+  /** Rows rebuilt (tombstones included). */
+  readonly rows: number;
+  /** Component values read to build the entries (leaf and `ebb/*` only on a cold start). */
+  readonly leafComponentsRead: number;
 }
 
 /**
@@ -104,6 +143,9 @@ export interface MembershipLink {
  *   advance the applied position when `options.appliedPosition` is given
  * - `appliedPosition()` — the durable highest log position whose component
  *   writes have been applied
+ * - `rebuildRows(options?)` — rebuild the replica's row entries from the rows,
+ *   carried sets, version stamps and adjacency, reading only component values
+ *   the caller allows
  *
  * Forward relationship traversal is not a store read: an edge is a key of its
  * source row's `ebb/link` component, so the caller reads the source row and
@@ -157,7 +199,8 @@ export interface EntityStore {
    * Write a batch of Updates in one transaction, in order. This is the durable
    * half of `ActionLog.append` / `appendMany`; when `options.appliedPosition`
    * names the appended log position, the durable applied position advances in
-   * the same transaction.
+   * the same transaction, and when `options.versionOf` is supplied the written
+   * components' version stamps land in the same transaction.
    */
   writeComponents(
     writes: readonly ComponentWrite[],
@@ -168,4 +211,11 @@ export interface EntityStore {
    * applied. Reset clears it to 0.
    */
   appliedPosition(): Promise<number>;
+  /**
+   * Rebuild the replica's row list from the durable rows without replaying the
+   * log: each row's envelope, carried set, version stamps, edges and membership,
+   * reading only the component values `options.readValue` permits. A map-shaped
+   * user component is named in the entry and its value is never read.
+   */
+  rebuildRows(options?: RebuildRowsOptions): Promise<RebuiltRows>;
 }

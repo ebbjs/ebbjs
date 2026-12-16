@@ -20,7 +20,7 @@ import { createReplica, type Replica } from "@ebbjs/storage/replica";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createClient } from "../client";
-import { callApplyAction, rowComponents } from "../test-utils";
+import { callApplyAction } from "../test-utils";
 import { defaultPlatform, type Platform, type Timers } from "../platform";
 import { createSubscriptionRegistry } from "../subscriptions";
 
@@ -472,41 +472,6 @@ describe("platform: a client built on an injected platform", () => {
     } finally {
       vi.unstubAllGlobals();
     }
-  });
-
-  /** The client's own timers are the injected ones, not the host's globals. */
-  it("arms the replica-save interval on the injected timers", async () => {
-    const fake = fakeTimers();
-    const client = createClient({
-      serverUrl: "http://localhost:0",
-      actorId: "actor_1",
-      storage: createMemoryAdapter(),
-      fetchImpl: async () => new Response("{}"),
-      platform: { dev: false, timers: fake.timers, now: () => 0, monotonicNow: () => 0 },
-    });
-
-    await callApplyAction(
-      client,
-      {
-        id: "a_1",
-        actor_id: "actor_1",
-        hlc: makeHlc(1),
-        gsn: 1,
-        updates: rowComponents("todo", { title: "Ship" }).map(([component, value]) => ({
-          id: `u_1_${component}`,
-          subject_id: "todo_1",
-          component,
-          method: "replace" as const,
-          data: { value, update_id: "u_1", hlc: makeHlc(1) },
-        })),
-      },
-      "grp_1",
-    );
-
-    expect(fake.armed()).toHaveLength(1);
-    expect(fake.armed()[0]).toMatchObject({ at: 5_000 });
-    client.close();
-    expect(fake.armed()).toHaveLength(0);
   });
 
   /**

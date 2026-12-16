@@ -22,7 +22,6 @@ import { createMemoryAdapter } from "@ebbjs/storage/memory";
 import {
   createReplica,
   DEFAULT_RESIDENCY_TTL_MS,
-  REPLICA_RECORD_FORMAT,
   type Replica,
   type ReplicaChange,
   type Revision,
@@ -254,7 +253,6 @@ describe("subscription registry: entries", () => {
     refresh.mockRestore();
     const gap = before + 4;
     replica.load({
-      format: REPLICA_RECORD_FORMAT,
       position: 0,
       revision: gap,
       entries: [],
@@ -570,7 +568,6 @@ describe("subscription registry: inactive query results (#941)", () => {
 describe("subscription registry: indexed dispatch (#938)", () => {
   /** An empty record, so `load` replaces the journal with a gap. */
   const emptyRecord = (revision: number) => ({
-    format: REPLICA_RECORD_FORMAT,
     position: 0,
     revision,
     entries: [],

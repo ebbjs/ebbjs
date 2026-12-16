@@ -192,6 +192,8 @@ export interface BackfillOptions {
   readonly replica: Replica;
   /** Read one entity from the server; `null` when it is absent or unreadable. */
   readonly fetchEntity: (entityId: string) => Promise<EntityResponse | null>;
+  /** The component version declaration passed to the appended synthetic base. */
+  readonly versionOf?: (component: string) => number | undefined;
   /**
    * Called with the logged entry after a fetched base is appended, so the
    * caller's live replica applies the synthetic `put` in place without a log
@@ -271,7 +273,10 @@ export function createBackfill(opts: BackfillOptions): Backfill {
       const current = replica.get(entityId);
       const needsBase = current === undefined || !current.exists;
       if (entity !== null && needsBase) {
-        const entry = await storage.actions.append(snapshotAction(entity));
+        const entry = await storage.actions.append(
+          snapshotAction(entity),
+          opts.versionOf === undefined ? undefined : { versionOf: opts.versionOf },
+        );
         onAppended?.(entry);
       }
       inFlight.delete(entityId);

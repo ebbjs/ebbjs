@@ -29,7 +29,6 @@ import {
   type Entity,
   type FieldValue,
 } from "@ebbjs/core";
-import { REPLICA_RECORD_FORMAT } from "@ebbjs/storage/replica";
 import type { RowEntry } from "@ebbjs/storage/replica";
 import type { ReplicaRecord } from "@ebbjs/storage/types";
 
@@ -340,7 +339,6 @@ export const createWorkspace = (config: BenchConfig): Workspace => {
   // `stats().byModel[BODY_TYPE]` without retaining a body (#977, ADR 0007).
   // The store below is what serves the value.
   const record: ReplicaRecord = {
-    format: REPLICA_RECORD_FORMAT,
     position: 0,
     revision: 1,
     entries: [...metadata, ...bodies].map(entryOf),

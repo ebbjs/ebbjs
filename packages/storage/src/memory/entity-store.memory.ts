@@ -1,19 +1,25 @@
 import { EBB_COMPONENTS, fieldComponent, type Entity, type FieldValue } from "@ebbjs/core";
+import type { RowEntry } from "../replica/row-index";
 import type {
   ComponentWrite,
   EntityStore,
   MembershipLink,
+  RebuildRowsOptions,
+  RebuiltRows,
   RelationshipIndexQuery,
   RowMeta,
+  VersionOf,
   WriteComponentsOptions,
 } from "../types/entity-store";
 import {
   componentOfWrite,
   entityOfRowState,
+  entryFromStoredRow,
   indexDeltaFor,
   indexNeedForWrite,
   metaFromEntity,
   planComponentWrite,
+  retainedVersions,
   type StoredRowState,
 } from "../internal/component-store";
 import {
@@ -170,11 +176,14 @@ export const createMemoryEntityStore = (): EntityStore => {
   const setRow = (draft: Draft, entity: Entity): void => {
     const previous = draft.rows.get(entity.id);
     const previousEntity = previous === undefined ? undefined : entityOfRowState(previous);
-    const nextMeta = metaFromEntity(entity);
     const nextComponents = new Map<string, FieldValue>();
     for (const [field, value] of Object.entries(entity.data.fields)) {
       nextComponents.set(fieldComponent(entity.model, field), cloneValue(value));
     }
+    const nextMeta = metaFromEntity(
+      entity,
+      retainedVersions(previous?.meta.versions ?? {}, [...nextComponents.keys()]),
+    );
 
     for (const component of previous?.components.keys() ?? []) {
       if (!nextComponents.has(component)) {
@@ -206,13 +215,13 @@ export const createMemoryEntityStore = (): EntityStore => {
     commit(draft);
   };
 
-  const writeOne = (draft: Draft, write: ComponentWrite): void => {
+  const writeOne = (draft: Draft, write: ComponentWrite, versionOf?: VersionOf): void => {
     const id = write.update.subject_id;
     const component = componentOfWrite(write.update);
     const previousRow = draft.rows.get(id);
     const previousMeta = previousRow?.meta ?? null;
     const previousValue = component === null ? undefined : previousRow?.components.get(component);
-    const planned = planComponentWrite(previousMeta, component, previousValue, write);
+    const planned = planComponentWrite(previousMeta, component, previousValue, write, versionOf);
     if (planned === null) return;
 
     const { meta, component: named, value } = planned;
@@ -339,7 +348,7 @@ export const createMemoryEntityStore = (): EntityStore => {
       const position = options?.appliedPosition;
       if (writes.length === 0 && position === undefined) return;
       const draft = draftOf(state);
-      for (const write of writes) writeOne(draft, write);
+      for (const write of writes) writeOne(draft, write, options?.versionOf);
       if (position !== undefined) {
         draft.appliedPosition = Math.max(draft.appliedPosition, position);
       }
@@ -348,6 +357,26 @@ export const createMemoryEntityStore = (): EntityStore => {
 
     async appliedPosition(): Promise<number> {
       return state.appliedPosition;
+    },
+
+    async rebuildRows(options?: RebuildRowsOptions): Promise<RebuiltRows> {
+      const readValue = options?.readValue ?? (() => true);
+      const entries: RowEntry[] = [];
+      let leafComponentsRead = 0;
+      for (const row of state.rows.values()) {
+        const carried = [...row.components.keys()].sort();
+        const values = new Map<string, FieldValue>();
+        for (const component of carried) {
+          if (!readValue(component)) continue;
+          const value = row.components.get(component);
+          if (value === undefined) continue;
+          values.set(component, value);
+          leafComponentsRead += 1;
+        }
+        entries.push(entryFromStoredRow(row.meta, carried, values));
+      }
+      entries.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+      return { entries, rows: entries.length, leafComponentsRead };
     },
   };
 

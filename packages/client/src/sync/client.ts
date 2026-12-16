@@ -47,7 +47,7 @@ import {
   type Replica,
   type ReplicaStats,
 } from "@ebbjs/storage/replica";
-import type { ReplicaRecord, StorageAdapter } from "@ebbjs/storage/types";
+import type { StorageAdapter } from "@ebbjs/storage/types";
 
 import { ConnectionStateMachine, type ConnectionState } from "./connection-state";
 import {
@@ -110,16 +110,12 @@ import {
   type WakeOptions,
 } from "./lifecycle";
 import { createQueryResults, type QueryResults } from "./query-results";
-import {
-  evictableRowIds,
-  mergeReplicaRecords,
-  scopeEvictedGroupIds,
-  withRetainedRows,
-} from "./scope-eviction";
+import { evictableRowIds, scopeEvictedGroupIds } from "./scope-eviction";
 import { createSubscriptionRegistry, type SubscriptionRegistry } from "./subscriptions";
 import { backoffDelayMs } from "./backoff";
 import {
   AppendOnlyViolationError,
+  isMapSchema,
   logEntriesOf,
   logRewrites,
   ModelRegistry,
@@ -205,8 +201,6 @@ import type {
 const DEFAULT_RECONNECT_INITIAL_MS = 1_000;
 const DEFAULT_RECONNECT_MAX_MS = 60_000;
 const MAX_RECONNECT_ATTEMPTS = 10;
-const DEFAULT_REPLICA_SAVE_EVERY = 100;
-const DEFAULT_REPLICA_SAVE_INTERVAL_MS = 5_000;
 
 /**
  * Why {@link SyncClient.connectAndDrain} stopped draining. Only `ended` and
@@ -238,20 +232,31 @@ type ParkReason = "host" | "election";
 
 /** What the last replica hydration read and how long it took (#499). */
 export interface ReplicaLoadReport {
-  /** Wall-clock time from store load through the outbox overlay, in ms. */
+  /** Wall-clock time from the store rebuild through the outbox overlay, in ms. */
   readonly durationMs: number;
-  /** Row entries restored from the persisted replica record. */
-  readonly recordEntities: number;
-  /** Log entries replayed after the record's position. */
+  /** Row entries rebuilt from the durable row store. */
+  readonly rowsRebuilt: number;
+  /** Leaf and `ebb/*` component values read to build those entries. */
+  readonly leafComponentsRead: number;
+  /** Log entries read after the store's applied position. */
   readonly tailEntries: number;
   /** Updates applied from those entries. */
   readonly tailActions: number;
-  /** Durable outbox entries overlaid on the hydrated base. */
+  /** Durable outbox entries overlaid on the rebuilt base. */
   readonly outboxEntries: number;
-  /** The record's/log's append position after hydration. */
+  /** The log's append position after hydration. */
   readonly position: number;
   /** The replica revision after hydration. */
   readonly revision: number;
+}
+
+/** What one rebuild of the replica from the durable store read. */
+interface StoreHydration {
+  readonly rowsRebuilt: number;
+  readonly leafComponentsRead: number;
+  readonly tailEntries: number;
+  readonly tailActions: number;
+  readonly outboxEntries: number;
 }
 
 /**
@@ -535,18 +540,6 @@ export class SyncClient<
   private replicaHydration: Promise<void> | null = null;
   /** True once {@link loadReplica} completed, so synchronous readers can run. */
   private replicaHydrated = false;
-  /** Durable Actions applied since the last persisted-replica save. */
-  private replicaActionsSinceSave = 0;
-  /** Periodic save timer; armed by the first unsaved Action. */
-  private replicaSaveTimer: unknown = null;
-  /** Serializes record writes so a slow IndexedDB save cannot interleave. */
-  private replicaSaveChain: Promise<void> = Promise.resolve();
-  /** True while a coalesced automatic save is running. */
-  private replicaSaveInFlight = false;
-  /** Another automatic save was requested while one was running. */
-  private replicaSavePending = false;
-  /** Full record captured before a scope eviction; merged until the next save. */
-  private evictedBackup: ReplicaRecord | null = null;
   /** Groups whose rows are expected to be resident right now. */
   private replicaScope: Set<string> = new Set();
   /** Groups whose rows were evicted and need restoring before a rejoin. */
@@ -555,8 +548,6 @@ export class SyncClient<
   private replicaScopeChain: Promise<void> = Promise.resolve();
   /** The last hydration's bounded-load report. */
   private replicaLoadReport: ReplicaLoadReport | null = null;
-  private readonly replicaSaveEvery: number;
-  private readonly replicaSaveIntervalMs: number;
 
   constructor(opts: SyncClientOptions<R>) {
     // Resolved once, so one host answer covers the timers, the clocks and the
@@ -609,8 +600,6 @@ export class SyncClient<
     this.lifecycle = opts.lifecycle;
     this.reconnectInitialMs = opts.reconnectInitialMs ?? DEFAULT_RECONNECT_INITIAL_MS;
     this.reconnectMaxMs = opts.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
-    this.replicaSaveEvery = opts.replicaSaveEvery ?? DEFAULT_REPLICA_SAVE_EVERY;
-    this.replicaSaveIntervalMs = opts.replicaSaveIntervalMs ?? DEFAULT_REPLICA_SAVE_INTERVAL_MS;
     // Presence rides the live stream `subscribe()` opens: the client feeds
     // its receive store from `handleSSEEvent`, and `presence` is the public
     // API for sending on declared channels and reading the peers observed.
@@ -680,11 +669,11 @@ export class SyncClient<
       storage: this.storage,
       replica: this.replica,
       fetchEntity: (entityId) => this.getEntity(entityId),
+      versionOf: (component) => this.registry.versionOf(component),
       // After teardown every read failure is a consequence of it, not news.
       isCancelled: () => this.abortController.signal.aborted,
       onAppended: (entry) => {
         this.replica.ingest(entry.action, entry.added, entry.position);
-        this.noteReplicaMutation();
       },
     });
     this.groupListing = createGroupListing({
@@ -692,6 +681,7 @@ export class SyncClient<
       actorId: this.actorId,
       fetchImpl: this.fetchImpl,
       storage: this.storage,
+      versionOf: (component) => this.registry.versionOf(component),
       // Same rule as backfill: nothing a closed client reports is news.
       isCancelled: () => this.abortController.signal.aborted,
       onAppended: (entries) => {
@@ -699,7 +689,6 @@ export class SyncClient<
           this.noteSeededAction(entry.action);
           this.replica.ingest(entry.action, entry.added, entry.position);
         }
-        this.noteReplicaMutation();
       },
     });
     this.sync = {
@@ -1052,10 +1041,10 @@ export class SyncClient<
   }
 
   /**
-   * Drop every local sync base: the action log (with the entity cache and
-   * persisted replica it feeds), the group cursors, and the materialized
-   * rows. The outbox survives — those Actions are the user's writes, and
-   * their echo re-establishes them on the freshly seeded base.
+   * Drop every local sync base: the action log (with the entity cache it
+   * feeds), the group cursors, and the materialized rows. The outbox survives —
+   * those Actions are the user's writes, and their echo re-establishes them on
+   * the freshly seeded base.
    */
   private async resetSyncState(): Promise<void> {
     await this.hydrateReplica();
@@ -1064,8 +1053,6 @@ export class SyncClient<
     this.groupCursors.clear();
     this.seededThrough.clear();
     this.seededEntityThrough.clear();
-    this.replicaActionsSinceSave = 0;
-    this.evictedBackup = null;
     this.evictedGroupIds.clear();
   }
 
@@ -1088,7 +1075,6 @@ export class SyncClient<
     }
     if (result.seeded) {
       await this.reapplyOutbox();
-      await this.persistReplica();
     }
     if (result.cursor !== null && result.cursor > (this.groupCursors.get(groupId) ?? 0)) {
       this.groupCursors.set(groupId, result.cursor);
@@ -1162,7 +1148,6 @@ export class SyncClient<
     // now would overstate freshness.
     if (upToDate) {
       this.statusController.markSynced();
-      await this.persistReplica();
     }
 
     return { actions, nextOffset, upToDate };
@@ -1553,14 +1538,14 @@ export class SyncClient<
     if (this.abortController.signal.aborted) return;
     await this.backfillRunner.run();
     if (this.abortController.signal.aborted) return;
-    await this.persistReplica();
   }
 
   /**
-   * Bring {@link replica} up to date: the persisted record, the action-log
-   * tail after its watermark, and the durable outbox overlay. Idempotent and
-   * safe to await from any caller; the sync lifecycle hydrates lazily, so an
-   * engine reading the replica directly should await this first.
+   * Bring {@link replica} up to date: rebuild its row list from the durable
+   * store, apply the action-log tail past the store's applied position, and
+   * overlay the durable outbox. Idempotent and safe to await from any caller;
+   * the sync lifecycle hydrates lazily, so an engine reading the replica
+   * directly should await this first.
    */
   async hydrateReplica(): Promise<void> {
     this.replicaHydration ??= this.loadReplica();
@@ -1583,92 +1568,36 @@ export class SyncClient<
   }
 
   /**
-   * Persist {@link replica}'s record as the durable fast path for hydration.
-   * Saves are serialized. While a scope eviction is in flight the durable
-   * base is the union of the resident rows and the captured full record, so
-   * leaving a group frees memory without losing the rows from the durable
-   * fast path.
+   * Whether a cold start may read a component's value from the store. A
+   * declared map-shaped user component is removable by ADR 0007, so its value
+   * is never read to rebuild the row index; a leaf, an `ebb/*` component, and
+   * an undeclared or schema-less component are read.
    */
-  async persistReplica(): Promise<void> {
-    const save = this.replicaSaveChain.then(() => this.writeReplicaRecord());
-    // A failed save must not poison the chain; the caller still sees the error.
-    this.replicaSaveChain = save.catch(() => {});
-    return save;
-  }
-
-  private async writeReplicaRecord(): Promise<void> {
-    const savedActions = this.replicaActionsSinceSave;
-    let record = this.replica.toRecord();
-    if (this.evictedGroupIds.size > 0 || this.evictedBackup !== null) {
-      const durable = this.evictedBackup ?? (await this.storage.replica.load());
-      if (durable !== null) record = withRetainedRows(record, durable);
-    }
-    await this.storage.replica.save(record);
-    this.replicaActionsSinceSave -= savedActions;
-    this.evictedBackup = null;
+  private readsComponentOnColdStart(component: string): boolean {
+    if (component.startsWith("ebb/")) return true;
+    const declared = this.registry.componentOf(componentModel(component), component);
+    return declared === undefined || !isMapSchema(declared.shape);
   }
 
   /**
-   * A durable Action landed: count it toward the next save and arm the
-   * interval. A burst saves at the count boundary; an idle client saves at
-   * the interval, so the log tail stays bounded without a write per Action.
+   * Rebuild the replica from the durable store and bring it current with the
+   * log tail and the outbox overlay. A cold start and a scope-eviction rejoin
+   * both use this: the store is unscoped and holds every applied row.
    */
-  private noteReplicaMutation(): void {
-    this.replicaActionsSinceSave += 1;
-    if (this.replicaSaveEvery > 0 && this.replicaActionsSinceSave >= this.replicaSaveEvery) {
-      this.clearReplicaSaveTimer();
-      this.requestReplicaSave();
-      return;
-    }
-    this.armReplicaSaveTimer();
-  }
-
-  /**
-   * Coalesce automatic saves: a burst past the action threshold queues one
-   * follow-up, never one full-record write per Action.
-   */
-  private requestReplicaSave(): void {
-    if (this.replicaSaveInFlight) {
-      this.replicaSavePending = true;
-      return;
-    }
-    this.replicaSaveInFlight = true;
-    void this.persistReplica()
-      .catch(logReplicaSaveError)
-      .finally(() => {
-        this.replicaSaveInFlight = false;
-        if (!this.replicaSavePending) return;
-        this.replicaSavePending = false;
-        this.requestReplicaSave();
+  private async hydrateReplicaFromStore(forceLoad = false): Promise<StoreHydration> {
+    const appliedPosition = await this.storage.entities.appliedPosition();
+    const lastPosition = await this.storage.actions.lastPosition();
+    const rebuilt = await this.storage.entities.rebuildRows({
+      readValue: (component) => this.readsComponentOnColdStart(component),
+    });
+    if (forceLoad || rebuilt.entries.length > 0 || appliedPosition > 0 || lastPosition > 0) {
+      this.replica.load({
+        position: appliedPosition,
+        revision: lastPosition,
+        entries: rebuilt.entries,
       });
-  }
-
-  private armReplicaSaveTimer(): void {
-    if (
-      !Number.isFinite(this.replicaSaveIntervalMs) ||
-      this.replicaSaveIntervalMs <= 0 ||
-      this.replicaSaveTimer !== null
-    ) {
-      return;
     }
-    this.replicaSaveTimer = this.platform.timers.setTimeout(() => {
-      this.replicaSaveTimer = null;
-      if (this.replicaActionsSinceSave === 0) return;
-      this.requestReplicaSave();
-    }, this.replicaSaveIntervalMs);
-  }
-
-  private clearReplicaSaveTimer(): void {
-    if (this.replicaSaveTimer === null) return;
-    this.platform.timers.clearTimeout(this.replicaSaveTimer);
-    this.replicaSaveTimer = null;
-  }
-
-  private async loadReplica(): Promise<void> {
-    const started = this.platform.monotonicNow();
-    const record = await this.storage.replica.load();
-    if (record !== null) this.replica.load(record);
-    const tail = await this.storage.actions.readTail(record?.position ?? 0);
+    const tail = await this.storage.actions.readTail(appliedPosition);
     if (this.writingStore() && tail.length > 0) {
       // The log append and the row-store write are separate durable writes, so
       // a crash can leave the log ahead of the store. The writer repairs that
@@ -1684,24 +1613,37 @@ export class SyncClient<
             hlc: entry.action.hlc ?? this.freshHlc(),
           })),
         ),
-        last === undefined ? undefined : { appliedPosition: last.position },
+        {
+          appliedPosition: last.position,
+          versionOf: (component) => this.registry.versionOf(component),
+        },
       );
     }
     for (const entry of tail) {
       this.noteSeededAction(entry.action);
       this.replica.ingest(entry.action, entry.added, entry.position);
     }
-    const outbox = await this.storage.outbox.list();
     let outboxEntries = 0;
-    for (const entry of outbox) {
+    for (const entry of await this.storage.outbox.list()) {
       if (entry.status === "pending" || entry.status === "acknowledged") {
         this.replica.optimistic(entry.action);
         outboxEntries += 1;
       }
     }
+    return {
+      rowsRebuilt: rebuilt.rows,
+      leafComponentsRead: rebuilt.leafComponentsRead,
+      tailEntries: tail.length,
+      tailActions: tail.reduce((count, entry) => count + entry.added.length, 0),
+      outboxEntries,
+    };
+  }
+
+  private async loadReplica(): Promise<void> {
+    const started = this.platform.monotonicNow();
+    const hydration = await this.hydrateReplicaFromStore();
     this.replicaHydrated = true;
     this.evictedGroupIds.clear();
-    this.evictedBackup = null;
     // A seeded base outlives the session: without its bound, a restart would
     // let a re-delivered `put` inside the seed's window regress the row.
     for (const [groupId, cursor] of await this.storage.cursors.records()) {
@@ -1710,10 +1652,11 @@ export class SyncClient<
     const stats = this.replica.stats();
     this.replicaLoadReport = {
       durationMs: this.platform.monotonicNow() - started,
-      recordEntities: record?.entries.length ?? 0,
-      tailEntries: tail.length,
-      tailActions: tail.reduce((count, entry) => count + entry.added.length, 0),
-      outboxEntries,
+      rowsRebuilt: hydration.rowsRebuilt,
+      leafComponentsRead: hydration.leafComponentsRead,
+      tailEntries: hydration.tailEntries,
+      tailActions: hydration.tailActions,
+      outboxEntries: hydration.outboxEntries,
       position: stats.position,
       revision: stats.revision,
     };
@@ -1721,30 +1664,12 @@ export class SyncClient<
 
   /**
    * Re-read the durable base after scope eviction removed rows the new scope
-   * wants back. The captured full record (or the persisted one) carries the
-   * evicted rows; the tail after its position brings it current.
+   * wants back. The store is unscoped, so a full rebuild from it restores the
+   * evicted group's rows and the tail brings it current.
    */
   private async restoreEvictedReplica(): Promise<void> {
-    await this.persistReplica();
-    const record = await this.storage.replica.load();
-    if (record !== null) {
-      this.replica.load(record);
-      for (const entry of await this.storage.actions.readTail(record.position)) {
-        this.replica.ingest(entry.action, entry.added, entry.position);
-      }
-    } else {
-      this.replica.load({ ...this.replica.toRecord(), position: 0, revision: 0, entries: [] });
-      for (const entry of await this.storage.actions.readTail(0)) {
-        this.replica.ingest(entry.action, entry.added, entry.position);
-      }
-    }
-    for (const entry of await this.storage.outbox.list()) {
-      if (entry.status === "pending" || entry.status === "acknowledged") {
-        this.replica.optimistic(entry.action);
-      }
-    }
+    await this.hydrateReplicaFromStore(true);
     this.evictedGroupIds.clear();
-    this.evictedBackup = null;
   }
 
   /** Apply the subscription's group scope to the materialized set. */
@@ -1764,17 +1689,18 @@ export class SyncClient<
       const restore = this.replicaScopeChain
         .then(() => this.restoreEvictedReplica())
         .then(() => this.evictUnsubscribedRows())
-        .catch(logReplicaSaveError);
+        .catch((error: unknown) => {
+          if (this.abortController.signal.aborted) return;
+          // eslint-disable-next-line no-console
+          console.warn("[SyncClient] replica scope restore failed:", error);
+        });
       this.replicaScopeChain = restore;
       return;
     }
     this.evictUnsubscribedRows();
   }
 
-  /**
-   * Drop resident rows no subscribed group can reach. The full record is
-   * captured first so the next save keeps the durable base complete.
-   */
+  /** Drop resident rows no subscribed group can reach. */
   private evictUnsubscribedRows(): void {
     const groups = [...this.replicaScope];
     const ids = evictableRowIds(this.replica, groups);
@@ -1782,9 +1708,7 @@ export class SyncClient<
     for (const groupId of scopeEvictedGroupIds(this.replica, groups)) {
       this.evictedGroupIds.add(groupId);
     }
-    this.evictedBackup = mergeReplicaRecords(this.evictedBackup, this.replica.toRecord());
     this.replica.evict(ids);
-    this.requestReplicaSave();
   }
 
   /**
@@ -1795,8 +1719,7 @@ export class SyncClient<
    * response has not arrived applies no rows and marks no outbox entry
    * acknowledged, and the `AbortError` reaches the caller — a `write()` rejects
    * with it and its outbox entry stays `pending`. Abort cannot retract work
-   * already past the fetch, and the final replica save below still runs, so a
-   * clean teardown does not lose local writes.
+   * already past the fetch, and durable writes already landed stay landed.
    *
    * Local teardown only: it cancels pending presence writes and drops the
    * observed peers, and deliberately sends no presence leave, because a
@@ -1818,8 +1741,6 @@ export class SyncClient<
     // Stop timers and in-flight retries first: no flush should start while
     // the rest of the client is tearing down.
     this.flushScheduler.stop();
-    this.clearReplicaSaveTimer();
-    if (this.replicaHydrated && this.replicaActionsSinceSave > 0) this.requestReplicaSave();
     this.clearReconnectTimer();
     if (this.activeSub) {
       this.cancelSubscription(this.activeSub);
@@ -2146,7 +2067,6 @@ export class SyncClient<
       // Through the scheduler, not the outbox: `flushNow` bypasses the
       // debounce but still settles the `write()` callers already queued on it.
       flush: () => this.flushScheduler.flushNow(),
-      persist: () => this.persistReplica(),
       stillParked: () => this.parkReason === "host",
       sleep: () => this.parkForLifecycle(),
       wake: (options) => this.wakeFromLifecycle(options),
@@ -2684,9 +2604,10 @@ export class SyncClient<
     }
     const delivered = await this.withoutAppliedUpdates(action);
     if (delivered.updates.length > 0) {
-      const logged = await this.storage.actions.append(delivered);
+      const logged = await this.storage.actions.append(delivered, {
+        versionOf: (component) => this.registry.versionOf(component),
+      });
       this.replica.ingest(logged.action, logged.added, logged.position);
-      this.noteReplicaMutation();
     }
     // The single inbound receipt hook: an Action that matches a buffered
     // Outbox entry (with a server GSN) is this client's own echo, so the
@@ -2834,7 +2755,7 @@ export class SyncClient<
   } | null> {
     const meta = await this.storage.entities.rowMeta(id);
     if (meta === null) return null;
-    return { components: await this.storage.entities.componentsOf(id), versions: {} };
+    return { components: await this.storage.entities.componentsOf(id), versions: meta.versions };
   }
 
   /**
@@ -2908,11 +2829,6 @@ export class SyncClient<
     emitRegistryViolations(this.registryViolationListeners, violations, context);
   }
 }
-
-const logReplicaSaveError = (thrown: unknown): void => {
-  // eslint-disable-next-line no-console
-  console.error("[SyncClient] replica save failed:", thrown);
-};
 
 // ---------------------------------------------------------------------------
 // Helpers

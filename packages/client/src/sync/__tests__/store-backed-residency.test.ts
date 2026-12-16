@@ -19,7 +19,6 @@ import {
   type Update,
 } from "@ebbjs/core";
 import { createMemoryAdapter } from "@ebbjs/storage/memory";
-import { REPLICA_RECORD_FORMAT } from "@ebbjs/storage/replica";
 import type { TSchema } from "@sinclair/typebox/type";
 
 import {
@@ -285,22 +284,25 @@ describe("a synced row is resident", () => {
     expect(client.replicaStats.residency).toMatchObject({ held: 0, inGrace: 0, resident: 0 });
   });
 
-  it("persists the row a read installed, so a remount inside the grace period re-reads nothing", async () => {
+  it("rebuilds the row a read installed on a cold start, without reading its body", async () => {
     const { client, storage, written } = harness(pageSchema);
     const { bodyId } = await createPage(client, written, { title: "One", body: "hello" }, 1);
     client.replica.evict([bodyId]);
     await client.replica.read(bodyId, [bodyComponent]);
     expect(client.replica.isComponentResident(bodyId, bodyComponent)).toBe(true);
+    const rowsBefore = client.replicaStats.entities;
 
-    await client.persistReplica();
-
-    // The record is the fast path back to the view, so what memory holds it
-    // holds; the durable rows are the store's own.
-    const record = await storage.replica.load();
-    const types = (record?.entries ?? []).map((entry) => entry.model);
+    // A cold start rebuilds the row list from the store; the map-shaped body is
+    // named on the entry and its value is never read.
+    const reloaded = harness(pageSchema, {}, storage);
+    await reloaded.client.hydrateReplica();
+    const types = reloaded.client.replica.iterate(bodyDocModel).map((row) => row.model);
     expect(types).toContain(bodyDocModel);
-    expect(types).toContain("page");
-    expect(types.filter((type) => type === "ebb")).toHaveLength(2);
+    expect(reloaded.client.replica.iterate("page")).toHaveLength(1);
+    expect(reloaded.client.replica.components("ebb/membership")).toHaveLength(2);
+    expect(reloaded.client.replicaLoad?.rowsRebuilt).toBe(rowsBefore);
+    expect(reloaded.client.replica.carriedComponents(bodyId)).toContain(bodyComponent);
+    expect(reloaded.client.replica.isComponentResident(bodyId, bodyComponent)).toBe(false);
   });
 });
 
@@ -433,6 +435,7 @@ describe("per-component store reads (#980)", () => {
 
     expect(await storage.entities.readComponent(storedId, "note/body")).toBeDefined();
     expect(await storage.entities.rowMeta(storedId)).toMatchObject({ model: "note" });
+    expect(await storage.entities.appliedPosition()).toBe(1);
   });
 });
 
@@ -537,51 +540,45 @@ describe("the store-mirror rule", () => {
     last_gsn: 1,
   });
 
-  it("does not truncate the store row when the record names a component it holds no value for", async () => {
+  it("does not truncate the store row when a cold start names a removable component without reading its value", async () => {
+    const mapNote = defineModel("note", {
+      title: e.string(),
+      body: defineComponent("note/body", e.map(e.string())),
+    });
+    const mapNoteSchema = defineSchema({ models: { note: mapNote }, version: 1 });
     const storage = createMemoryAdapter();
-    const stored = row({ title: "One", body: "300 KB body" });
-    await storage.entities.set(stored);
-    // A record's row list names every component a row carries and holds only the
-    // values ADR 0007 keeps resident (#977). This model's two components are
-    // leaves, so the state is written by hand rather than reached by a
-    // map-shaped declaration: `note/body` is named with no value beside it,
-    // which is what a record does for a removable component.
-    await storage.replica.save({
-      format: REPLICA_RECORD_FORMAT,
-      position: 1,
-      revision: 1,
-      entries: [
-        {
-          id: noteId,
-          model: "note",
-          exists: true,
-          deleted: false,
-          deletedHlc: null,
-          createdHlc: makeHlc(10),
-          updatedHlc: makeHlc(10),
-          lastGsn: 1,
-          components: ["note/title", "note/body"],
-          versions: { "note/title": 1, "note/body": 1 },
-          edges: [],
-          membership: null,
-          fields: { title: field("One", "u_title") },
+    const hlc = makeHlc(10);
+    // `note/body` is a map-shaped component, so ADR 0007 makes its value
+    // removable: the cold start names it on the entry and reads only the leaf.
+    await storage.entities.set({
+      id: noteId,
+      model: "note",
+      data: {
+        fields: {
+          title: field("One", "u_title"),
+          body: { map: { block_0: field("300 KB body", "u_body_block") } },
         },
-      ],
+      },
+      exists: true,
+      created_hlc: hlc,
+      updated_hlc: hlc,
+      deleted_hlc: null,
+      last_gsn: 1,
     });
 
-    const { client } = harness(noteSchema, {}, storage);
+    const { client } = harness(mapNoteSchema, {}, storage);
     await client.hydrateReplica();
-    // The record is this build's shape, so it is adopted; the log tail is empty
-    // and cannot supply the body the record left to the store.
-    expect(client.replicaLoad?.recordEntities).toBe(1);
-    expect(client.replicaLoad?.tailEntries).toBe(0);
+    expect(client.replicaLoad?.rowsRebuilt).toBe(1);
+    expect(client.replicaLoad?.leafComponentsRead).toBe(1);
     expect(client.replica.isComponentResident(noteId, "note/body")).toBe(false);
 
     await client.actions.run(({ note: notes }) => notes.update(noteId, { title: "Two" }));
 
     const after = await storage.entities.get(noteId);
     expect(after?.data.fields.title).toEqual(expect.objectContaining({ value: "Two" }));
-    expect(after?.data.fields.body).toEqual(expect.objectContaining({ value: "300 KB body" }));
+    expect(after?.data.fields.body).toEqual({
+      map: { block_0: expect.objectContaining({ value: "300 KB body" }) },
+    });
   });
 
   it("mirrors only when the replica covers every component the store row carries", async () => {

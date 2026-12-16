@@ -10,14 +10,8 @@ import {
 
 import { applyUpdate, RESIDENT_MAP_FIELDS, withAdoptedMapFields } from "../internal/materialize";
 import { componentsOf, touchedComponentSet } from "../internal/component-index";
-import {
-  adoptReplicaRecord,
-  isValidReplicaRecord,
-  REPLICA_RECORD_FORMAT,
-  toWireReplicaRecord,
-} from "../internal/replica-record";
 import type { MembershipLink } from "../types/entity-store";
-import type { ReplicaRecord } from "../types/replica-store";
+import type { ReplicaRecord } from "../types/replica-record";
 
 import { changeDeltaOf } from "./change-delta";
 import { contentChanged } from "./content-changed";
@@ -450,7 +444,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   };
 
   /**
-   * A loaded entry keeps the stamps it persisted. A component the entry names
+   * A loaded entry keeps the stamps it carries. A component the entry names
    * without a stamp falls back to its declared version, exactly as a write
    * that had never been stamped would.
    */
@@ -879,7 +873,6 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
   };
 
   const load = (record: ReplicaRecord): Revision => {
-    if (!isValidReplicaRecord(record)) return revision;
     index.clear();
     values.clear();
     entryRows.clear();
@@ -893,15 +886,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
     residency.reset();
     journal.length = 0;
     journalStart = 0;
-    // A record crosses into the replica as plain data, so its large map fields
-    // are adopted back into the resident containers the merge path expects.
-    // The stores adopt at their own boundary; adopting twice is idempotent
-    // (`adoptMapFields` returns an unchanged field), and doing it here too
-    // keeps `load` safe for a record that arrives with no store in between:
-    // the feed baseline of #986, or a `JSON.parse`d saved record.
-    for (const entry of adoptReplicaRecord(record).entries) {
-      installEntry(withDeclaredVersions(entry));
-    }
+    for (const entry of record.entries) installEntry(withDeclaredVersions(entry));
     // A load replaces the journal wholesale. When it advances the revision,
     // that jump is the signal; when it does not (a restore of the same
     // durable base), bump by one so derived readers still observe the swap.
@@ -921,7 +906,7 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
         entries.push(entry);
         continue;
       }
-      // A row with pending optimistic writes is persisted from its durable
+      // A row with pending optimistic writes is recorded from its durable
       // base and that base's versions, never from the composed view: an
       // unconfirmed write must not come back as confirmed after a reload. Its
       // carried set comes from the base too, since a base row cannot state a
@@ -934,11 +919,9 @@ export const createReplica = (options?: ReplicaOptions): Replica => {
       });
     }
     // The row list is the whole record. A value the entry does not hold — a
-    // body, or any other component ADR 0007 makes removable — is not persisted:
-    // the row store has it, and the log replays what it does not (#977).
-    // Flattening at the record boundary is what keeps the payload plain data
-    // when an entry holds an `ebb/*` map container past the flip point.
-    return toWireReplicaRecord({ format: REPLICA_RECORD_FORMAT, position, revision, entries });
+    // body, or any other component ADR 0007 makes removable — is not part of
+    // it: the row store has it, and the log replays what it does not (#977).
+    return { position, revision, entries };
   };
 
   const stats = (): ReplicaStats => {

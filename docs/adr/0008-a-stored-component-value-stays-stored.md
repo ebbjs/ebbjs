@@ -1,6 +1,6 @@
 # 0008 — A stored component value stays stored; its indices do not replace it
 
-**Status:** accepted
+**Status:** accepted — §5 is superseded by [ADR 0009](0009-the-store-rebuilds-the-replica.md): the saved record is deleted and the durable store rebuilds the replica on a cold start
 
 #980 asks two things at once: a row store that reads and writes one component at
 a time, and an answer to whether keeping the derived index data current without
@@ -48,6 +48,8 @@ needed it. #980 measured the cost of that shape and rejected it:
    `EntityStore.get` is the dual read path #1038 deletes.
 5. A replica's row index and saved record are fast paths over the same data.
    Neither substitutes for the stored value, and neither is the shared store.
+   _(Superseded by ADR 0009: there is no saved record; the store rebuilds the
+   row index from `rows`, `components` and the adjacency index.)_
 
 ## Consequences
 
