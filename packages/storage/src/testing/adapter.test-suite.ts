@@ -1,7 +1,31 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeHlc } from "@ebbjs/core";
 import type { StorageAdapter } from "../types/storage-adapter";
-import { buildOutboxConflict, buildPatchAction, buildPutAction } from "./fixtures";
+import {
+  buildDeleteAction,
+  buildOutboxConflict,
+  buildPatchAction,
+  buildPutAction,
+  HLC_BASE,
+} from "./fixtures";
+
+/** A promise the test settles by hand, so a gate is released rather than timed. */
+const deferred = (): { readonly promise: Promise<void>; readonly resolve: () => void } => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+};
+
+/**
+ * How long a test waits for something an unserialized adapter would do, so a
+ * serialized one is not left waiting forever on it.
+ */
+const UNREACHABLE_WAIT_MS = 100;
+
+const waitForUnreachable = (): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, UNREACHABLE_WAIT_MS));
 
 export interface AdapterTestSuiteOptions {
   name: string;
@@ -16,6 +40,11 @@ export interface AdapterTestSuiteOptions {
  */
 export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): void => {
   describe(`${name} StorageAdapter`, () => {
+    // A test that fails mid-way leaves its spy installed for the next one.
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
     describe("actions.append", () => {
       it("stores action", async () => {
         const adapter = await factory();
@@ -221,6 +250,107 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
 
         expect((await adapter.entities.rowMeta("todo_1"))?.versions).toEqual({
           "todo/title": 5,
+        });
+      });
+    });
+
+    describe("concurrent writes", () => {
+      it("applies a held-back append before the one that queued behind it", async () => {
+        const adapter = await factory();
+        await adapter.actions.append(buildPutAction());
+
+        const gate = deferred();
+        // Settles when a *later* append's rows land. Unserialized, that happens
+        // while the first append is still held; serialized, it cannot happen at
+        // all and the bounded wait expires instead.
+        const laterLanded = deferred();
+        const writeThrough = adapter.entities.writeComponents.bind(adapter.entities);
+        let calls = 0;
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockImplementation(async (writes, options) => {
+            calls += 1;
+            const call = calls;
+            if (call === 1) await gate.promise;
+            await writeThrough(writes, options);
+            if (call === 2) laterLanded.resolve();
+          });
+
+        const deleted = adapter.actions.append(buildDeleteAction());
+        const patched = adapter.actions.append(buildPatchAction(3));
+
+        await Promise.race([laterLanded.promise, waitForUnreachable()]);
+        const callsWhileHeld = calls;
+
+        gate.resolve();
+        await Promise.all([deleted, patched]);
+
+        // The invariant, asserted rather than inferred from who wins the race:
+        // while one append holds the store, no later append has written rows.
+        expect(callsWhileHeld).toBe(1);
+        // Both appends reached the store: if `createActions` ever read
+        // `writeComponents` off the store instead of calling it, this seam
+        // would go unobserved and the assertions above would be vacuous.
+        expect(write).toHaveBeenCalledTimes(2);
+        expect(await adapter.entities.appliedPosition()).toBe(3);
+        expect((await adapter.entities.rowMeta("todo_1"))?.deleted_hlc).toBe(null);
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toEqual({
+          value: "Updated",
+          update_id: "u_2_title",
+          hlc: makeHlc(HLC_BASE, 3),
+        });
+      });
+
+      it("runs reset after the append already in flight, not through it", async () => {
+        const adapter = await factory();
+
+        const gate = deferred();
+        const writeThrough = adapter.entities.writeComponents.bind(adapter.entities);
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockImplementationOnce(async (writes, options) => {
+            await gate.promise;
+            await writeThrough(writes, options);
+          });
+
+        const appended = adapter.actions.append(buildPutAction());
+        const resetting = adapter.reset();
+        gate.resolve();
+        await appended;
+        await resetting;
+        write.mockRestore();
+
+        expect(await adapter.actions.lastPosition()).toBe(0);
+        expect(await adapter.entities.appliedPosition()).toBe(0);
+        expect(await adapter.entities.rowMeta("todo_1")).toBe(null);
+      });
+
+      // Not a #1063 regression: an unserialized adapter passes it too, because
+      // the following append replays the failed entry from the watermark. It
+      // guards the queue's rejection isolation (ADR 0010, decision 1).
+      it("rejects one append without stalling the append queued behind it", async () => {
+        const adapter = await factory();
+
+        const gate = deferred();
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockImplementationOnce(async () => {
+            await gate.promise;
+            throw new Error("write failed");
+          });
+
+        const failing = adapter.actions.append(buildPutAction());
+        const following = adapter.actions.append(buildPatchAction());
+        const rejected = expect(failing).rejects.toThrow("write failed");
+        gate.resolve();
+        await rejected;
+        await following;
+        write.mockRestore();
+
+        expect(await adapter.entities.appliedPosition()).toBe(2);
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
+          value: "Updated",
+          update_id: "u_2_title",
         });
       });
     });

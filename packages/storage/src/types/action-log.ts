@@ -55,14 +55,30 @@ export interface AppendOptions {
  * - `getAll()` — returns all merged Actions
  * - `getForEntity(entityId)` — returns all Actions affecting an entity, sorted by gsn
  * - `clear()` — removes all actions (used for reset)
+ *
+ * ## Concurrency
+ * An adapter serializes `append`, `appendMany`, `clear` and its `reset` per
+ * instance, as one step with the rows those Actions write and the store's
+ * `appliedPosition` (ADR 0010). A caller never has to serialize them. A reader
+ * is not queued, so it can still catch an append between its two durable steps
+ * and see the log entry before the rows it writes — the gap ADR 0009's tail
+ * repair exists for. Two instances writing the same database are a different
+ * problem: that is ADR 0003's writer election, which this queue does not
+ * provide.
  */
 export interface ActionLog {
+  /**
+   * Serialized per adapter instance with every other append, `clear` and
+   * `reset`: the entry, its component writes and the applied position land as
+   * one step, in this call's log order.
+   */
   append(action: Action, options?: AppendOptions): Promise<LoggedAction>;
   /**
    * Append every Action in one durable write (one IndexedDB transaction), in
    * order, returning the same entries `append` would. A listing seed writes a
    * page this way: the page is the unit that must land whole or not at all
-   * (#476).
+   * (#476). Serialized with every other append, `clear` and `reset` exactly as
+   * `append` is.
    */
   appendMany(actions: readonly Action[], options?: AppendOptions): Promise<readonly LoggedAction[]>;
   readTail(afterPosition: number): Promise<readonly LoggedAction[]>;
