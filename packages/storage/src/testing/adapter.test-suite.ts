@@ -47,6 +47,69 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         await adapter.actions.append(buildPatchAction());
         expect(await adapter.entities.appliedPosition()).toBe(2);
       });
+
+      it("repairs a re-delivered action when the first component write failed", async () => {
+        const adapter = await factory();
+        const action = buildPutAction();
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockRejectedValueOnce(new Error("write failed"));
+
+        await expect(adapter.actions.append(action)).rejects.toThrow("write failed");
+        write.mockRestore();
+        expect(await adapter.entities.appliedPosition()).toBe(0);
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toBeUndefined();
+
+        await adapter.actions.append(action);
+
+        expect(await adapter.entities.appliedPosition()).toBe(1);
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
+          value: "Hello",
+          update_id: "u_1_title",
+        });
+        expect(await adapter.entities.rowMeta("todo_1")).not.toBeNull();
+      });
+
+      it("repairs an older unapplied append before advancing past a later action", async () => {
+        const adapter = await factory();
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockRejectedValueOnce(new Error("write failed"));
+
+        await expect(adapter.actions.append(buildPutAction())).rejects.toThrow("write failed");
+        write.mockRestore();
+
+        await adapter.actions.append(buildPatchAction());
+
+        expect(await adapter.entities.appliedPosition()).toBe(2);
+        expect(await adapter.entities.rowMeta("todo_1")).toMatchObject({
+          id: "todo_1",
+          model: "todo",
+          exists: true,
+        });
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
+          value: "Updated",
+          update_id: "u_2_title",
+        });
+      });
+
+      it("writes only newly-added Updates for an already-applied Action", async () => {
+        const adapter = await factory();
+        const put = buildPutAction();
+        await adapter.actions.append(put);
+        const patch = buildPatchAction();
+
+        await adapter.actions.append({
+          ...put,
+          updates: [...put.updates, ...patch.updates],
+        });
+
+        expect(await adapter.entities.appliedPosition()).toBe(1);
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
+          value: "Updated",
+          update_id: "u_2_title",
+        });
+      });
     });
 
     describe("entities.get", () => {
@@ -111,6 +174,27 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
           hlc: expect.any(String),
         });
         expect(await adapter.entities.appliedPosition()).toBe(2);
+      });
+
+      it("repairs a re-delivered page when its first component write failed", async () => {
+        const adapter = await factory();
+        const actions = [buildPutAction(), buildPatchAction()];
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockRejectedValueOnce(new Error("write failed"));
+
+        await expect(adapter.actions.appendMany(actions)).rejects.toThrow("write failed");
+        write.mockRestore();
+        expect(await adapter.entities.appliedPosition()).toBe(0);
+
+        await adapter.actions.appendMany(actions);
+
+        expect(await adapter.entities.appliedPosition()).toBe(2);
+        expect(await adapter.entities.rowMeta("todo_1")).toMatchObject({ exists: true });
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
+          value: "Updated",
+          update_id: "u_2_title",
+        });
       });
     });
 

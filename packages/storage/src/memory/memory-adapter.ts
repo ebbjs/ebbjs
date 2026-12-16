@@ -1,7 +1,7 @@
 import type { Action } from "@ebbjs/core";
 import type { LoggedAction } from "../types/action-log";
 import type { StorageAdapter } from "../types/storage-adapter";
-import { componentWritesOf } from "../internal/append-writes";
+import { appendWritePlanFor } from "../internal/append-writes";
 
 import { createMemoryActionLog } from "./action-log.memory";
 import { createMemoryEntityStore } from "./entity-store.memory";
@@ -51,8 +51,13 @@ export const createMemoryAdapter = (): StorageAdapter => {
     actions: {
       async append(action: Action): Promise<LoggedAction> {
         const entry = await actionLog.append(action);
-        await entityStore.writeComponents(componentWritesOf([entry]), {
-          appliedPosition: entry.position,
+        const plan = await appendWritePlanFor(
+          [entry],
+          await entityStore.appliedPosition(),
+          (afterPosition) => actionLog.readTail(afterPosition),
+        );
+        await entityStore.writeComponents(plan.writes, {
+          appliedPosition: plan.appliedPosition,
         });
         return entry;
       },
@@ -61,11 +66,14 @@ export const createMemoryAdapter = (): StorageAdapter => {
         const entries = await actionLog.appendMany(actions);
         // The page's component writes land in one pass: batched append must not
         // fall back to a write per Update.
-        const appliedPosition = entries.reduce((max, entry) => Math.max(max, entry.position), 0);
-        await entityStore.writeComponents(
-          componentWritesOf(entries),
-          entries.length === 0 ? undefined : { appliedPosition },
+        const plan = await appendWritePlanFor(
+          entries,
+          await entityStore.appliedPosition(),
+          (afterPosition) => actionLog.readTail(afterPosition),
         );
+        await entityStore.writeComponents(plan.writes, {
+          appliedPosition: plan.appliedPosition,
+        });
         return entries;
       },
 
