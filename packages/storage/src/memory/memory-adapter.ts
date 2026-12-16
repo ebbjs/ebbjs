@@ -1,5 +1,6 @@
 import type { StorageAdapter } from "../types/storage-adapter";
 import { clearStores, createActions } from "../internal/append-actions";
+import { createReadBase } from "../internal/read-base";
 import { createWriteQueue } from "../internal/write-queue";
 
 import { createMemoryActionLog } from "./action-log.memory";
@@ -38,10 +39,11 @@ import { createMemoryOutboxStore } from "./outbox-store.memory";
  *
  * ## Concurrency
  * One write queue per adapter instance serializes `actions.append`,
- * `actions.appendMany`, `actions.clear` and `reset`, so a caller never orders
- * them itself: an append cannot land its rows after a later append's, and a
- * reset cannot wipe the log under an append that then writes rows the log never
- * held (#1063). Reads are not queued.
+ * `actions.appendMany`, `actions.clear`, `reset` and `readBase`, so a caller
+ * never orders them itself: an append cannot land its rows after a later
+ * append's, a reset cannot wipe the log under an append that then writes rows
+ * the log never held, and no append interleaves with a base observation or
+ * tail repair (#1063). Other reads are not queued.
  */
 export const createMemoryAdapter = (): StorageAdapter => {
   const actionLog = createMemoryActionLog();
@@ -54,6 +56,8 @@ export const createMemoryAdapter = (): StorageAdapter => {
     actions: createActions({ actionLog, entityStore, queue }),
 
     entities: entityStore,
+
+    readBase: createReadBase({ actionLog, entityStore, queue }),
 
     cursors: cursorStore,
 

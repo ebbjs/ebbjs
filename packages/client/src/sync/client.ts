@@ -1585,41 +1585,29 @@ export class SyncClient<
    * both use this: the store is unscoped and holds every applied row.
    */
   private async hydrateReplicaFromStore(forceLoad = false): Promise<StoreHydration> {
-    const appliedPosition = await this.storage.entities.appliedPosition();
-    const lastPosition = await this.storage.actions.lastPosition();
-    const rebuilt = await this.storage.entities.rebuildRows({
+    // The log append and the row-store write are separate durable writes, so a
+    // crash can leave the log ahead of the store. The writer repairs that gap
+    // in the same queued member as the observation, before the replica ingests
+    // the tail, so no published revision outruns the components it names
+    // (#970 / #1063). Re-applying an already-applied Update is a no-op under
+    // the store's merge rule.
+    const base = await this.storage.readBase({
       readValue: (component) => this.readsComponentOnColdStart(component),
+      repair: this.writingStore()
+        ? {
+            versionOf: (component) => this.registry.versionOf(component),
+            hlc: () => this.freshHlc(),
+          }
+        : undefined,
     });
-    if (forceLoad || rebuilt.entries.length > 0 || appliedPosition > 0 || lastPosition > 0) {
+    if (forceLoad || base.rows > 0 || base.appliedPosition > 0 || base.lastPosition > 0) {
       this.replica.load({
-        position: appliedPosition,
-        revision: lastPosition,
-        entries: rebuilt.entries,
+        position: base.appliedPosition,
+        revision: base.lastPosition,
+        entries: base.entries,
       });
     }
-    const tail = await this.storage.actions.readTail(appliedPosition);
-    if (this.writingStore() && tail.length > 0) {
-      // The log append and the row-store write are separate durable writes, so
-      // a crash can leave the log ahead of the store. The writer repairs that
-      // gap before it applies the tail, so no published revision outruns the
-      // components it names (#970). Re-applying an already-applied Update is a
-      // no-op under the store's merge rule.
-      const last = tail[tail.length - 1];
-      await this.storage.entities.writeComponents(
-        tail.flatMap((entry) =>
-          entry.added.map((update) => ({
-            update,
-            gsn: entry.action.gsn,
-            hlc: entry.action.hlc ?? this.freshHlc(),
-          })),
-        ),
-        {
-          appliedPosition: last.position,
-          versionOf: (component) => this.registry.versionOf(component),
-        },
-      );
-    }
-    for (const entry of tail) {
+    for (const entry of base.tail) {
       this.noteSeededAction(entry.action);
       this.replica.ingest(entry.action, entry.added, entry.position);
     }
@@ -1631,10 +1619,10 @@ export class SyncClient<
       }
     }
     return {
-      rowsRebuilt: rebuilt.rows,
-      leafComponentsRead: rebuilt.leafComponentsRead,
-      tailEntries: tail.length,
-      tailActions: tail.reduce((count, entry) => count + entry.added.length, 0),
+      rowsRebuilt: base.rows,
+      leafComponentsRead: base.leafComponentsRead,
+      tailEntries: base.tail.length,
+      tailActions: base.tail.reduce((count, entry) => count + entry.added.length, 0),
       outboxEntries,
     };
   }

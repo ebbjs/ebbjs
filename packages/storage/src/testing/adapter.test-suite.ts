@@ -355,6 +355,188 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
       });
     });
 
+    describe("readBase", () => {
+      it("rebuilds the rows, watermark and log head with an empty tail when the store is current", async () => {
+        const adapter = await factory();
+        await adapter.actions.append(buildPutAction());
+        const write = vi.spyOn(adapter.entities, "writeComponents");
+
+        const base = await adapter.readBase({
+          repair: {
+            versionOf: () => 1,
+            hlc: () => makeHlc(HLC_BASE, 5),
+          },
+        });
+
+        expect(base.appliedPosition).toBe(1);
+        expect(base.lastPosition).toBe(1);
+        expect(base.rows).toBe(1);
+        expect(base.entries.map((entry) => entry.id)).toEqual(["todo_1"]);
+        expect(base.leafComponentsRead).toBe(1);
+        expect(base.tail).toEqual([]);
+        // An empty tail must not open a component write.
+        expect(write).not.toHaveBeenCalled();
+        write.mockRestore();
+      });
+
+      it("repairs a log ahead of the store when repair is given", async () => {
+        const adapter = await factory();
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockRejectedValue(new Error("write failed"));
+        await expect(adapter.actions.append(buildPutAction())).rejects.toThrow("write failed");
+        await expect(adapter.actions.append(buildPatchAction())).rejects.toThrow("write failed");
+        write.mockRestore();
+        expect(await adapter.entities.appliedPosition()).toBe(0);
+        expect(await adapter.entities.rowMeta("todo_1")).toBe(null);
+
+        const base = await adapter.readBase({
+          repair: {
+            versionOf: (component) => (component === "todo/title" ? 4 : undefined),
+            hlc: () => makeHlc(HLC_BASE, 99),
+          },
+        });
+
+        expect(base.appliedPosition).toBe(0);
+        expect(base.lastPosition).toBe(2);
+        expect(base.rows).toBe(0);
+        expect(base.entries).toEqual([]);
+        expect(base.tail.map((entry) => entry.position)).toEqual([1, 2]);
+        expect(await adapter.entities.appliedPosition()).toBe(2);
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
+          value: "Updated",
+        });
+        expect((await adapter.entities.rowMeta("todo_1"))?.versions).toEqual({
+          "todo/title": 4,
+        });
+      });
+
+      it("reports the tail without landing it when repair is omitted", async () => {
+        const adapter = await factory();
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockRejectedValueOnce(new Error("write failed"));
+        await expect(adapter.actions.append(buildPutAction())).rejects.toThrow("write failed");
+        write.mockRestore();
+        const spy = vi.spyOn(adapter.entities, "writeComponents");
+
+        const base = await adapter.readBase();
+
+        expect(base.appliedPosition).toBe(0);
+        expect(base.rows).toBe(0);
+        expect(base.tail).toHaveLength(1);
+        expect(spy).not.toHaveBeenCalled();
+        expect(await adapter.entities.appliedPosition()).toBe(0);
+        expect(await adapter.entities.rowMeta("todo_1")).toBe(null);
+        spy.mockRestore();
+      });
+
+      it("holds the base still against an append queued behind it", async () => {
+        const adapter = await factory();
+        await adapter.actions.append(buildPutAction());
+
+        const started = deferred();
+        const gate = deferred();
+        const rebuildThrough = adapter.entities.rebuildRows.bind(adapter.entities);
+        const rebuild = vi
+          .spyOn(adapter.entities, "rebuildRows")
+          .mockImplementationOnce(async (options) => {
+            started.resolve();
+            await gate.promise;
+            return rebuildThrough(options);
+          });
+        let writeCalls = 0;
+        const writeThrough = adapter.entities.writeComponents.bind(adapter.entities);
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockImplementation(async (writes, options) => {
+            writeCalls += 1;
+            await writeThrough(writes, options);
+          });
+
+        const reading = adapter.readBase();
+        await started.promise;
+        const appended = adapter.actions.append(buildPatchAction());
+
+        await waitForUnreachable();
+        // The rebuild holds the queue member, so the append's rows cannot land
+        // while the base is being observed.
+        expect(writeCalls).toBe(0);
+
+        gate.resolve();
+        const base = await reading;
+        await appended;
+
+        expect(base.appliedPosition).toBe(1);
+        expect(base.lastPosition).toBe(1);
+        expect(base.rows).toBe(1);
+        expect(base.entries.map((entry) => entry.id)).toEqual(["todo_1"]);
+        expect(base.tail).toEqual([]);
+        expect(writeCalls).toBe(1);
+        expect(await adapter.entities.appliedPosition()).toBe(2);
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
+          value: "Updated",
+        });
+        rebuild.mockRestore();
+        write.mockRestore();
+      });
+
+      it("holds an append queued behind a non-empty tail repair", async () => {
+        const adapter = await factory();
+
+        // Leave the log one entry ahead of the store so the base has a real tail.
+        const failed = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockRejectedValueOnce(new Error("write failed"));
+        await expect(adapter.actions.append(buildPutAction())).rejects.toThrow("write failed");
+        failed.mockRestore();
+
+        const repairStarted = deferred();
+        const gate = deferred();
+        const writeThrough = adapter.entities.writeComponents.bind(adapter.entities);
+        let repairHeld = false;
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockImplementation(async (writes, options) => {
+            if (!repairHeld) {
+              repairHeld = true;
+              repairStarted.resolve();
+              await gate.promise;
+            }
+            await writeThrough(writes, options);
+          });
+
+        const reading = adapter.readBase({
+          repair: { versionOf: () => 1, hlc: () => makeHlc(HLC_BASE, 9) },
+        });
+        await repairStarted.promise;
+        const appended = adapter.actions.append(buildPatchAction());
+
+        await waitForUnreachable();
+        // The repair holds the queue member, so neither the append's log entry
+        // nor its rows can land before the tail is written.
+        expect(repairHeld).toBe(true);
+        expect(write).toHaveBeenCalledTimes(1);
+        expect(await adapter.actions.lastPosition()).toBe(1);
+        expect(await adapter.entities.appliedPosition()).toBe(0);
+
+        gate.resolve();
+        const base = await reading;
+        await appended;
+
+        expect(base.appliedPosition).toBe(0);
+        expect(base.lastPosition).toBe(1);
+        expect(base.tail.map((entry) => entry.position)).toEqual([1]);
+        expect(write).toHaveBeenCalledTimes(2);
+        expect(await adapter.actions.lastPosition()).toBe(2);
+        expect(await adapter.entities.appliedPosition()).toBe(2);
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
+          value: "Updated",
+        });
+        write.mockRestore();
+      });
+    });
+
     describe("outbox conflicts", () => {
       it("stores a conflicted entry and keeps it across a reset", async () => {
         const adapter = await factory();

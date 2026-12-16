@@ -45,4 +45,9 @@ export type {
   ConflictSlot,
   ConflictSubjectState,
 } from "./outbox-store";
-export type { StorageAdapter } from "./storage-adapter";
+export type {
+  BaseRead,
+  BaseRepairOptions,
+  ReadBaseOptions,
+  StorageAdapter,
+} from "./storage-adapter";

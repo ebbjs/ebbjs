@@ -40,10 +40,12 @@ writers whose component writes race.
 ## Decision
 
 1. Each adapter instance owns one write queue. `append`, `appendMany`, `clear`
-   and `reset` are its members: one member runs at a time, in call order, and a
-   member's rejection reaches its caller without wedging the queue. Reads
-   (`readTail`, `lastPosition`, `getAll`, `getForEntity`, every `EntityStore`
-   read) stay outside the queue — a read never waits behind a write.
+   and `reset` are its members, with `readBase` (decision 6): one member runs at
+   a time, in call order, and a member's rejection reaches its caller without
+   wedging the queue. Plain reads (`readTail`, `lastPosition`, `getAll`,
+   `getForEntity`, every `EntityStore` read) stay outside the queue, so they
+   never wait behind a write; `readBase` is the one read-shaped member, because
+   it repairs the tail.
 2. `reset` is a member because a wipe is a write to the same two stores: a store
    emptied while an append's rows are still in flight resurrects them under a
    watermark that says they were applied.
@@ -57,31 +59,46 @@ writers whose component writes race.
 5. The invariant is per adapter instance, not per origin. ADR 0003's writer
    election remains what keeps two instances off one store; this queue is what
    keeps one writer's own appends in log order.
+6. The writer's tail repair (ADR 0009) is a member of the same queue.
+   `StorageAdapter.readBase` observes the applied position, the log head, the
+   rebuilt rows and the tail in one member, and with `repair` lands the tail's
+   component writes there. The client no longer composes those reads or calls
+   `writeComponents`, so an append cannot land between the rebuild and the tail
+   it ingests.
 
 ## Consequences
 
-- No new public API and no type change.
+- No existing signature changes. `readBase` and its options and result types
+  are the one public addition; it lives on `StorageAdapter`, not `ActionLog`,
+  because both raw logs are typed `ActionLog` and have no entity store.
 - The append path still makes three durable steps — log write, `appliedPosition`
   read, row write — so a crash between them is still repaired by the writer's
   `readTail(appliedPosition)` pass from ADR 0009.
 - A write that hangs now holds every later append behind it. That is accepted
   rather than timed out; a timeout that dropped a write would be the corruption
-  this prevents.
-- The extra `appliedPosition` read per append stays. Serialization removes the
-  race on it, not the need for it: a crash between the two durable steps can
-  still leave the log ahead of the store, and `appendWritePlanFor` reads the
-  watermark to decide between replaying that gap and advancing past it. It
-  disappears only when the tail repair moves behind the adapter and the
-  watermark can be held in the queue's own closure.
-- The client still writes the row store outside the queue, in two places: the
-  cold-start tail repair calls `entities.writeComponents`, and
-  `mirrorReplicaRows` calls `entities.set`. A queued append can still
-  interleave with either; this ADR does not close that path, and the queue is
-  not the seam that should swallow the whole `EntityStore`.
+  this prevents. A hydration read holds the same queue through its rebuild, so
+  a cold start or a scope restore can block queued appends for the length of a
+  rebuild — the price of not letting an append land between the rebuild and the
+  tail it ingests.
+- The extra `appliedPosition` read per append stays, and moving the tail repair
+  behind the adapter does not remove it. The store stays the authority on its
+  watermark while `EntityStore.writeComponents` remains a store method callers
+  and tests can advance it through outside the queue; a watermark cached in the
+  queue could go stale and re-plan an append from a position the store has
+  passed. Removing the read needs the watermark read inside the write's own
+  transaction (the single-transaction append below), or the store ceasing to
+  accept direct writes. Tracked by #1069.
+- The client still writes the row store outside the queue in one place:
+  `mirrorReplicaRows` calls `entities.set`. A queued append can still interleave
+  with it; this ADR does not close that path, and the queue is not the seam that
+  should swallow the whole `EntityStore`. Tracked by #981.
 - Two tests force the interleaving and one covers rejection isolation, all in
   the shared adapter suite, so memory and IndexedDB cannot drift apart again.
   The ordering test asserts that no later append has written rows while one
-  append holds the store — an assertion, not a race margin.
+  append holds the store — an assertion, not a race margin. `readBase` has its
+  own member tests: a rebuild held in flight leaves the append queued behind it
+  unincluded in the base it returns, and an append cannot land while a non-empty
+  tail repair is writing it.
 
 ## Alternatives
 
@@ -98,13 +115,16 @@ writers whose component writes race.
   `ActionLog.append` and `EntityStore.writeComponents` with the watermark and
   tail read inside one IndexedDB readwrite transaction. The memory adapter needs
   none of it, and the invariant must not come to depend on IndexedDB's
-  transaction scheduling.
+  transaction scheduling. Tracked by #1069.
 - _Serializing in the client instead of the adapter_: rejected. The invariant
   belongs to the store the two writers share, and the next caller — a second
   backfill, a seed, a repair — would reopen it.
 - _Wrapping `EntityStore` in the queue_: rejected. A queued append calls
   `writeComponents`, so a queued store would wait on itself. The store needs a
-  non-queued entry, and that is exactly the entry the client's repair path
-  uses — the gap above, kept on purpose.
+  non-queued entry, and that is what the client's mirror path still uses — the
+  gap above, kept on purpose.
+- _Leaving the tail repair in the client as separate reads_: rejected with the
+  move to `readBase`. Composed by the client, the rebuild and the tail it
+  ingests are two observations of a store another append can move between.
 
-References: #1063, #473, #1060; ADR 0003, ADR 0009.
+References: #1063, #1069, #981, #473, #1060; ADR 0003, ADR 0009.
