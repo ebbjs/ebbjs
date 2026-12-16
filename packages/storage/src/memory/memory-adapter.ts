@@ -1,5 +1,5 @@
 import type { StorageAdapter } from "../types/storage-adapter";
-import { createActions } from "../internal/append-actions";
+import { clearStores, createActions } from "../internal/append-actions";
 import { createWriteQueue } from "../internal/write-queue";
 
 import { createMemoryActionLog } from "./action-log.memory";
@@ -61,8 +61,7 @@ export const createMemoryAdapter = (): StorageAdapter => {
 
     async reset(): Promise<void> {
       await queue(async () => {
-        await actionLog.clear();
-        await entityStore.reset();
+        await clearStores({ actionLog, entityStore });
         // A wiped log invalidates every group's cursor: resuming from one would
         // claim a view complete that is no longer held.
         await cursorStore.clear();

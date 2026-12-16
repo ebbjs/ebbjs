@@ -1,6 +1,6 @@
 import { openDB, type IDBPDatabase } from "idb";
 import type { StorageAdapter } from "../types/storage-adapter";
-import { createActions } from "../internal/append-actions";
+import { clearStores, createActions } from "../internal/append-actions";
 import { createWriteQueue } from "../internal/write-queue";
 import { createEbbStores, DEFAULT_DB_NAME, EBB_SCHEMA_VERSION, type EbbDBSchema } from "./schema";
 
@@ -69,8 +69,7 @@ export const createIndexedDBAdapter = async (
 
     async reset(): Promise<void> {
       await queue(async () => {
-        await actionLog.clear();
-        await entityStore.reset();
+        await clearStores({ actionLog, entityStore });
         // A wiped log invalidates every group's cursor: resuming from one would
         // claim a view complete that is no longer held.
         await cursorStore.clear();
