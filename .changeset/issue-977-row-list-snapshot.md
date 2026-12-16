@@ -1,5 +1,5 @@
 ---
-"@ebbjs/storage": major
+"@ebbjs/storage": minor
 ---
 
 Save the replica as a row list rather than a set of full row bodies (#977).
