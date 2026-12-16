@@ -19,8 +19,8 @@ describe("createStorageAdapter", () => {
     const adapter = await createStorageAdapter({ prefer: "indexeddb" });
     expect(typeof adapter.actions.append).toBe("function");
     expect(typeof adapter.entities.get).toBe("function");
+    expect(typeof adapter.entities.appliedPosition).toBe("function");
     expect(typeof adapter.cursors.set).toBe("function");
-    expect(typeof adapter.dirtyTracker.mark).toBe("function");
     expect(typeof adapter.outbox.put).toBe("function");
   });
 

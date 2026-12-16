@@ -1,6 +1,6 @@
 /**
- * Adapter benchmark — materializes the cost of dirty-tracking and
- * materialization across the in-memory and IndexedDB adapters.
+ * Adapter benchmark — measures the cost of appends and row reads across the
+ * in-memory and IndexedDB adapters.
  *
  * Run with: `pnpm --filter @ebbjs/storage benchmark`
  *
@@ -9,10 +9,10 @@
  * a developer machine; the goal is *relative* comparison, not absolute.
  *
  * Operations benchmarked:
- *   1. `append` — write an action, mark dirty
+ *   1. `append` — write an action and its components
  *   2. `appendMany` — write the same actions as pages in one call each
- *   3. `get` — materialize a dirty entity
- *   4. `query` — materialize all dirty entities for a type
+ *   3. `get` — read one row
+ *   4. `query` — read all rows of a model
  *   5. `reset` — clear all state
  */
 import "fake-indexeddb/auto";
@@ -123,12 +123,8 @@ const benchAdapter = async (factory: AdapterFactory): Promise<BenchResult> => {
     }
   });
 
-  // query: materialize all of one type
+  // query: read all of one type
   const queryResult = await time("query", async () => {
-    // re-mark all dirty so query has work to do
-    for (let i = 0; i < ENTITIES_PER_MODEL; i++) {
-      await adapter.dirtyTracker.mark(`todo_${i}`, "todo");
-    }
     await adapter.entities.query("todo");
   });
 
@@ -171,7 +167,7 @@ export const runBenchmarks = async (): Promise<string> => {
     "# Storage adapter benchmark",
     "",
     `Workload: ${ACTIONS} actions × ${ENTITIES_PER_MODEL} entities of model "todo", each row opened by its create.`,
-    "Each `get` materializes one entity; each `query` materializes the full type. `appendMany` writes the same workload as pages of 100.",
+    "Each `get` reads one row; each `query` reads the full type. `appendMany` writes the same workload as pages of 100.",
     "",
     formatHeader(),
     ...results.map(formatRow),

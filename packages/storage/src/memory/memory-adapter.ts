@@ -1,10 +1,9 @@
 import type { Action } from "@ebbjs/core";
 import type { LoggedAction } from "../types/action-log";
 import type { StorageAdapter } from "../types/storage-adapter";
-import { componentWritesOf, dirtyMarksOf } from "../internal/append-writes";
+import { appendWritePlanFor } from "../internal/append-writes";
 
 import { createMemoryActionLog } from "./action-log.memory";
-import { createMemoryDirtyTracker } from "./dirty-tracker.memory";
 import { createMemoryEntityStore } from "./entity-store.memory";
 import { createMemoryCursorStore } from "./cursor-store.memory";
 import { createMemoryOutboxStore } from "./outbox-store.memory";
@@ -15,8 +14,7 @@ import { createMemoryReplicaStore } from "./replica-store.memory";
  *
  * ## Composition
  * - ActionLog — stores actions, provides entity-level queries
- * - DirtyTracker — tracks dirty entities, queryable by model
- * - EntityStore — materialized entity cache
+ * - EntityStore — durable per-component row store
  * - CursorStore — per-group GSN cursors
  * - OutboxStore — durable pending local Actions; a detected conflict is
  *   a status + payload on its outbox row
@@ -29,9 +27,6 @@ import { createMemoryReplicaStore } from "./replica-store.memory";
  *
  * // On action receipt:
  * await storage.actions.append(action);
- * for (const update of action.updates) {
- *   await storage.dirtyTracker.mark(update.subject_id, updateModel(update, row));
- * }
  *
  * // On entity read:
  * const entity = await storage.entities.get(entityId);
@@ -42,13 +37,12 @@ import { createMemoryReplicaStore } from "./replica-store.memory";
  *
  * ## Sync with Server
  * The adapter maintains local state only. Sync with the server requires:
- * 1. Receiving actions from server (append to ActionLog, mark dirty)
+ * 1. Receiving actions from server (append to ActionLog)
  * 2. Sending local changes to server (future: outbox/writes)
  */
 export const createMemoryAdapter = (): StorageAdapter => {
   const actionLog = createMemoryActionLog();
-  const dirtyTracker = createMemoryDirtyTracker();
-  const entityStore = createMemoryEntityStore(actionLog, dirtyTracker);
+  const entityStore = createMemoryEntityStore();
   const cursorStore = createMemoryCursorStore();
   const outboxStore = createMemoryOutboxStore();
   const replicaStore = createMemoryReplicaStore();
@@ -57,17 +51,29 @@ export const createMemoryAdapter = (): StorageAdapter => {
     actions: {
       async append(action: Action): Promise<LoggedAction> {
         const entry = await actionLog.append(action);
-        await entityStore.writeComponents(componentWritesOf([entry]));
-        await dirtyTracker.markMany(await dirtyMarksOf([action], entityStore));
+        const plan = await appendWritePlanFor(
+          [entry],
+          await entityStore.appliedPosition(),
+          (afterPosition) => actionLog.readTail(afterPosition),
+        );
+        await entityStore.writeComponents(plan.writes, {
+          appliedPosition: plan.appliedPosition,
+        });
         return entry;
       },
 
       async appendMany(actions: readonly Action[]): Promise<readonly LoggedAction[]> {
         const entries = await actionLog.appendMany(actions);
-        // The page's component writes and dirty marks each land in one pass:
-        // batched append must not fall back to a write per Update.
-        await entityStore.writeComponents(componentWritesOf(entries));
-        await dirtyTracker.markMany(await dirtyMarksOf(actions, entityStore));
+        // The page's component writes land in one pass: batched append must not
+        // fall back to a write per Update.
+        const plan = await appendWritePlanFor(
+          entries,
+          await entityStore.appliedPosition(),
+          (afterPosition) => actionLog.readTail(afterPosition),
+        );
+        await entityStore.writeComponents(plan.writes, {
+          appliedPosition: plan.appliedPosition,
+        });
         return entries;
       },
 
@@ -89,7 +95,6 @@ export const createMemoryAdapter = (): StorageAdapter => {
 
       async clear(): Promise<void> {
         await actionLog.clear();
-        await dirtyTracker.clearAll();
         await entityStore.reset();
         await replicaStore.clear();
       },
@@ -97,49 +102,14 @@ export const createMemoryAdapter = (): StorageAdapter => {
 
     entities: entityStore,
 
-    dirtyTracker: {
-      async mark(entityId: string, model: string): Promise<void> {
-        await dirtyTracker.mark(entityId, model);
-      },
-
-      async markMany(marks): Promise<void> {
-        await dirtyTracker.markMany(marks);
-      },
-
-      async isDirty(entityId: string): Promise<boolean> {
-        return dirtyTracker.isDirty(entityId);
-      },
-
-      async getDirtyForModel(model: string): Promise<readonly string[]> {
-        return dirtyTracker.getDirtyForModel(model);
-      },
-
-      async getDirty(): Promise<readonly string[]> {
-        return dirtyTracker.getDirty();
-      },
-
-      async clear(entityId: string): Promise<void> {
-        await dirtyTracker.clear(entityId);
-      },
-
-      async clearAll(): Promise<void> {
-        await dirtyTracker.clearAll();
-      },
-    },
-
     cursors: cursorStore,
 
     outbox: outboxStore,
 
     replica: replicaStore,
 
-    async isDirty(entityId: string): Promise<boolean> {
-      return dirtyTracker.isDirty(entityId);
-    },
-
     async reset(): Promise<void> {
       await actionLog.clear();
-      await dirtyTracker.clearAll();
       await entityStore.reset();
       await replicaStore.clear();
       // A wiped log invalidates every group's cursor: resuming from one would

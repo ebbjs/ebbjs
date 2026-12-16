@@ -611,12 +611,12 @@ describe("client.<entity>.query().where() — registry-aware predicate", () => {
     expect(out.map((r) => r.title)).toEqual(["one"]);
   });
 
-  it("picks up a membership row that is only in the action log (dirty replay)", async () => {
+  it("picks up a membership row appended through the action log", async () => {
     const { storage, client, seed } = await buildClient();
     await seed(entityRow("d1", "document", { title: "one" }));
     // The membership exists only as an Action: `entities.set` was never
-    // called, so the shim row is dirty and unmaterialized. Hydrating the
-    // replica replays the log, so the predicate's membership index sees it.
+    // called, and the eager append writes the membership component and its
+    // index entry so the predicate sees it without a log replay.
     const hlc = makeHlc(1711036800000);
     const action: Action = {
       id: "a_1",
@@ -634,7 +634,7 @@ describe("client.<entity>.query().where() — registry-aware predicate", () => {
       ],
     };
     await storage.actions.append(action);
-    expect(await storage.dirtyTracker.isDirty("eg1")).toBe(true);
+    expect(await storage.entities.readComponent("eg1", "ebb/membership")).toBeDefined();
     const out = await client.document.query().where("groups", "g1");
     expect(out.map((r) => r.title)).toEqual(["one"]);
   });

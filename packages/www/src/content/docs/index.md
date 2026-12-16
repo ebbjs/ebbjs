@@ -85,16 +85,15 @@ import { createMemoryAdapter } from "@ebbjs/storage/memory";
 
 const storage = createMemoryAdapter();
 
-await storage.actions.append(action); // append + mark dirty
-const entity = await storage.entities.get(id); // materialize on read
+await storage.actions.append(action); // append + write components
+const entity = await storage.entities.get(id); // read the durable row store
 const todos = await storage.entities.query("todo");
 ```
 
 Composed of:
 
-- `ActionLog` — append + query actions by entity
-- `DirtyTracker` — track entities needing rematerialization, indexed by type
-- `EntityStore` — materialize entities on `get`/`query` (HLC + lexicographic `update_id` tiebreak)
+- `ActionLog` — append + history queries by entity
+- `EntityStore` — durable per-component row store read by `get`/`query` and rebuilt on cold start (HLC + lexicographic `update_id` tiebreak)
 - `CursorStore` — per-group GSN cursors
 - `OutboxStore` — durable buffer of locally-authored Actions awaiting acknowledgement
 

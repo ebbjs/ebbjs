@@ -10,7 +10,6 @@ import {
 } from "@ebbjs/core";
 import { isShardedMapField } from "../internal/map-field";
 import type { ActionLog } from "../types/action-log";
-import type { DirtyTracker } from "../types/dirty-tracker";
 import type { ComponentWrite, EntityStore } from "../types/entity-store";
 import {
   HLC_BASE,
@@ -24,7 +23,6 @@ import {
 
 export interface EntityStoreTestSuiteHarness {
   actionLog: ActionLog;
-  dirtyTracker: DirtyTracker;
   entityStore: EntityStore;
 }
 
@@ -86,6 +84,24 @@ const leaf = (value: unknown, updateId: string, hlc: string): FieldValue => ({
 
 /** A map field value wrapping the given entries. */
 const map = (entries: Record<string, FieldValue>): FieldValue => ({ map: entries });
+
+/** The durable writes an Action carries. */
+const writesOf = (action: Action): ComponentWrite[] =>
+  action.updates.map((update) => ({
+    update,
+    gsn: action.gsn,
+    hlc: action.hlc ?? makeHlc(HLC_BASE),
+  }));
+
+/** Append an Action to the log and apply its component writes eagerly. */
+const appendAction = async (
+  actionLog: ActionLog,
+  entityStore: EntityStore,
+  action: Action,
+): Promise<void> => {
+  await actionLog.append(action);
+  await entityStore.writeComponents(writesOf(action));
+};
 
 /**
  * A whole-row write for `todo_1`: its create, then `replace` per leaf
@@ -208,10 +224,10 @@ const makeMembershipEntity = (
   };
 };
 
-/** Append a link write for one source row and mark that row dirty. */
+/** Append a link write for one source row and apply its components eagerly. */
 const seedLink = async (
   actionLog: ActionLog,
-  dirtyTracker: DirtyTracker,
+  entityStore: EntityStore,
   row: {
     sourceId: string;
     model?: string;
@@ -229,7 +245,9 @@ const seedLink = async (
     type: row.type ?? "todo_list",
     targetId: row.targetId ?? "list_1",
   };
-  await actionLog.append(
+  await appendAction(
+    actionLog,
+    entityStore,
     buildLinkAction(
       {
         sourceId: row.sourceId,
@@ -240,19 +258,19 @@ const seedLink = async (
       row.gsn ?? 1,
     ),
   );
-  await dirtyTracker.mark(row.sourceId, model);
 };
 
-/** Append an `ebb/membership` put and mark its row dirty. */
+/** Append an `ebb/membership` put and apply its component eagerly. */
 const seedMembership = async (
   actionLog: ActionLog,
-  dirtyTracker: DirtyTracker,
+  entityStore: EntityStore,
   row: { id: string; entityId: string; groupId: string },
 ): Promise<void> => {
-  await actionLog.append(
+  await appendAction(
+    actionLog,
+    entityStore,
     buildMembershipPutAction({ id: row.id, entityId: row.entityId, groupId: row.groupId }),
   );
-  await dirtyTracker.mark(row.id, "ebb");
 };
 
 /** A whole-row write for an arbitrary row: its create, then one component Update per field. */
@@ -326,10 +344,9 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
         expect(entity).toBe(null);
       });
 
-      it("materializes dirty entity on get", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await dirtyTracker.mark("todo_1", "todo");
+      it("returns the eagerly written row on get", async () => {
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
 
         const entity = await entityStore.get("todo_1");
         expect(entity).not.toBe(null);
@@ -339,9 +356,8 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("returns copy to prevent mutation", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await dirtyTracker.mark("todo_1", "todo");
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
 
         const entity1 = await entityStore.get("todo_1");
         const entity2 = await entityStore.get("todo_1");
@@ -350,25 +366,13 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
         expect(entity2!.data.fields.title).not.toBe("Modified");
       });
 
-      it("clears dirty flag after materialization", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await dirtyTracker.mark("todo_1", "todo");
-
-        expect(await dirtyTracker.isDirty("todo_1")).toBe(true);
-        await entityStore.get("todo_1");
-        expect(await dirtyTracker.isDirty("todo_1")).toBe(false);
-      });
-
       it("applies a patch update to an existing entity (LWW merge)", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await dirtyTracker.mark("todo_1", "todo");
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
         const before = await entityStore.get("todo_1");
         expect((before!.data.fields.title as { value: unknown }).value).toBe("Hello");
 
-        await actionLog.append(buildPatchAction());
-        await dirtyTracker.mark("todo_1", "todo");
+        await appendAction(actionLog, entityStore, buildPatchAction());
 
         const after = await entityStore.get("todo_1");
 
@@ -378,12 +382,11 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("creates a placeholder from a merge with no base row", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
+        const { actionLog, entityStore } = await factory();
         // Per-Update delivery (#473) can hand a group a component write whose
         // row's create stayed in another group. The write lands in a
         // placeholder that waits for the base and is a backfill candidate.
-        await actionLog.append(buildPatchAction());
-        await dirtyTracker.mark("todo_1", "todo");
+        await appendAction(actionLog, entityStore, buildPatchAction());
 
         const created = await entityStore.get("todo_1");
         expect(created!.model).toBe("todo");
@@ -391,8 +394,7 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
         expect(created!.exists).toBe(false);
         expect(created!.created_hlc).toBe(null);
 
-        await actionLog.append(buildCreateAction());
-        await dirtyTracker.mark("todo_1", "todo");
+        await appendAction(actionLog, entityStore, buildCreateAction());
         const entity = await entityStore.get("todo_1");
         expect((entity!.data.fields.title as { value: unknown }).value).toBe("Updated");
         expect(entity!.exists).toBe(true);
@@ -400,15 +402,19 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("keeps a placeholder's model when an ebb/* overlay lands on it", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
+        const { actionLog, entityStore } = await factory();
         // A link write can arrive before the row's create (#789). It adds a
         // component and never names a model: a placeholder that a user write
         // already typed stays that model, and one carrying only the overlay is
         // committed under `ebb`.
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildFieldsPatch("u_1", { title: leaf("Ship", "u_1_title", makeHlc(1)) }, makeHlc(1), 1),
         );
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildLinkAction(
             {
               sourceId: "todo_1",
@@ -419,7 +425,6 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
             2,
           ),
         );
-        await dirtyTracker.mark("todo_1", "todo");
 
         const row = await entityStore.get("todo_1");
         expect(row!.model).toBe("todo");
@@ -434,11 +439,13 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("leaves a placeholder's model unknown when only an overlay lands on it", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
+        const { actionLog, entityStore } = await factory();
         // An `ebb/*` overlay never supplies a model: the
         // row keeps it unknown until the create arrives rather than claiming
         // `ebb` and showing up in that model's reads.
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildLinkAction(
             {
               sourceId: "todo_1",
@@ -449,7 +456,6 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
             1,
           ),
         );
-        await dirtyTracker.mark("todo_1", "todo");
 
         const row = await entityStore.get("todo_1");
         expect(row!.exists).toBe(false);
@@ -465,9 +471,8 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("materializes a create's row with no components", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildCreateAction());
-        await dirtyTracker.mark("todo_1", "todo");
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildCreateAction());
 
         const created = await entityStore.get("todo_1");
 
@@ -480,10 +485,13 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("keeps a live row after its last component is dropped", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await actionLog.append(buildRowDropAction("todo_1", "todo", "title", makeHlc(2), 2));
-        await dirtyTracker.mark("todo_1", "todo");
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
+        await appendAction(
+          actionLog,
+          entityStore,
+          buildRowDropAction("todo_1", "todo", "title", makeHlc(2), 2),
+        );
 
         const row = await entityStore.get("todo_1");
 
@@ -492,30 +500,27 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
         expect(row!.data.fields).toEqual({});
       });
 
-      it("returns a live zero-component row from a fresh replay", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await actionLog.append(buildRowDropAction("todo_1", "todo", "title", makeHlc(2), 2));
+      it("clears rows on reset and never replays the log", async () => {
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
+        await appendAction(
+          actionLog,
+          entityStore,
+          buildRowDropAction("todo_1", "todo", "title", makeHlc(2), 2),
+        );
         await entityStore.reset();
-        await dirtyTracker.mark("todo_1", "todo");
 
-        const row = await entityStore.get("todo_1");
-
-        expect(row).not.toBe(null);
-        expect(row!.exists).toBe(true);
-        expect(row!.created_hlc).not.toBe(null);
-        expect(row!.data.fields).toEqual({});
+        expect(await entityStore.get("todo_1")).toBeNull();
       });
     });
 
     describe("updated_hlc", () => {
       it("advances to the patch HLC when the patch is later", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
+        const { actionLog, entityStore } = await factory();
         const put = buildPutAction();
         const patch = buildPatchAction();
-        await actionLog.append(put);
-        await actionLog.append(patch);
-        await dirtyTracker.mark("todo_1", "todo");
+        await appendAction(actionLog, entityStore, put);
+        await appendAction(actionLog, entityStore, patch);
 
         const entity = await entityStore.get("todo_1");
 
@@ -523,12 +528,11 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("keeps the later HLC when a patch arrives out of order", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
+        const { actionLog, entityStore } = await factory();
         const put = buildPutAction(5);
         const olderPatch = buildPatchAction(2);
-        await actionLog.append(put);
-        await actionLog.append(olderPatch);
-        await dirtyTracker.mark("todo_1", "todo");
+        await appendAction(actionLog, entityStore, put);
+        await appendAction(actionLog, entityStore, olderPatch);
 
         const entity = await entityStore.get("todo_1");
 
@@ -549,17 +553,20 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
 
     describe("map fields", () => {
       it("keeps writes to different keys from concurrent patches", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
+        const { actionLog, entityStore } = await factory();
         const hlcA = makeHlc(100);
         const hlcB = makeHlc(200);
-        await actionLog.append(buildPutAction());
-        await actionLog.append(
+        await appendAction(actionLog, entityStore, buildPutAction());
+        await appendAction(
+          actionLog,
+          entityStore,
           buildFieldsPatch("u_a", { content: map({ a: leaf(1, "u_a", hlcA) }) }, hlcA, 2),
         );
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildFieldsPatch("u_b", { content: map({ b: leaf(2, "u_b", hlcB) }) }, hlcB, 3),
         );
-        await dirtyTracker.mark("todo_1", "todo");
 
         const entity = await entityStore.get("todo_1");
 
@@ -588,10 +595,9 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
           [first, second],
           [second, first],
         ]) {
-          const { actionLog, dirtyTracker, entityStore } = await factory();
-          await actionLog.append(buildPutAction());
-          for (const action of order) await actionLog.append(action);
-          await dirtyTracker.mark("todo_1", "todo");
+          const { actionLog, entityStore } = await factory();
+          await appendAction(actionLog, entityStore, buildPutAction());
+          for (const action of order) await appendAction(actionLog, entityStore, action);
 
           const entity = await entityStore.get("todo_1");
 
@@ -603,15 +609,18 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
 
       it("breaks equal-HLC keys toward the higher update_id", async () => {
         const hlc = makeHlc(100);
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await actionLog.append(
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
+        await appendAction(
+          actionLog,
+          entityStore,
           buildFieldsPatch("u_aaa", { content: map({ a: leaf("a", "u_aaa", hlc) }) }, hlc, 2),
         );
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildFieldsPatch("u_zzz", { content: map({ a: leaf("z", "u_zzz", hlc) }) }, hlc, 3),
         );
-        await dirtyTracker.mark("todo_1", "todo");
 
         const entity = await entityStore.get("todo_1");
 
@@ -621,15 +630,18 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       it("retains a tombstoned key in storage", async () => {
         const hlcA = makeHlc(100);
         const hlcB = makeHlc(200);
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await actionLog.append(
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
+        await appendAction(
+          actionLog,
+          entityStore,
           buildFieldsPatch("u_a", { content: map({ a: leaf(1, "u_a", hlcA) }) }, hlcA, 2),
         );
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildFieldsPatch("u_del", { content: map({ a: leaf(null, "u_del", hlcB) }) }, hlcB, 3),
         );
-        await dirtyTracker.mark("todo_1", "todo");
 
         const entity = await entityStore.get("todo_1");
         const content = entity!.data.fields.content;
@@ -641,9 +653,11 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       it("merges nested maps key by key", async () => {
         const hlcA = makeHlc(100);
         const hlcB = makeHlc(200);
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await actionLog.append(
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
+        await appendAction(
+          actionLog,
+          entityStore,
           buildFieldsPatch(
             "u_a",
             { content: map({ outer: map({ inner: leaf(1, "u_a", hlcA) }) }) },
@@ -651,7 +665,9 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
             2,
           ),
         );
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildFieldsPatch(
             "u_b",
             { content: map({ outer: map({ other: leaf(2, "u_b", hlcB) }) }) },
@@ -659,7 +675,6 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
             3,
           ),
         );
-        await dirtyTracker.mark("todo_1", "todo");
 
         const entity = await entityStore.get("todo_1");
 
@@ -672,15 +687,18 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
 
       it("keeps a map above the shard flip point flat across a store round-trip", async () => {
         const hlc = makeHlc(100);
-        const { actionLog, dirtyTracker, entityStore } = await factory();
+        const { actionLog, entityStore } = await factory();
         const entries = Object.fromEntries(
           Array.from({ length: 600 }, (_, index) => [
             `run_${index}`,
             leaf(index, `u_${index}`, hlc),
           ]),
         );
-        await actionLog.append(buildRowPutAction("u_big", { content: map(entries) }, hlc, 1));
-        await dirtyTracker.mark("todo_1", "todo");
+        await appendAction(
+          actionLog,
+          entityStore,
+          buildRowPutAction("u_big", { content: map(entries) }, hlc, 1),
+        );
 
         const entity = await entityStore.get("todo_1");
         const content = entity!.data.fields.content;
@@ -697,18 +715,23 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
         const hlcA = makeHlc(100);
         const hlcB = makeHlc(200);
         const hlcC = makeHlc(300);
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await actionLog.append(
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
+        await appendAction(
+          actionLog,
+          entityStore,
           buildFieldsPatch("u_a", { content: map({ a: leaf(1, "u_a", hlcA) }) }, hlcA, 2),
         );
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildFieldsPatch("u_b", { content: map({ b: leaf(2, "u_b", hlcB) }) }, hlcB, 3),
         );
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildRowPutAction("u_c", { content: map({ c: leaf(3, "u_c", hlcC) }) }, hlcC, 4),
         );
-        await dirtyTracker.mark("todo_1", "todo");
 
         const entity = await entityStore.get("todo_1");
 
@@ -720,24 +743,12 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
 
     describe("query", () => {
       it("returns all entities of model", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await dirtyTracker.mark("todo_1", "todo");
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
 
         const entities = await entityStore.query("todo");
         expect(entities).toHaveLength(1);
         expect(entities[0].id).toBe("todo_1");
-      });
-
-      it("materializes dirty entities on query", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await dirtyTracker.mark("todo_1", "todo");
-
-        expect(await dirtyTracker.isDirty("todo_1")).toBe(true);
-        const entities = await entityStore.query("todo");
-        expect(await dirtyTracker.isDirty("todo_1")).toBe(false);
-        expect(entities).toHaveLength(1);
       });
 
       it("returns empty array for unknown type", async () => {
@@ -761,23 +772,28 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
 
     describe("queryByComponent", () => {
       it("returns the live ids carrying a component, ascending", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
+        const { actionLog, entityStore } = await factory();
         const hlc = makeHlc(100);
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildRowAction("todo_b", "todo", "u_b", { title: leaf("b", "u_b", hlc) }, hlc, 1),
         );
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildRowAction("todo_a", "todo", "u_a", { title: leaf("a", "u_a", hlc) }, hlc, 2),
         );
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildRowAction("todo_c", "todo", "u_c", { title: leaf("c", "u_c", hlc) }, hlc, 3),
         );
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildRowAction("todo_c", "todo", "u_c2", { status: leaf("open", "u_c2", hlc) }, hlc, 4),
         );
-        await dirtyTracker.mark("todo_a", "todo");
-        await dirtyTracker.mark("todo_b", "todo");
-        await dirtyTracker.mark("todo_c", "todo");
 
         expect(await entityStore.queryByComponent("todo/title")).toEqual([
           "todo_a",
@@ -787,44 +803,41 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
         expect(await entityStore.queryByComponent("todo/status")).toEqual(["todo_c"]);
       });
 
-      it("materializes the component's model before reading the index", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await dirtyTracker.mark("todo_1", "todo");
-        expect(await dirtyTracker.isDirty("todo_1")).toBe(true);
+      it("answers from the component index once the write is applied", async () => {
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
 
         expect(await entityStore.queryByComponent("todo/title")).toEqual(["todo_1"]);
-        expect(await dirtyTracker.isDirty("todo_1")).toBe(false);
       });
 
-      it("materializes a user row carrying a platform component", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        // An `ebb/*` overlay leaves the row's committed model alone, so a
-        // component read cannot materialize one model's dirty rows and find it.
-        await actionLog.append(
+      it("indexes a user row carrying a platform component", async () => {
+        const { actionLog, entityStore } = await factory();
+        // An `ebb/*` overlay leaves the row's committed model alone, so the
+        // component index must answer it under the overlay's own name.
+        await appendAction(
+          actionLog,
+          entityStore,
           buildLinkAction({
             sourceId: "note_1",
             model: "note",
             present: [{ as: "list", type: "note_list", targetId: "list_1" }],
           }),
         );
-        await dirtyTracker.mark("note_1", "note");
-        expect(await dirtyTracker.isDirty("note_1")).toBe(true);
 
         expect(await entityStore.queryByComponent("ebb/link")).toEqual(["note_1"]);
-        expect(await dirtyTracker.isDirty("note_1")).toBe(false);
       });
 
       it("does not index a platform component under the row's model", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(
+        const { actionLog, entityStore } = await factory();
+        await appendAction(
+          actionLog,
+          entityStore,
           buildLinkAction({
             sourceId: "note_1",
             model: "note",
             present: [{ as: "list", type: "note_list", targetId: "list_1" }],
           }),
         );
-        await dirtyTracker.mark("note_1", "note");
 
         expect(await entityStore.queryByComponent("ebb/link")).toEqual(["note_1"]);
         expect(await entityStore.queryByComponent("note/link")).toEqual([]);
@@ -836,30 +849,29 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("returns empty for a model it has no rows of", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await dirtyTracker.mark("todo_1", "todo");
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
         await entityStore.queryByComponent("todo/title");
 
         expect(await entityStore.queryByComponent("note/title")).toEqual([]);
       });
 
       it("omits a tombstoned row's components", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await dirtyTracker.mark("todo_1", "todo");
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
         expect(await entityStore.queryByComponent("todo/title")).toEqual(["todo_1"]);
 
-        await actionLog.append(buildRowDeleteAction("todo_1", makeHlc(200), 2));
-        await dirtyTracker.mark("todo_1", "todo");
+        await appendAction(actionLog, entityStore, buildRowDeleteAction("todo_1", makeHlc(200), 2));
 
         expect(await entityStore.queryByComponent("todo/title")).toEqual([]);
       });
 
       it("omits a component a drop detached and keeps its siblings", async () => {
         const hlc = makeHlc(100);
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(
+        const { actionLog, entityStore } = await factory();
+        await appendAction(
+          actionLog,
+          entityStore,
           buildRowAction(
             "todo_1",
             "todo",
@@ -869,11 +881,13 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
             1,
           ),
         );
-        await dirtyTracker.mark("todo_1", "todo");
         expect(await entityStore.queryByComponent("todo/draft")).toEqual(["todo_1"]);
 
-        await actionLog.append(buildRowDropAction("todo_1", "todo", "draft", makeHlc(200), 2));
-        await dirtyTracker.mark("todo_1", "todo");
+        await appendAction(
+          actionLog,
+          entityStore,
+          buildRowDropAction("todo_1", "todo", "draft", makeHlc(200), 2),
+        );
 
         expect(await entityStore.queryByComponent("todo/draft")).toEqual([]);
         expect(await entityStore.queryByComponent("todo/title")).toEqual(["todo_1"]);
@@ -897,9 +911,8 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("clears the index on reset", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await dirtyTracker.mark("todo_1", "todo");
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
         expect(await entityStore.queryByComponent("todo/title")).toEqual(["todo_1"]);
 
         await entityStore.reset();
@@ -913,29 +926,27 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
         entityStore.queryByRelationship({ as: "list", type: "todo_list", targetId: "list_1" });
 
       it("returns source ids for a (field, type, target_id) triple", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedLink(actionLog, dirtyTracker, { sourceId: "todo_1" });
+        const { actionLog, entityStore } = await factory();
+        await seedLink(actionLog, entityStore, { sourceId: "todo_1" });
 
         expect(await listQuery(entityStore)).toEqual(["todo_1"]);
       });
 
-      it("materializes dirty source rows of any model on query", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
+      it("indexes source rows of any model under the edge", async () => {
+        const { actionLog, entityStore } = await factory();
         // A link is a key of its source row's component, so the row carrying
         // it is a `note`, not an `ebb` row: the reverse read cannot narrow to
         // one model without missing it.
-        await seedLink(actionLog, dirtyTracker, { sourceId: "note_1", model: "note" });
-        expect(await dirtyTracker.isDirty("note_1")).toBe(true);
+        await seedLink(actionLog, entityStore, { sourceId: "note_1", model: "note" });
 
         expect(await listQuery(entityStore)).toEqual(["note_1"]);
-        expect(await dirtyTracker.isDirty("note_1")).toBe(false);
       });
 
       it("returns every distinct source targeting the same id in ascending order", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedLink(actionLog, dirtyTracker, { sourceId: "todo_b" });
-        await seedLink(actionLog, dirtyTracker, { sourceId: "todo_a" });
-        await seedLink(actionLog, dirtyTracker, { sourceId: "note_c", model: "note" });
+        const { actionLog, entityStore } = await factory();
+        await seedLink(actionLog, entityStore, { sourceId: "todo_b" });
+        await seedLink(actionLog, entityStore, { sourceId: "todo_a" });
+        await seedLink(actionLog, entityStore, { sourceId: "note_c", model: "note" });
 
         expect(await listQuery(entityStore)).toEqual(["note_c", "todo_a", "todo_b"]);
       });
@@ -946,8 +957,8 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("does not match a different accessor, type, or target", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedLink(actionLog, dirtyTracker, { sourceId: "todo_1" });
+        const { actionLog, entityStore } = await factory();
+        await seedLink(actionLog, entityStore, { sourceId: "todo_1" });
 
         expect(
           await entityStore.queryByRelationship({
@@ -973,21 +984,21 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("drops the source when the edge's key is tombstoned", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedLink(actionLog, dirtyTracker, { sourceId: "todo_1" });
+        const { actionLog, entityStore } = await factory();
+        await seedLink(actionLog, entityStore, { sourceId: "todo_1" });
         expect(await listQuery(entityStore)).toEqual(["todo_1"]);
 
-        await seedLink(actionLog, dirtyTracker, { sourceId: "todo_1", present: false, gsn: 2 });
+        await seedLink(actionLog, entityStore, { sourceId: "todo_1", present: false, gsn: 2 });
 
         expect(await listQuery(entityStore)).toEqual([]);
       });
 
       it("drops one edge's key and keeps its siblings", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedLink(actionLog, dirtyTracker, { sourceId: "todo_1", targetId: "list_1" });
-        await seedLink(actionLog, dirtyTracker, { sourceId: "todo_1", targetId: "list_2" });
+        const { actionLog, entityStore } = await factory();
+        await seedLink(actionLog, entityStore, { sourceId: "todo_1", targetId: "list_1" });
+        await seedLink(actionLog, entityStore, { sourceId: "todo_1", targetId: "list_2" });
 
-        await seedLink(actionLog, dirtyTracker, { sourceId: "todo_1", present: false, gsn: 2 });
+        await seedLink(actionLog, entityStore, { sourceId: "todo_1", present: false, gsn: 2 });
 
         expect(await listQuery(entityStore)).toEqual([]);
         expect(
@@ -1000,12 +1011,11 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("drops the source when the row carrying the edge is tombstoned", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedLink(actionLog, dirtyTracker, { sourceId: "todo_1" });
+        const { actionLog, entityStore } = await factory();
+        await seedLink(actionLog, entityStore, { sourceId: "todo_1" });
         expect(await listQuery(entityStore)).toEqual(["todo_1"]);
 
-        await actionLog.append(buildRowDeleteAction("todo_1", makeHlc(200), 2));
-        await dirtyTracker.mark("todo_1", "todo");
+        await appendAction(actionLog, entityStore, buildRowDeleteAction("todo_1", makeHlc(200), 2));
 
         expect(await listQuery(entityStore)).toEqual([]);
       });
@@ -1013,9 +1023,9 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       it("moves the edge when a re-put moves the source row", async () => {
         // A source row is its own identity, so the same row id cannot move:
         // a second source naming the same target is what a move looks like.
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedLink(actionLog, dirtyTracker, { sourceId: "todo_1" });
-        await seedLink(actionLog, dirtyTracker, { sourceId: "todo_2" });
+        const { actionLog, entityStore } = await factory();
+        await seedLink(actionLog, entityStore, { sourceId: "todo_1" });
+        await seedLink(actionLog, entityStore, { sourceId: "todo_2" });
 
         expect(await listQuery(entityStore)).toEqual(["todo_1", "todo_2"]);
       });
@@ -1062,8 +1072,8 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
 
     describe("queryByMembership", () => {
       it("returns member entity ids for a group id", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedMembership(actionLog, dirtyTracker, {
+        const { actionLog, entityStore } = await factory();
+        await seedMembership(actionLog, entityStore, {
           id: "eg_1",
           entityId: "todo_1",
           groupId: "group_1",
@@ -1072,32 +1082,30 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
         expect(await entityStore.queryByMembership("group_1")).toEqual(["todo_1"]);
       });
 
-      it("materializes dirty ebb/membership rows on query", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedMembership(actionLog, dirtyTracker, {
+      it("indexes ebb/membership rows as soon as they are written", async () => {
+        const { actionLog, entityStore } = await factory();
+        await seedMembership(actionLog, entityStore, {
           id: "eg_1",
           entityId: "todo_1",
           groupId: "group_1",
         });
-        expect(await dirtyTracker.isDirty("eg_1")).toBe(true);
 
-        await entityStore.queryByMembership("group_1");
-        expect(await dirtyTracker.isDirty("eg_1")).toBe(false);
+        expect(await entityStore.queryByMembership("group_1")).toEqual(["todo_1"]);
       });
 
       it("returns every distinct member targeting the group in ascending order", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedMembership(actionLog, dirtyTracker, {
+        const { actionLog, entityStore } = await factory();
+        await seedMembership(actionLog, entityStore, {
           id: "eg_b",
           entityId: "todo_b",
           groupId: "group_1",
         });
-        await seedMembership(actionLog, dirtyTracker, {
+        await seedMembership(actionLog, entityStore, {
           id: "eg_a",
           entityId: "todo_a",
           groupId: "group_1",
         });
-        await seedMembership(actionLog, dirtyTracker, {
+        await seedMembership(actionLog, entityStore, {
           id: "eg_b2",
           entityId: "todo_b",
           groupId: "group_1",
@@ -1112,8 +1120,8 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("does not match a different group", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedMembership(actionLog, dirtyTracker, {
+        const { actionLog, entityStore } = await factory();
+        await seedMembership(actionLog, entityStore, {
           id: "eg_1",
           entityId: "todo_1",
           groupId: "group_1",
@@ -1123,16 +1131,15 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("drops the member when a delete action tombstones the row", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedMembership(actionLog, dirtyTracker, {
+        const { actionLog, entityStore } = await factory();
+        await seedMembership(actionLog, entityStore, {
           id: "eg_1",
           entityId: "todo_1",
           groupId: "group_1",
         });
         expect(await entityStore.queryByMembership("group_1")).toEqual(["todo_1"]);
 
-        await actionLog.append(buildMembershipDeleteAction({ id: "eg_1" }, 2));
-        await dirtyTracker.mark("eg_1", "ebb");
+        await appendAction(actionLog, entityStore, buildMembershipDeleteAction({ id: "eg_1" }, 2));
 
         expect(await entityStore.queryByMembership("group_1")).toEqual([]);
       });
@@ -1150,43 +1157,42 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("re-keys the member when a re-put changes the row's ids", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedMembership(actionLog, dirtyTracker, {
+        const { actionLog, entityStore } = await factory();
+        await seedMembership(actionLog, entityStore, {
           id: "eg_1",
           entityId: "todo_1",
           groupId: "group_1",
         });
         expect(await entityStore.queryByMembership("group_1")).toEqual(["todo_1"]);
 
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildMembershipPutAction({ id: "eg_1", entityId: "todo_2", groupId: "group_2" }, 2),
         );
-        await dirtyTracker.mark("eg_1", "ebb");
 
         expect(await entityStore.queryByMembership("group_1")).toEqual([]);
         expect(await entityStore.queryByMembership("group_2")).toEqual(["todo_2"]);
       });
 
       it("keeps a member while any duplicate row with the same ids is live", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedMembership(actionLog, dirtyTracker, {
+        const { actionLog, entityStore } = await factory();
+        await seedMembership(actionLog, entityStore, {
           id: "eg_b",
           entityId: "todo_b",
           groupId: "group_1",
         });
-        await seedMembership(actionLog, dirtyTracker, {
+        await seedMembership(actionLog, entityStore, {
           id: "eg_b2",
           entityId: "todo_b",
           groupId: "group_1",
         });
         expect(await entityStore.queryByMembership("group_1")).toEqual(["todo_b"]);
 
-        await actionLog.append(buildMembershipDeleteAction({ id: "eg_b" }, 2));
-        await dirtyTracker.mark("eg_b", "ebb");
+        await appendAction(actionLog, entityStore, buildMembershipDeleteAction({ id: "eg_b" }, 2));
         expect(await entityStore.queryByMembership("group_1")).toEqual(["todo_b"]);
 
-        await actionLog.append(buildMembershipDeleteAction({ id: "eg_b2" }, 3));
-        await dirtyTracker.mark("eg_b2", "ebb");
+        await appendAction(actionLog, entityStore, buildMembershipDeleteAction({ id: "eg_b2" }, 3));
         expect(await entityStore.queryByMembership("group_1")).toEqual([]);
       });
 
@@ -1246,8 +1252,8 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
         entityStore.queryByMembershipEntity("todo_1");
 
       it("returns the membership row id and group id for a member entity", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedMembership(actionLog, dirtyTracker, {
+        const { actionLog, entityStore } = await factory();
+        await seedMembership(actionLog, entityStore, {
           id: "eg_1",
           entityId: "todo_1",
           groupId: "group_1",
@@ -1258,27 +1264,27 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
         ]);
       });
 
-      it("materializes dirty ebb/membership rows on query", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedMembership(actionLog, dirtyTracker, {
+      it("indexes ebb/membership rows as soon as they are written", async () => {
+        const { actionLog, entityStore } = await factory();
+        await seedMembership(actionLog, entityStore, {
           id: "eg_1",
           entityId: "todo_1",
           groupId: "group_1",
         });
-        expect(await dirtyTracker.isDirty("eg_1")).toBe(true);
 
-        await entityQuery(entityStore);
-        expect(await dirtyTracker.isDirty("eg_1")).toBe(false);
+        expect(await entityQuery(entityStore)).toEqual([
+          { membershipId: "eg_1", groupId: "group_1" },
+        ]);
       });
 
       it("returns every live membership, ascending by group", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedMembership(actionLog, dirtyTracker, {
+        const { actionLog, entityStore } = await factory();
+        await seedMembership(actionLog, entityStore, {
           id: "eg_b",
           entityId: "todo_1",
           groupId: "group_b",
         });
-        await seedMembership(actionLog, dirtyTracker, {
+        await seedMembership(actionLog, entityStore, {
           id: "eg_a",
           entityId: "todo_1",
           groupId: "group_a",
@@ -1291,13 +1297,13 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
       });
 
       it("keeps a duplicate membership row while any row with the same ids is live", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedMembership(actionLog, dirtyTracker, {
+        const { actionLog, entityStore } = await factory();
+        await seedMembership(actionLog, entityStore, {
           id: "eg_1",
           entityId: "todo_1",
           groupId: "group_1",
         });
-        await seedMembership(actionLog, dirtyTracker, {
+        await seedMembership(actionLog, entityStore, {
           id: "eg_2",
           entityId: "todo_1",
           groupId: "group_1",
@@ -1307,27 +1313,26 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
           "eg_2",
         ]);
 
-        await actionLog.append(buildMembershipDeleteAction({ id: "eg_1" }, 2));
-        await dirtyTracker.mark("eg_1", "ebb");
+        await appendAction(actionLog, entityStore, buildMembershipDeleteAction({ id: "eg_1" }, 2));
         expect((await entityQuery(entityStore)).map((m) => m.membershipId)).toEqual(["eg_2"]);
 
-        await actionLog.append(buildMembershipDeleteAction({ id: "eg_2" }, 3));
-        await dirtyTracker.mark("eg_2", "ebb");
+        await appendAction(actionLog, entityStore, buildMembershipDeleteAction({ id: "eg_2" }, 3));
         expect(await entityQuery(entityStore)).toEqual([]);
       });
 
       it("re-keys the membership when a patch changes entity_id", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await seedMembership(actionLog, dirtyTracker, {
+        const { actionLog, entityStore } = await factory();
+        await seedMembership(actionLog, entityStore, {
           id: "eg_1",
           entityId: "todo_1",
           groupId: "group_1",
         });
 
-        await actionLog.append(
+        await appendAction(
+          actionLog,
+          entityStore,
           buildMembershipPutAction({ id: "eg_1", entityId: "todo_2", groupId: "group_1" }, 2),
         );
-        await dirtyTracker.mark("eg_1", "ebb");
 
         expect(await entityQuery(entityStore)).toEqual([]);
         expect(await entityStore.queryByMembershipEntity("todo_2")).toEqual([
@@ -1394,8 +1399,7 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
 
         // The new group's subscriber receives only the put.
         const newGroup = await factory();
-        await newGroup.actionLog.append(newGroupCopy);
-        await newGroup.dirtyTracker.mark("eg_new", "ebb");
+        await appendAction(newGroup.actionLog, newGroup.entityStore, newGroupCopy);
         const materialized = await newGroup.entityStore.get("eg_new");
         expect(materialized).not.toBeNull();
         // The row the split delivered is the one the new group is scoped to.
@@ -1405,26 +1409,22 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
         // materialized `eg_old`, so the delete must be a no-op rather
         // than a stream-breaking throw.
         const oldGroup = await factory();
-        await oldGroup.actionLog.append(oldGroupCopy);
-        await oldGroup.dirtyTracker.mark("eg_old", "ebb");
+        await appendAction(oldGroup.actionLog, oldGroup.entityStore, oldGroupCopy);
         await expect(oldGroup.entityStore.get("eg_old")).resolves.toBeNull();
 
         // Re-delivery of a copy is idempotent: the same put leaves the
         // row in place and the same delete leaves it absent.
-        await newGroup.actionLog.append(newGroupCopy);
-        await newGroup.dirtyTracker.mark("eg_new", "ebb");
+        await appendAction(newGroup.actionLog, newGroup.entityStore, newGroupCopy);
         expect(await newGroup.entityStore.get("eg_new")).toEqual(materialized);
-        await oldGroup.actionLog.append(oldGroupCopy);
-        await oldGroup.dirtyTracker.mark("eg_old", "ebb");
+        await appendAction(oldGroup.actionLog, oldGroup.entityStore, oldGroupCopy);
         await expect(oldGroup.entityStore.get("eg_old")).resolves.toBeNull();
       });
     });
 
     describe("reset", () => {
       it("clears all entities", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
-        await actionLog.append(buildPutAction());
-        await dirtyTracker.mark("todo_1", "todo");
+        const { actionLog, entityStore } = await factory();
+        await appendAction(actionLog, entityStore, buildPutAction());
         await entityStore.get("todo_1");
 
         await entityStore.reset();
@@ -1435,23 +1435,15 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
     });
 
     describe("per-component access (#980)", () => {
-      const writesOf = (action: Action): ComponentWrite[] =>
-        action.updates.map((update) => ({
-          update,
-          gsn: action.gsn,
-          hlc: action.hlc ?? makeHlc(HLC_BASE),
-        }));
-
-      it("readComponent reads one component and never materializes a dirty row", async () => {
-        const { actionLog, dirtyTracker, entityStore } = await factory();
+      it("readComponent reads one component and get never reads the log", async () => {
+        const { actionLog, entityStore } = await factory();
         await actionLog.append(buildPutAction());
-        await dirtyTracker.mark("todo_1", "todo");
 
-        // A row that exists only in the log is not applied by a component read.
+        // A row that exists only in the log is not applied by any store read.
         expect(await entityStore.readComponent("todo_1", "todo/title")).toBeUndefined();
-        expect(await dirtyTracker.isDirty("todo_1")).toBe(true);
+        expect(await entityStore.get("todo_1")).toBeNull();
 
-        await entityStore.get("todo_1");
+        await entityStore.writeComponents(writesOf(buildPutAction()));
         expect(await entityStore.readComponent("todo_1", "todo/title")).toEqual(
           leaf("Hello", "u_1_title", makeHlc(HLC_BASE, 0)),
         );
@@ -1628,6 +1620,22 @@ export const defineEntityStoreTests = ({ name, factory }: EntityStoreTestSuiteOp
         expect(await entityStore.readComponent("todo_1", "todo/title")).toEqual(
           leaf("Updated", "u_2_title", makeHlc(HLC_BASE, 1)),
         );
+      });
+
+      it("advances appliedPosition only when a batch names its log position", async () => {
+        const { entityStore } = await factory();
+        expect(await entityStore.appliedPosition()).toBe(0);
+        await entityStore.writeComponents(writesOf(buildPutAction()));
+        expect(await entityStore.appliedPosition()).toBe(0);
+
+        await entityStore.writeComponents(writesOf(buildPatchAction()), { appliedPosition: 2 });
+        expect(await entityStore.appliedPosition()).toBe(2);
+        // A late redelivery of an older Action never moves the position back.
+        await entityStore.writeComponents(writesOf(buildPutAction()), { appliedPosition: 1 });
+        expect(await entityStore.appliedPosition()).toBe(2);
+
+        await entityStore.reset();
+        expect(await entityStore.appliedPosition()).toBe(0);
       });
     });
   });

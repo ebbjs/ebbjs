@@ -751,11 +751,15 @@ describe("client.conflicts (#781)", () => {
     expect(state?.before?.data.fields.content).toEqual({
       map: { a: { value: "mine", update_id: "u_local", hlc: LOCAL_HLC } },
     });
+    // The eager store still holds the mirrored optimistic entry until #981
+    // deletes the mirror, so the peer's map key lands beside it.
     expect(state?.after?.data.fields.content).toEqual({
-      map: { b: { value: "theirs", update_id: "u_peer", hlc: PEER_HLC } },
+      map: {
+        a: { value: "mine", update_id: "u_local", hlc: LOCAL_HLC },
+        b: { value: "theirs", update_id: "u_peer", hlc: PEER_HLC },
+      },
     });
     expect(state?.diff).toEqual([
-      { component: "doc/content", path: ["a"], before: "mine", after: undefined, kind: "removed" },
       { component: "doc/content", path: ["b"], before: undefined, after: "theirs", kind: "added" },
     ]);
 

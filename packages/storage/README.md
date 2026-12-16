@@ -20,15 +20,14 @@ import { createMemoryAdapter } from "@ebbjs/storage/memory";
 
 ## Components
 
-| Component          | Purpose                                                                                                                                                                                               |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **ActionLog**      | Append-ordered log of received actions. `append` returns the newly-added Updates plus a log-local `position`; `readTail` replays a watermark. Also provides entity-level queries for materialization. |
-| **DirtyTracker**   | Tracks which entities need rematerialization. Queryable by type.                                                                                                                                      |
-| **EntityStore**    | Materialized entity cache. Handles `get` (by ID) and `query` (by type).                                                                                                                               |
-| **CursorStore**    | Per-group GSN cursor tracking for sync resumption.                                                                                                                                                    |
-| **OutboxStore**    | Durable buffer of locally-authored Actions awaiting acknowledgement, keyed by `action.id`.                                                                                                            |
-| **ReplicaStore**   | Single-slot persistence for the replica's row list (`ReplicaRecord`: format, position, revision, `RowEntry[]`). A fast path only — an absent or corrupt record reads as `null`.                       |
-| **StorageAdapter** | Unified interface composing all components. `createMemoryAdapter()` returns a full in-memory implementation.                                                                                          |
+| Component          | Purpose                                                                                                                                                                                   |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **ActionLog**      | Append-ordered log of received actions. `append` returns the newly-added Updates plus a log-local `position`; `readTail` replays a watermark. Also provides entity-level history queries. |
+| **EntityStore**    | Durable per-component row store. Handles `get` (by ID), `query` (by model), per-component reads/writes, and rebuilding the replica row list on a cold start.                              |
+| **CursorStore**    | Per-group GSN cursor tracking for sync resumption.                                                                                                                                        |
+| **OutboxStore**    | Durable buffer of locally-authored Actions awaiting acknowledgement, keyed by `action.id`.                                                                                                |
+| **ReplicaStore**   | Single-slot persistence for the replica's row list (`ReplicaRecord`: format, position, revision, `RowEntry[]`). A fast path only — an absent or corrupt record reads as `null`.           |
+| **StorageAdapter** | Unified interface composing all components. `createMemoryAdapter()` returns a full in-memory implementation.                                                                              |
 
 ## Usage
 
@@ -37,10 +36,10 @@ import { createMemoryAdapter } from "@ebbjs/storage/memory";
 
 const storage = createMemoryAdapter();
 
-// Append an action (marks affected entities dirty)
+// Append an action (writes its components durably in the same call)
 await storage.actions.append(action);
 
-// Get a single entity (materializes if dirty)
+// Get a single entity from the durable row store
 const entity = await storage.entities.get("todo_1");
 
 // Query all entities of a type
@@ -49,7 +48,7 @@ const todos = await storage.entities.query("todo");
 
 ## Architecture
 
-Entities are materialized on-demand from the action log when they are dirty. This mirrors the server's materialized cache behavior — actions are the source of truth, entities are derived views.
+The action log is the source of truth and the row store is a durable per-component current-state view: appending an action writes its components and advances a durable applied position in the same call, so reads never replay the log. A cold start rebuilds the replica's row list from the durable store without reading map-shaped component values.
 
 ```
 Client receives action
@@ -58,13 +57,10 @@ Client receives action
   ActionLog.append()
         │
         ▼
-  DirtyTracker.mark() — marks affected entity IDs dirty
+  EntityStore.writeComponents() — writes rows, components, indices and appliedPosition
         │
         ▼
-  EntityStore.get() / .query() — materializes dirty entities
-        │
-        ▼
-  Replays actions for each dirty entity, clears dirty flag
+  EntityStore.get() / .query() — reads the durable row store
 ```
 
 ## Constraints
@@ -72,7 +68,7 @@ Client receives action
 - **Write path lives in `@ebbjs/client`** — the storage layer ships the durable `OutboxStore`, while flush policy, retry, and acknowledgement semantics belong to the client outbox
 - **Conflict detection and resolution live in `@ebbjs/client`** — a detected LWW loser is a `conflicted` status plus payload on its own outbox row; storage ships only the durable `OutboxStore`, not a conflict table
 - **Actions are append-only** — never modified or deleted; rollbacks handled by compensating actions
-- **Materialization is lazy** — entities only rematerialized when read, not eagerly on action receipt
+- **Components are written eagerly** — an append lands its component writes in the durable row store before returning
 - **HLC + lexicographic tiebreak** — same merge semantics as server (higher HLC wins, tiebreak by `update_id`)
 
 ## Future Adapters

@@ -884,7 +884,7 @@ describe("replica: orphan reconciliation (#475)", () => {
     expect(replica.get("e_1")?.data.fields.title).toEqual(leaf("Base", "u_put", 30));
   });
 
-  it("caps the record position at the oldest retained orphan", () => {
+  it("does not retain a drop for a row it has never held", () => {
     const replica = createReplica();
     ingest(
       replica,
@@ -908,7 +908,8 @@ describe("replica: orphan reconciliation (#475)", () => {
       }),
       2,
     );
-    expect(replica.toRecord().position).toBe(1);
+    expect(replica.get("e_orphan")).toBeUndefined();
+    expect(replica.toRecord().position).toBe(2);
     const clean = createReplica();
     ingest(
       clean,

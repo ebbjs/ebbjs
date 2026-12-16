@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { makeHlc } from "@ebbjs/core";
 import type { StorageAdapter } from "../types/storage-adapter";
 import { buildOutboxConflict, buildPatchAction, buildPutAction } from "./fixtures";
@@ -37,85 +37,164 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         });
       });
 
-      it("marks affected entities dirty", async () => {
+      it("advances appliedPosition to the appended entry's position", async () => {
         const adapter = await factory();
-        await adapter.actions.append(buildPutAction());
+        expect(await adapter.entities.appliedPosition()).toBe(0);
 
-        const dirty = await adapter.isDirty("todo_1");
-        expect(dirty).toBe(true);
+        await adapter.actions.append(buildPutAction());
+        expect(await adapter.entities.appliedPosition()).toBe(1);
+
+        await adapter.actions.append(buildPatchAction());
+        expect(await adapter.entities.appliedPosition()).toBe(2);
+      });
+
+      it("repairs a re-delivered action when the first component write failed", async () => {
+        const adapter = await factory();
+        const action = buildPutAction();
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockRejectedValueOnce(new Error("write failed"));
+
+        await expect(adapter.actions.append(action)).rejects.toThrow("write failed");
+        write.mockRestore();
+        expect(await adapter.entities.appliedPosition()).toBe(0);
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toBeUndefined();
+
+        await adapter.actions.append(action);
+
+        expect(await adapter.entities.appliedPosition()).toBe(1);
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
+          value: "Hello",
+          update_id: "u_1_title",
+        });
+        expect(await adapter.entities.rowMeta("todo_1")).not.toBeNull();
+      });
+
+      it("repairs an older unapplied append before advancing past a later action", async () => {
+        const adapter = await factory();
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockRejectedValueOnce(new Error("write failed"));
+
+        await expect(adapter.actions.append(buildPutAction())).rejects.toThrow("write failed");
+        write.mockRestore();
+
+        await adapter.actions.append(buildPatchAction());
+
+        expect(await adapter.entities.appliedPosition()).toBe(2);
+        expect(await adapter.entities.rowMeta("todo_1")).toMatchObject({
+          id: "todo_1",
+          model: "todo",
+          exists: true,
+        });
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
+          value: "Updated",
+          update_id: "u_2_title",
+        });
+      });
+
+      it("writes only newly-added Updates for an already-applied Action", async () => {
+        const adapter = await factory();
+        const put = buildPutAction();
+        await adapter.actions.append(put);
+        const patch = buildPatchAction();
+
+        await adapter.actions.append({
+          ...put,
+          updates: [...put.updates, ...patch.updates],
+        });
+
+        expect(await adapter.entities.appliedPosition()).toBe(1);
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
+          value: "Updated",
+          update_id: "u_2_title",
+        });
       });
     });
 
     describe("entities.get", () => {
-      it("materializes dirty entity on get", async () => {
+      it("composes the eagerly written row without replaying the log", async () => {
         const adapter = await factory();
         await adapter.actions.append(buildPutAction());
 
-        // Composition: the entity store must read the log `append` wrote and
-        // see the dirty mark it set.
         const entity = await adapter.entities.get("todo_1");
         expect(entity).not.toBe(null);
         expect(entity!.id).toBe("todo_1");
         expect(entity!.model).toBe("todo");
       });
-    });
 
-    describe("dirtyTracker direct API", () => {
-      it("clear removes dirty flag without touching action log", async () => {
+      it("does not read the action log on get", async () => {
         const adapter = await factory();
         await adapter.actions.append(buildPutAction());
-        expect(await adapter.isDirty("todo_1")).toBe(true);
+        const getForEntity = vi.spyOn(adapter.actions, "getForEntity");
 
-        await adapter.dirtyTracker.clear("todo_1");
-        expect(await adapter.isDirty("todo_1")).toBe(false);
-
-        const actions = await adapter.actions.getAll();
-        expect(actions).toHaveLength(1);
+        const entity = await adapter.entities.get("todo_1");
+        expect(entity).not.toBe(null);
+        expect(getForEntity).not.toHaveBeenCalled();
+        getForEntity.mockRestore();
       });
     });
 
     describe("reset", () => {
-      it("clears the log, the dirty set, the entities, and every group cursor", async () => {
+      it("clears the log, the entities, the applied position, and every group cursor", async () => {
         const adapter = await factory();
         await adapter.actions.append(buildPutAction());
-        // Materialize a row first, so the entity store holds something to clear.
         await adapter.entities.get("todo_1");
         await adapter.actions.append(buildPatchAction());
         await adapter.cursors.set("group_1", 100);
         await adapter.cursors.setRecord("group_2", { seed: { group_id: "group_2", w: 3 } });
-        expect(await adapter.isDirty("todo_1")).toBe(true);
+        expect(await adapter.entities.appliedPosition()).toBe(2);
 
         await adapter.reset();
 
         expect(await adapter.actions.getAll()).toEqual([]);
-        expect(await adapter.isDirty("todo_1")).toBe(false);
+        expect(await adapter.entities.appliedPosition()).toBe(0);
         expect(await adapter.entities.get("todo_1")).toBe(null);
         expect((await adapter.cursors.records()).size).toBe(0);
       });
     });
 
     describe("actions.appendMany", () => {
-      it("appends a page and marks every subject dirty", async () => {
+      it("appends a page and advances appliedPosition to the last position", async () => {
         const adapter = await factory();
         const entries = await adapter.actions.appendMany([buildPutAction(), buildPatchAction()]);
 
         expect(entries.map((entry) => entry.position)).toEqual([1, 2]);
-        expect(await adapter.isDirty("todo_1")).toBe(true);
+        expect(await adapter.entities.appliedPosition()).toBe(2);
         expect((await adapter.entities.get("todo_1"))?.data.fields.title).toBeDefined();
       });
 
-      it("writes the page's components durably without materializing the rows", async () => {
+      it("writes the page's components and applied position durably", async () => {
         const adapter = await factory();
         await adapter.actions.appendMany([buildPutAction(), buildPatchAction()]);
 
-        // The durable component store is current before any read, while the
-        // legacy dirty flag stays for the row-shaped read path (#1038).
         expect(await adapter.entities.readComponent("todo_1", "todo/title")).toEqual({
           value: "Updated",
           update_id: "u_2_title",
           hlc: expect.any(String),
         });
-        expect(await adapter.isDirty("todo_1")).toBe(true);
+        expect(await adapter.entities.appliedPosition()).toBe(2);
+      });
+
+      it("repairs a re-delivered page when its first component write failed", async () => {
+        const adapter = await factory();
+        const actions = [buildPutAction(), buildPatchAction()];
+        const write = vi
+          .spyOn(adapter.entities, "writeComponents")
+          .mockRejectedValueOnce(new Error("write failed"));
+
+        await expect(adapter.actions.appendMany(actions)).rejects.toThrow("write failed");
+        write.mockRestore();
+        expect(await adapter.entities.appliedPosition()).toBe(0);
+
+        await adapter.actions.appendMany(actions);
+
+        expect(await adapter.entities.appliedPosition()).toBe(2);
+        expect(await adapter.entities.rowMeta("todo_1")).toMatchObject({ exists: true });
+        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
+          value: "Updated",
+          update_id: "u_2_title",
+        });
       });
     });
 

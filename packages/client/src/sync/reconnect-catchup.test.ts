@@ -581,7 +581,10 @@ describe("SyncClient pre-sync capture (#395)", () => {
     // Each conflict's `before` is the row immediately before its own
     // window, not the first pass's.
     expect(states.map((state) => titleOf(state?.before ?? null))).toEqual(["mine1", "mine2"]);
-    expect(states.map((state) => titleOf(state?.after ?? null))).toEqual(["peer1", "peer2"]);
+    // The eager store still holds the mirrored optimistic row until #981
+    // deletes the mirror, so the second window's `after` keeps localB's newer
+    // HLC rather than the older inbound write.
+    expect(states.map((state) => titleOf(state?.after ?? null))).toEqual(["peer1", "mine2"]);
 
     unsubscribe();
   });

@@ -1,21 +1,12 @@
-import {
-  componentModel,
-  EBB_COMPONENTS,
-  EBB_MODEL_NAME,
-  fieldComponent,
-  isEbbComponent,
-  type Entity,
-  type FieldValue,
-} from "@ebbjs/core";
+import { EBB_COMPONENTS, fieldComponent, type Entity, type FieldValue } from "@ebbjs/core";
 import type {
   ComponentWrite,
   EntityStore,
   MembershipLink,
   RelationshipIndexQuery,
   RowMeta,
+  WriteComponentsOptions,
 } from "../types/entity-store";
-import type { ActionLog } from "../types/action-log";
-import type { DirtyTracker } from "../types/dirty-tracker";
 import {
   componentOfWrite,
   entityOfRowState,
@@ -25,7 +16,6 @@ import {
   planComponentWrite,
   type StoredRowState,
 } from "../internal/component-store";
-import { applyEntityActions } from "../internal/materialize";
 import {
   applyIndexDelta,
   forwardIndexDelta,
@@ -43,6 +33,7 @@ interface EntityStoreState {
   modelIndex: Map<string, Set<string>>;
   componentIndex: Map<string, Set<string>>;
   index: ReverseIndex;
+  appliedPosition: number;
 }
 
 /**
@@ -65,6 +56,7 @@ const emptyState = (): EntityStoreState => ({
   modelIndex: new Map(),
   componentIndex: new Map(),
   index: {},
+  appliedPosition: 0,
 });
 
 const draftOf = (state: EntityStoreState): Draft => ({
@@ -72,6 +64,7 @@ const draftOf = (state: EntityStoreState): Draft => ({
   modelIndex: new Map(state.modelIndex),
   componentIndex: new Map(state.componentIndex),
   index: state.index,
+  appliedPosition: state.appliedPosition,
   clonedRows: new Set(),
   clonedModelKeys: new Set(),
   clonedComponentKeys: new Set(),
@@ -132,28 +125,18 @@ const removeIndexedId = (
  * - `componentIndex` — component name → row ids carrying it
  * - `index` — reverse and forward adjacency keys, derived from
  *   `ebb/link` and `ebb/membership`
+ * - `appliedPosition` — the highest Action log position whose component
+ *   writes have been applied
  *
  * A component write touches only its component record and the row envelope;
  * the model, component and edge indexes move in the same synchronous step,
  * so there is no window between the row write and an index write.
  *
- * ## Materialization Flow
- * 1. Caller invokes `append()` on ActionLog
- * 2. Caller invokes `mark()` on DirtyTracker for affected entities
- * 3. Caller invokes `get()` or `query()` on EntityStore
- * 4. If entity is dirty, replay the entity's actions and clear the flag
- *
- * The legacy replay path stays until #1038 collapses the dual read model; a
- * per-component write updates the store without materializing a row.
- *
  * ## Immutability
  * Public methods return copies of rows and values, and every write replaces
  * the state with a new one so a reader's earlier snapshot is unchanged.
  */
-export const createMemoryEntityStore = (
-  actionLog: ActionLog,
-  dirtyTracker: DirtyTracker,
-): EntityStore => {
+export const createMemoryEntityStore = (): EntityStore => {
   let state = emptyState();
 
   const commit = (draft: Draft): void => {
@@ -162,6 +145,7 @@ export const createMemoryEntityStore = (
       modelIndex: draft.modelIndex,
       componentIndex: draft.componentIndex,
       index: draft.index,
+      appliedPosition: draft.appliedPosition,
     };
   };
 
@@ -272,47 +256,10 @@ export const createMemoryEntityStore = (
     }
   };
 
-  /**
-   * Replay the action log for `entityId` into the cache when the
-   * dirty tracker says it needs materializing, then clear the flag so a later read
-   * sees the cached row.
-   */
-  const replay = async (entityId: string): Promise<void> => {
-    const isEntityDirty = await dirtyTracker.isDirty(entityId);
-    if (!isEntityDirty) return;
-
-    const actions = await actionLog.getForEntity(entityId);
-    if (actions.length === 0) return;
-
-    const entity = applyEntityActions(actions, entityId);
-    if (entity === null) return;
-
-    applySet(entity);
-    await dirtyTracker.clear(entityId);
-  };
-
-  /** Materialize every dirty row of a type before an index read. */
-  const materializeDirtyModel = async (model: string): Promise<void> => {
-    for (const id of await dirtyTracker.getDirtyForModel(model)) {
-      await replay(id);
-    }
-  };
-
-  /**
-   * Materialize every dirty row, whatever model it belongs to, before a read
-   * whose rows may carry the component under any model.
-   */
-  const materializeDirty = async (): Promise<void> => {
-    for (const id of await dirtyTracker.getDirty()) {
-      await replay(id);
-    }
-  };
-
   const readIndex = (key: string): readonly string[] => liveSourceIds(state.index[key]);
 
   const store: EntityStore = {
     async get(id: string): Promise<Entity | null> {
-      await replay(id);
       const row = state.rows.get(id);
       return row === undefined ? null : entityOfRowState(row);
     },
@@ -322,8 +269,6 @@ export const createMemoryEntityStore = (
     },
 
     async query(type: string): Promise<readonly Entity[]> {
-      await materializeDirtyModel(type);
-
       const ids = state.modelIndex.get(type);
       if (ids === undefined) return [];
       const rows: Entity[] = [];
@@ -335,11 +280,6 @@ export const createMemoryEntityStore = (
     },
 
     async queryByComponent(component: string): Promise<readonly string[]> {
-      // An `ebb/*` overlay sits on a row of any model, so its read cannot
-      // narrow to one.
-      if (isEbbComponent(component)) await materializeDirty();
-      else await materializeDirtyModel(componentModel(component));
-
       // A tombstoned row keeps its fields, so it stays in the index; existence
       // is only ever a question about live rows.
       return [...(state.componentIndex.get(component) ?? [])]
@@ -352,18 +292,14 @@ export const createMemoryEntityStore = (
       type,
       targetId,
     }: RelationshipIndexQuery): Promise<readonly string[]> {
-      // The source row carrying the edge may be any model's.
-      await materializeDirty();
       return readIndex(reverseIndexKey(as, type, targetId));
     },
 
     async queryByMembership(groupId: string): Promise<readonly string[]> {
-      await materializeDirtyModel(EBB_MODEL_NAME);
       return readIndex(membershipIndexKey(groupId));
     },
 
     async queryByMembershipEntity(entityId: string): Promise<readonly MembershipLink[]> {
-      await materializeDirtyModel(EBB_MODEL_NAME);
       return liveMembershipLinks(state.index[forwardMembershipIndexKey(entityId)]);
     },
 
@@ -396,11 +332,22 @@ export const createMemoryEntityStore = (
       commit(draft);
     },
 
-    async writeComponents(writes: readonly ComponentWrite[]): Promise<void> {
-      if (writes.length === 0) return;
+    async writeComponents(
+      writes: readonly ComponentWrite[],
+      options?: WriteComponentsOptions,
+    ): Promise<void> {
+      const position = options?.appliedPosition;
+      if (writes.length === 0 && position === undefined) return;
       const draft = draftOf(state);
       for (const write of writes) writeOne(draft, write);
+      if (position !== undefined) {
+        draft.appliedPosition = Math.max(draft.appliedPosition, position);
+      }
       commit(draft);
+    },
+
+    async appliedPosition(): Promise<number> {
+      return state.appliedPosition;
     },
   };
 

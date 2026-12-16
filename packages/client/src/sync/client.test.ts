@@ -1038,12 +1038,16 @@ describe("SyncClient._applyAction storage effects", () => {
     };
   };
 
-  it("appends the action and marks the entity dirty", async () => {
+  it("appends the action and writes its components eagerly", async () => {
     const client = createClient({ serverUrl: "http://localhost:0", actorId: "a_test" });
 
     await callApplyAction(client, titleAction({ id: "a_1", gsn: 1 }), "grp_1");
 
-    expect(await client.storage.isDirty("todo_1")).toBe(true);
+    expect(await client.storage.entities.readComponent("todo_1", "todo/title")).toEqual({
+      value: "Hello",
+      update_id: "u_a_1",
+      hlc: makeHlc(1711036800000),
+    });
     expect(await client.storage.cursors.get("grp_1")).toBe(1);
   });
 

@@ -10,6 +10,7 @@ import {
   type Update,
 } from "@ebbjs/core";
 
+import { applyUpdate } from "../internal/materialize";
 import { createMemoryAdapter } from "../memory/memory-adapter";
 import type { StorageAdapter } from "../types/storage-adapter";
 import { createReplica } from "./replica";
@@ -17,10 +18,10 @@ import type { Replica } from "./types";
 
 /**
  * Dual-run oracle for the replica: drive the memory adapter and a replica in
- * lockstep and assert the replica's composed reads equal the adapter's
- * materialized rows. The adapter sorts an entity's log by gsn on read; the
- * replica applies in delivery order. The fixtures below keep delivery order and
- * gsn order consistent except where the orphan path deliberately diverges.
+ * lockstep and assert the replica's composed reads equal a fresh delivery-order
+ * fold of the log, and that the durable store's row equals the replica's
+ * composed row. Delivery order is the log's append order, which is also how
+ * the eager store folds each Action's Updates.
  */
 
 const leaf = (value: unknown, updateId: string, ms: number): FieldValue => ({
@@ -125,21 +126,47 @@ const openRun = () => {
 const sorted = (rows: readonly Entity[]): readonly Entity[] =>
   [...rows].sort((a, b) => a.id.localeCompare(b.id));
 
-/** `get` first: it triggers the adapter's lazy materialize, and its model index. */
+/** A fresh delivery-order fold of the durable log, one row per subject. */
+const foldLog = async (adapter: StorageAdapter): Promise<readonly Entity[]> => {
+  const rows = new Map<string, Entity>();
+  for (const entry of await adapter.actions.readTail(0)) {
+    for (const update of entry.added) {
+      const id = update.subject_id;
+      const next = applyUpdate(
+        rows.get(id) ?? null,
+        update,
+        entry.action.gsn,
+        entry.action.hlc ?? "",
+      );
+      if (next === null) rows.delete(id);
+      else rows.set(id, next);
+    }
+  }
+  return [...rows.values()].sort((left, right) => left.id.localeCompare(right.id));
+};
+
+/**
+ * The replica matches a fresh fold of the log, and the durable store matches
+ * the replica's composed row.
+ */
 const equivalent = async (
   replica: Replica,
   adapter: StorageAdapter,
   id: string,
   type: string,
 ): Promise<void> => {
+  const folded = await foldLog(adapter);
   const actual = replica.get(id);
-  const expected = (await adapter.entities.get(id)) ?? undefined;
+  const expected = folded.find((row) => row.id === id);
   deepStrictEqual(actual, expected, `get(${id})`);
+
+  const stored = (await adapter.entities.get(id)) ?? undefined;
+  deepStrictEqual(stored, actual, `store get(${id})`);
 
   const actualRows = sorted(replica.iterate(type));
   // `iterate` answers from the row index: a map-shaped user component is named
   // on the row but its value lives in the cache, never in the index.
-  const expectedRows = sorted(await adapter.entities.query(type)).map((row) => ({
+  const expectedRows = sorted(folded.filter((row) => row.model === type)).map((row) => ({
     ...row,
     data: {
       fields: Object.fromEntries(
@@ -341,12 +368,14 @@ describe("replica/memory dual-run", () => {
     await equivalent(replica, adapter, "e_1", "todo");
   });
 
-  it("carries an orphan across a toRecord()/load() cycle", async () => {
+  it("carries an out-of-order drop across a toRecord()/load() cycle", async () => {
     const { adapter, replica, durable } = openRun();
     await durable(
       drop({
         actionId: "a_drop",
         updateId: "u_drop",
+        // Newer than the base's gsn but delivered before it: a delivery-order
+        // fold drops nothing on the absent row, so the later base wins.
         gsn: 5,
         ms: 50,
         fields: { title: leaf("Dropped", "u_drop", 50) },
@@ -355,7 +384,7 @@ describe("replica/memory dual-run", () => {
     await equivalent(replica, adapter, "e_1", "todo");
 
     const record = replica.toRecord();
-    expect(record.position).toBe(0);
+    expect(record.position).toBe(1);
 
     const hydrated = createReplica();
     hydrated.load(record);
