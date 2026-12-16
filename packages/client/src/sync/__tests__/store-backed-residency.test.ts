@@ -56,6 +56,15 @@ type AnySchema = Schema<
 /** A client mounted with the harness's actions, so `client.actions` is typed. */
 type MountedClient<S extends AnySchema> = ReturnType<typeof harness<S>>["client"];
 
+/** A promise the test settles by hand, so a gate is released rather than timed. */
+const deferred = (): { readonly promise: Promise<void>; readonly resolve: () => void } => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+};
+
 // ---------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------
@@ -436,6 +445,56 @@ describe("per-component store reads (#980)", () => {
     expect(await storage.entities.readComponent(storedId, "note/body")).toBeDefined();
     expect(await storage.entities.rowMeta(storedId)).toMatchObject({ model: "note" });
     expect(await storage.entities.appliedPosition()).toBe(1);
+  });
+
+  it("holds a queued append out of a writer's hydration", async () => {
+    const storage = createMemoryAdapter();
+    const first = harness(noteSchema, {}, storage);
+    await callApplyAction(
+      first.client,
+      put(1, storedId, "note", { title: "One", body: "300 KB body" }),
+    );
+
+    const second = harness(noteSchema, {}, storage);
+    const started = deferred();
+    const gate = deferred();
+    const rebuildThrough = storage.entities.rebuildRows.bind(storage.entities);
+    const rebuild = vi
+      .spyOn(storage.entities, "rebuildRows")
+      .mockImplementationOnce(async (options) => {
+        started.resolve();
+        await gate.promise;
+        return rebuildThrough(options);
+      });
+    const write = vi.spyOn(storage.entities, "writeComponents");
+
+    const hydrating = second.client.hydrateReplica();
+    await started.promise;
+    // `first` is already hydrated, so its append reaches the adapter directly
+    // and queues behind `second`'s base observation.
+    const appended = callApplyAction(
+      first.client,
+      put(2, "note_2", "note", { title: "Two", body: "Second body" }),
+    );
+    await flushTasks();
+    // The append has not interleaved with the base observation.
+    expect(write).not.toHaveBeenCalled();
+
+    gate.resolve();
+    await hydrating;
+    await appended;
+
+    expect(rebuild).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(1);
+    // The base was observed before the append, so the hydration ends at the
+    // position it read; the appending replica ingests the append at its own
+    // position once the queue lets it land.
+    expect(second.client.replicaStats.position).toBe(1);
+    expect(first.client.replica.get("note_2")?.data.fields.title.value).toBe("Two");
+    expect(first.client.replicaStats.position).toBe(2);
+    expect(await storage.entities.appliedPosition()).toBe(2);
+    rebuild.mockRestore();
+    write.mockRestore();
   });
 });
 

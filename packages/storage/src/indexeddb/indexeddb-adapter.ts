@@ -1,6 +1,7 @@
 import { openDB, type IDBPDatabase } from "idb";
 import type { StorageAdapter } from "../types/storage-adapter";
 import { clearStores, createActions } from "../internal/append-actions";
+import { createReadBase } from "../internal/read-base";
 import { createWriteQueue } from "../internal/write-queue";
 import { createEbbStores, DEFAULT_DB_NAME, EBB_SCHEMA_VERSION, type EbbDBSchema } from "./schema";
 
@@ -30,10 +31,11 @@ export interface IndexedDBAdapterOptions {
  *
  * ## Concurrency
  * One write queue per adapter instance serializes `actions.append`,
- * `actions.appendMany`, `actions.clear` and `reset`, so a caller never orders
- * them itself: an append cannot land its rows after a later append's, and a
- * reset cannot wipe the log under an append that then writes rows the log never
- * held (#1063). Reads are not queued.
+ * `actions.appendMany`, `actions.clear`, `reset` and `readBase`, so a caller
+ * never orders them itself: an append cannot land its rows after a later
+ * append's, a reset cannot wipe the log under an append that then writes rows
+ * the log never held, and no append interleaves with a base observation or
+ * tail repair (#1063). Other reads are not queued.
  *
  * Single-tab ownership is assumed for v1. Multi-tab coordination is
  * out of scope per issue #145; the queue is per instance, so it does not
@@ -62,6 +64,8 @@ export const createIndexedDBAdapter = async (
     actions: createActions({ actionLog, entityStore, queue }),
 
     entities: entityStore,
+
+    readBase: createReadBase({ actionLog, entityStore, queue }),
 
     cursors: cursorStore,
 
