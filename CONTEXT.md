@@ -14,10 +14,11 @@ A client's local copy of the groups it is subscribed to. It owns the action log
 _Avoid_: read model, store, cache, local database
 
 **Local view**:
-The row a local check reads: the replica's composed row — committed base plus
-any optimistic overlay, with carried components materialized through the store
-seam — falling back to the committed store when the replica does not hold the
-id. The committed store itself stays committed-only.
+The row a local check reads: the replica's composed row — the committed base
+plus any optimistic overlay, with carried components materialized through the
+store seam. It covers the rows the replica holds and no others, so an evicted
+or out-of-scope id is absent rather than fetched. A read that must still answer
+for those adds the committed store as a fallback, and is named for it.
 _Avoid_: mirror, shim, cache
 
 **Action**:

@@ -60,6 +60,7 @@ import {
 } from "@ebbjs/core";
 import { entityFromMeta } from "@ebbjs/storage/replica";
 import type { Replica, StorageAdapter } from "@ebbjs/storage/types";
+import type { LocalView } from "./replica-row";
 import { buildSubjectWrites, type SubjectWrites } from "@ebbjs/write";
 
 import { liveMembership, type LiveMembership } from "./entity-group";
@@ -367,53 +368,64 @@ const readCommittedMembership = async (
   return row === null ? null : liveMembership(row);
 };
 
-/**
- * The committed store plus the replica local view a permission check reads.
- * Predicates inspect row metadata and always-resident leaf/`ebb/*` values, so
- * the local read is the composed `get` without materializing removable values.
- */
-interface LocalView {
-  readonly storage: StorageAdapter;
-  readonly replica: Replica;
-}
-
 const localViewOf = (ctx: PermissionContext): LocalView => ({
   storage: ctx.storage,
   replica: ctx.replica,
 });
 
-/** One row from the local view, falling back to the committed store for an evicted or out-of-scope id. */
-const readLocalRow = async (view: LocalView, id: string): Promise<Entity | null> => {
+/**
+ * The rule every permission read follows: the replica's composed row answers
+ * when it holds the id, and the committed store answers only for an evicted or
+ * out-of-scope one. Predicates inspect row metadata and always-resident
+ * leaf/`ebb/*` values, so no read here materializes a removable value.
+ */
+const localOrCommitted = async <T>(
+  view: LocalView,
+  id: string,
+  committed: (storage: StorageAdapter) => Promise<T | null>,
+  adapt: (row: Entity) => T | null,
+): Promise<T | null> => {
   const row = view.replica.get(id);
-  return row !== undefined ? row : readCommittedRow(view.storage, id);
+  return row === undefined ? committed(view.storage) : adapt(row);
 };
 
-/** One local-view `ebb/*` kind, falling back to the committed store for an absent row. */
-const readLocalKind = async (
+const readLocalRow = (view: LocalView, id: string): Promise<Entity | null> =>
+  localOrCommitted(
+    view,
+    id,
+    (storage) => readCommittedRow(storage, id),
+    (row) => row,
+  );
+
+/** A grant or membership id names a row that carries its `ebb/*` kind, so the row is the answer. */
+const readLocalKind = (
   view: LocalView,
   id: string,
   kind: EbbComponentKind,
-): Promise<Entity | null> => {
-  const row = view.replica.get(id);
-  return row !== undefined ? row : readCommittedKind(view.storage, id, kind);
-};
+): Promise<Entity | null> =>
+  localOrCommitted(
+    view,
+    id,
+    (storage) => readCommittedKind(storage, id, kind),
+    (row) => row,
+  );
 
-/** One local-view membership row, falling back to the committed store for an absent row. */
-const readLocalMembership = async (
+const readLocalMembership = (
   view: LocalView,
   membershipId: string,
-): Promise<LiveMembership | null> => {
-  const row = view.replica.get(membershipId);
-  return row !== undefined
-    ? liveMembership(row)
-    : readCommittedMembership(view.storage, membershipId);
-};
+): Promise<LiveMembership | null> =>
+  localOrCommitted(
+    view,
+    membershipId,
+    (storage) => readCommittedMembership(storage, membershipId),
+    liveMembership,
+  );
 
 /**
- * Live memberships of `entityId` from the local view. Replica links cover every
- * row the replica holds, including optimistic ones; committed store links cover
- * evicted/out-of-scope rows the replica never knew, never resurrecting a row
- * the replica holds as tombstoned or dropped.
+ * Live memberships of `entityId`, from the local view and the committed store:
+ * replica links cover every row the replica holds, including optimistic ones,
+ * and store links add evicted/out-of-scope rows without resurrecting one the
+ * replica holds as tombstoned or dropped.
  */
 const readLocalMemberships = async (
   view: LocalView,
@@ -446,14 +458,10 @@ const readLocalMemberships = async (
  * evicted/out-of-scope rows the replica never knew. A row the replica holds
  * wins over the committed copy.
  */
-export const readLocalGrants = async (
-  replica: Replica,
-  storage: StorageAdapter,
-): Promise<readonly Entity[]> => {
-  const view: LocalView = { storage, replica };
+export const readLocalGrants = async (view: LocalView): Promise<readonly Entity[]> => {
   const ids = new Set([
-    ...replica.components(ebbComponent("grant")),
-    ...(await storage.entities.queryByComponent(ebbComponent("grant"))),
+    ...view.replica.components(ebbComponent("grant")),
+    ...(await view.storage.entities.queryByComponent(ebbComponent("grant"))),
   ]);
   const rows: Entity[] = [];
   for (const id of ids) {
@@ -1086,7 +1094,7 @@ const mergeLocalMemberships = async (
   cached: Map<string, readonly string[]>,
   ctx: PermissionContext,
 ): Promise<void> => {
-  for (const row of await readLocalGrants(ctx.replica, ctx.storage)) {
+  for (const row of await readLocalGrants(localViewOf(ctx))) {
     if (row.deleted_hlc !== null) continue;
     if (systemValueField(row, "grant", "actor_id") !== ctx.actorId) continue;
     const groupId = asString(systemValueField(row, "grant", "group_id"));

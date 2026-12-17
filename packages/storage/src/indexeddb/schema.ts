@@ -89,8 +89,9 @@ import type { IndexRows } from "../internal/reverse-index";
  * from committed rows once the mirror is deleted. None of these shapes can be
  * read out of the previous one, so a database below any of them is discarded
  * at open.
- * Bump this when adding or changing object stores, or when a persisted row
- * shape changes.
+ * Bump this when adding or changing object stores, when a persisted row shape
+ * changes, or when a deleted writer leaves stored rows that can no longer be
+ * told apart from committed ones.
  */
 export const EBB_SCHEMA_VERSION = 22;
 

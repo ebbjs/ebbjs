@@ -1012,4 +1012,64 @@ describe("a read that cannot supply a carried component fails loudly (#974)", ()
     expect(await client.note.get(noteId)).toBeNull();
     expect(client.replica.get(noteId)).toBeUndefined();
   });
+
+  it("the pre-sync capture keeps the rows it could read when one row's component cannot load", async () => {
+    const { client, storage, written } = harness(noteSchema, { residencyTtlMs: 10 });
+    const createNote = async (title: string): Promise<string> => {
+      gsn += 1;
+      const before = written.length;
+      await client.actions.run(({ note: notes }) => {
+        notes.create({ title, body: { text: "hello" } }, { groups: ["g_1"] });
+      });
+      const created = written.slice(before);
+      for (const action of created) await callApplyAction(client, { ...action, gsn });
+      return created[0]!.updates.find((update) => updateModel(update) === "note")!.subject_id;
+    };
+    const readableId = await createNote("Readable");
+    const unreadableId = await createNote("Unreadable");
+    await waitFor(
+      () =>
+        !client.replica.isComponentResident(readableId, bodyComponentName) &&
+        !client.replica.isComponentResident(unreadableId, bodyComponentName),
+    );
+    const stored = storage.entities.readComponent.bind(storage.entities);
+    vi.spyOn(storage.entities, "readComponent").mockImplementation(async (id, component) =>
+      id === unreadableId && component === bodyComponentName ? undefined : stored(id, component),
+    );
+    // The unreadable row is at risk first, so a capture that aborts the pass
+    // would never reach the readable one.
+    const pending = (actionId: string, entityId: string, hlc: string): Action => ({
+      id: actionId,
+      actor_id: "actor_1",
+      hlc,
+      gsn: 0,
+      updates: [
+        {
+          id: `${actionId}_u`,
+          subject_id: entityId,
+          component: "note/title",
+          method: "replace",
+          data: { value: "Pending", update_id: `${actionId}_u`, hlc },
+        },
+      ],
+    });
+    await client.outbox.enqueue(
+      pending("act_unreadable", unreadableId, makeHlc(1_711_036_801_000)),
+    );
+    await client.outbox.enqueue(pending("act_readable", readableId, makeHlc(1_711_036_801_001)));
+    // The premise: that row's read really does fail, so the pass has to survive it.
+    await expect(client.readLocalEntity(unreadableId)).rejects.toBeInstanceOf(
+      MissingComponentError,
+    );
+
+    await (
+      client as unknown as { capturePreSyncSnapshots(id: string): Promise<void> }
+    ).capturePreSyncSnapshots("cu_1");
+
+    const captured = (
+      client as unknown as { preSyncCaptures: Map<string, Map<string, Entity>> }
+    ).preSyncCaptures.get("cu_1");
+    expect(captured?.has(readableId)).toBe(true);
+    expect(captured?.has(unreadableId)).toBe(false);
+  });
 });

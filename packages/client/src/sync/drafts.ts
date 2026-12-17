@@ -9,8 +9,8 @@
  * position — so a created row's `put` precedes a later patch of it. **The batch
  * overlay outranks the capability**: `create` / `duplicate` seed the entity's
  * groups, membership verbs keep them current, and a read consults the overlay
- * before the local view so a later verb sees what the batch did rather than
- * what is materialized.
+ * before the replica so a later verb sees what the batch did rather than what
+ * is materialized.
  */
 
 import {
@@ -225,7 +225,7 @@ export interface DraftDuplicateOptions extends EntityWriteOptions {
  * separately — a test seeds this one and captures the other.
  */
 export interface ActionReads {
-  /** Live `membership` rows for an entity id from the local view. */
+  /** Live `membership` rows for an entity id, from the replica. */
   memberships(entityId: string): Promise<readonly LiveMembership[]>;
   /**
    * The live row of `model` from the local view — the replica overlay over the

@@ -136,7 +136,7 @@ import {
 } from "./relationship";
 import { buildEntityNamespaces, type EntityNamespaces } from "./namespace";
 import { readEntityMemberships } from "./entity-group";
-import { readLocalViewRow, readReplicaRow } from "./replica-row";
+import { readLocalViewOrStoreRow, readReplicaRow, type LocalView } from "./replica-row";
 import { grantsOf } from "@ebbjs/write";
 import { createBackfill, type Backfill } from "./backfill";
 import { createGroupListing, LISTING_SEED_ACTOR_ID, type GroupListing } from "./group-listing";
@@ -2379,28 +2379,34 @@ export class SyncClient<
    * Capture the row behind every buffered local write before the missed
    * window is applied, under this pass's `catchUpId`. `before` comes from
    * the local view at capture time — the replica overlay over the committed
-   * base, materializing carried components as needed. Only `pending` /
-   * `acknowledged` / `conflicted` entries are at risk — a rejected entry
-   * never reaches the wire. Best-effort: a read failure captures nothing
-   * rather than breaking the loop.
+   * base, with the committed store answering for an id the replica does not
+   * hold. Only `pending` / `acknowledged` / `conflicted` entries are at risk —
+   * a rejected entry never reaches the wire. Best-effort: one unreadable row
+   * is skipped rather than voiding the pass's captures.
    */
   private async capturePreSyncSnapshots(catchUpId: string): Promise<void> {
     try {
       await this.hydrateReplica();
       await this.outbox.rehydrate();
-      const atRisk = new Set<string>();
-      for (const entry of this.outbox.unrejected()) {
-        for (const entityId of subjectIds(entry.action)) atRisk.add(entityId);
-      }
-      const captured = new Map<string, Entity>();
-      for (const entityId of atRisk) {
-        const row = await readLocalViewRow(this.replica, this.storage, entityId);
-        if (row !== null) captured.set(entityId, row);
-      }
-      this.preSyncCaptures.set(catchUpId, captured);
     } catch {
       return;
     }
+    const atRisk = new Set<string>();
+    for (const entry of this.outbox.unrejected()) {
+      for (const entityId of subjectIds(entry.action)) atRisk.add(entityId);
+    }
+    const view = { replica: this.replica, storage: this.storage };
+    const captured = new Map<string, Entity>();
+    for (const entityId of atRisk) {
+      try {
+        const row = await readLocalViewOrStoreRow(view, entityId);
+        if (row !== null) captured.set(entityId, row);
+      } catch {
+        // A component the replica carries but cannot load leaves this entity
+        // without a `before`; the rest of the pass still captures theirs.
+      }
+    }
+    this.preSyncCaptures.set(catchUpId, captured);
   }
 
   /**
@@ -3091,6 +3097,8 @@ export function createClient<
   });
   // The action runtime's two halves: what it commits through, and the
   // local state its verbs resolve against after the callback returns.
+  // The two sources every local read in the action capability consults.
+  const view: LocalView = { replica: client.replica, storage: client.storage };
   const actionCap: ActionCapability = {
     hydrate: () => client.hydrateReplica(),
     registry: client.registry,
@@ -3103,13 +3111,13 @@ export function createClient<
       // `findPreSyncRow` reads the entity's earliest unresolved conflict's
       // `before` row (the conflicts view owns the detection-HLC ordering).
       preSyncRow: (entityId: string) => findPreSyncRow(client.conflicts, entityId),
-      // The draft membership verbs resolve against the local view after the
+      // The draft membership verbs resolve against the replica after the
       // synchronous callback returns.
       memberships: (entityId: string) => readEntityMemberships(client.replica, entityId),
       // A `duplicate` copy source, and the grant the membership
       // guard reads. A wrong-type row reads as absent, like a missing one.
       entity: async (model: string, entityId: string) => {
-        const row = await readLocalViewRow(client.replica, client.storage, entityId);
+        const row = await readLocalViewOrStoreRow(view, entityId);
         return row === null || row.model !== model ? null : row;
       },
       // A link write diffs its keys against the source row's live edges, which
@@ -3121,8 +3129,7 @@ export function createClient<
       },
       // The `last_grant` guard reads the group's grants from the local view,
       // with the committed store's grant index as the evicted-row fallback.
-      grants: async (groupId: string) =>
-        grantsOf(await readLocalGrants(client.replica, client.storage), groupId),
+      grants: async (groupId: string) => grantsOf(await readLocalGrants(view), groupId),
     },
   };
   const actionRuntime = createActionRuntime(opts.schema, actionCap);
