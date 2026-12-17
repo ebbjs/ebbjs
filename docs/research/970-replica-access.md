@@ -25,9 +25,9 @@ builds against. The decision itself is recorded in
   the subscription registry and the dispatcher use only `Replica`'s read half
   (`revision`, `changeFloor`, `changesSince`, `subscribe`, `get`, `iterate`,
   `isComponentResident`, `residentComponents`, `hold`, `relationships`, `memberships`,
-  `components`, `componentVersion`, `membershipLinks`). The two that do not fit are writer-side or
-  already condemned: `stats()` belongs to scope eviction and the writer, and `fullyResident` is what
-  #981 deletes. One new step beside `ingest` — `mirror(entries, changes)` — is the whole seam.
+  `components`, `componentVersion`, `membershipLinks`). The one that does not fit is writer-side:
+  `stats()` belongs to scope eviction and the writer. One new step beside `ingest` —
+  `mirror(entries, changes)` — is the whole seam.
 - **[decision] One unit crosses the boundary:** the row index entry — #971's `RowEntry`, which is
   also the element of #977's row-list snapshot. A batch carries the writer's own `ReplicaChange`s
   plus the entries of the rows whose index moved. The reader classifies nothing and applies no

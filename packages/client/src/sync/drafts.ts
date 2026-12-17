@@ -9,7 +9,7 @@
  * position — so a created row's `put` precedes a later patch of it. **The batch
  * overlay outranks the capability**: `create` / `duplicate` seed the entity's
  * groups, membership verbs keep them current, and a read consults the overlay
- * before the live store so a later verb sees what the batch did rather than what
+ * before the replica so a later verb sees what the batch did rather than what
  * is materialized.
  */
 
@@ -225,11 +225,16 @@ export interface DraftDuplicateOptions extends EntityWriteOptions {
  * separately — a test seeds this one and captures the other.
  */
 export interface ActionReads {
-  /** Live `membership` rows for an entity id. */
+  /** Live `membership` rows for an entity id, from the replica. */
   memberships(entityId: string): Promise<readonly LiveMembership[]>;
-  /** The live row of `model`, or `null` when it is absent or another type. */
+  /**
+   * The live row of `model` from the local view — the replica overlay over the
+   * committed store, materializing carried components — or `null` when the row
+   * is absent or another type; the committed store is the fallback for a row
+   * the replica does not hold.
+   */
   entity(model: string, entityId: string): Promise<Entity | null>;
-  /** The `before` row of the entity's earliest unresolved conflict. */
+  /** The local-view `before` row of the entity's earliest unresolved conflict. */
   preSyncRow(entityId: string): Promise<Entity | null>;
   /**
    * The live targets of `(sourceId, as, type)` on the source row, or
@@ -242,7 +247,7 @@ export interface ActionReads {
     type: string,
     sourceId: string,
   ): Promise<readonly string[] | undefined>;
-  /** Live `grant` rows of a group, for the `last_grant` guard. */
+  /** Live `grant` rows of a group from the local view, for the `last_grant` guard. */
   grants(groupId: string): Promise<readonly LiveGrant[]>;
 }
 
@@ -330,7 +335,7 @@ type DraftIntent =
   | {
       /**
        * A patch of a platform row. Its value is atomic, so the write is the
-       * whole value: the resolver merges the patch over the committed one.
+       * whole value: the resolver merges the patch over the local view's value.
        */
       readonly kind: "system-patch";
       readonly component: EbbComponentKind;
@@ -1062,7 +1067,8 @@ const resolveGroupVerb = async (
 
 /**
  * A platform row patch, as the one whole-value write it has to be: the patch is
- * merged over the committed value, and a moved immutable key is refused here.
+ * merged over the local view's current value, and a moved immutable key is
+ * refused here.
  */
 const systemPatchCall = async (
   ctx: ResolveContext,

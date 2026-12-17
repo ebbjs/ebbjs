@@ -121,10 +121,13 @@ export interface Conflict {
   readonly holds: readonly ConflictHold[];
   /**
    * One state per losing subject, in the same order as
-   * {@link subjects}: the client's row before the sync, the server's row
-   * after it, and the positions that differ. An entity-scoped
-   * application reads this — the diff answers an entity-level question,
-   * while the slots only report overlapping positions.
+   * {@link subjects}: the client's local view before the sync, the
+   * server's committed row after it, and the positions that differ. An
+   * entity-scoped application reads this — the diff answers an
+   * entity-level question, while the slots only report overlapping
+   * positions. `after` is committed-only, so a local Action still pending
+   * on the subject is absent from it and the diff reports that write as
+   * removed.
    */
   readonly subjectStates: readonly ConflictSubjectStateView[];
   /** The losing Actions, oldest detection first. */

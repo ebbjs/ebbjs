@@ -562,7 +562,7 @@ describe("residency per row", () => {
     expect(client.replica.components("note/body")).toEqual([noteId]);
   });
 
-  it("keeps the value in the local store when the replica mirrors a write", async () => {
+  it("keeps the committed value in the local store after an applied write", async () => {
     const { client, storage } = harness(noteSchema);
     await seedNote(client);
 
@@ -576,21 +576,28 @@ describe("residency per row", () => {
 });
 
 // ---------------------------------------------------------------------------
-// The store-mirror rule (#943)
+// Local view over the committed store (#981)
 // ---------------------------------------------------------------------------
 
-describe("the store-mirror rule", () => {
+describe("local view over the committed store", () => {
   const note = defineModel("note", { title: e.string(), body: e.string() });
   const noteSchema = defineSchema({ models: { note }, version: 1 });
   const noteId = "note_1";
 
-  const row = (fields: Record<string, unknown>): Entity => ({
+  const mapNote = defineModel("note", {
+    title: e.string(),
+    body: defineComponent("note/body", e.map(e.string())),
+  });
+  const mapNoteSchema = defineSchema({ models: { note: mapNote }, version: 1 });
+
+  const mapNoteRow = (): Entity => ({
     id: noteId,
     model: "note",
     data: {
-      fields: Object.fromEntries(
-        Object.entries(fields).map(([name, value]) => [name, field(value, `u_${name}`)]),
-      ),
+      fields: {
+        title: field("One", "u_title"),
+        body: { map: { block_0: field("300 KB body", "u_body_block") } },
+      },
     },
     exists: true,
     created_hlc: makeHlc(10),
@@ -599,31 +606,11 @@ describe("the store-mirror rule", () => {
     last_gsn: 1,
   });
 
-  it("does not truncate the store row when a cold start names a removable component without reading its value", async () => {
-    const mapNote = defineModel("note", {
-      title: e.string(),
-      body: defineComponent("note/body", e.map(e.string())),
-    });
-    const mapNoteSchema = defineSchema({ models: { note: mapNote }, version: 1 });
+  it("keeps a nonresident removable component on the committed row while a local update shows in the local view", async () => {
     const storage = createMemoryAdapter();
-    const hlc = makeHlc(10);
     // `note/body` is a map-shaped component, so ADR 0007 makes its value
     // removable: the cold start names it on the entry and reads only the leaf.
-    await storage.entities.set({
-      id: noteId,
-      model: "note",
-      data: {
-        fields: {
-          title: field("One", "u_title"),
-          body: { map: { block_0: field("300 KB body", "u_body_block") } },
-        },
-      },
-      exists: true,
-      created_hlc: hlc,
-      updated_hlc: hlc,
-      deleted_hlc: null,
-      last_gsn: 1,
-    });
+    await storage.entities.set(mapNoteRow());
 
     const { client } = harness(mapNoteSchema, {}, storage);
     await client.hydrateReplica();
@@ -633,35 +620,70 @@ describe("the store-mirror rule", () => {
 
     await client.actions.run(({ note: notes }) => notes.update(noteId, { title: "Two" }));
 
-    const after = await storage.entities.get(noteId);
-    expect(after?.data.fields.title).toEqual(expect.objectContaining({ value: "Two" }));
-    expect(after?.data.fields.body).toEqual({
+    // The local view composes the optimistic leaf over the materialized base
+    // row; the committed store keeps its row until the echo.
+    const local = await client.readLocalEntity(noteId);
+    expect(local?.data.fields.title).toEqual(expect.objectContaining({ value: "Two" }));
+    expect(local?.data.fields.body).toEqual({
+      map: { block_0: expect.objectContaining({ value: "300 KB body" }) },
+    });
+    const stored = await storage.entities.get(noteId);
+    expect(stored?.data.fields.title).toEqual(expect.objectContaining({ value: "One" }));
+    expect(stored?.data.fields.body).toEqual({
       map: { block_0: expect.objectContaining({ value: "300 KB body" }) },
     });
   });
 
-  it("mirrors only when the replica covers every component the store row carries", async () => {
-    const { client, storage } = harness(noteSchema);
-    // The store's row is whole; the replica has never seen it, so a local patch
-    // only knows the component it writes. Mirroring that view would drop the
-    // body the store still carries.
-    await storage.entities.set(row({ title: "One", body: "300 KB body" }));
+  it("composes an optimistic merge over a nonresident removable map without writing the store", async () => {
+    const storage = createMemoryAdapter();
+    await storage.entities.set(mapNoteRow());
 
-    await client.actions.run(({ note: notes }) => notes.update(noteId, { title: "Two" }));
+    const { client } = harness(mapNoteSchema, {}, storage);
+    await client.hydrateReplica();
+    expect(client.replica.isComponentResident(noteId, "note/body")).toBe(false);
 
-    const stored = await storage.entities.get(noteId);
-    expect(stored?.data.fields.title).toEqual(expect.objectContaining({ value: "Two" }));
-    expect(stored?.data.fields.body).toEqual(expect.objectContaining({ value: "300 KB body" }));
+    await client.outbox.enqueue({
+      id: "act_local_body",
+      actor_id: "actor_1",
+      hlc: makeHlc(20),
+      gsn: 0,
+      updates: [
+        {
+          id: "u_local_body",
+          subject_id: noteId,
+          component: "note/body",
+          method: "merge",
+          data: { map: { block_1: field("local", "u_local_block_1") } },
+        },
+      ],
+    });
+
+    const local = await client.readLocalEntity(noteId);
+    expect(local?.data.fields.body).toEqual({
+      map: {
+        block_0: expect.objectContaining({ value: "300 KB body" }),
+        block_1: expect.objectContaining({ value: "local" }),
+      },
+    });
+    // The optimistic key lives only in the replica; the committed component
+    // still holds the base keys alone.
+    const stored = await storage.entities.readComponent(noteId, "note/body");
+    expect(stored).toEqual({
+      map: { block_0: expect.objectContaining({ value: "300 KB body" }) },
+    });
   });
 
-  it("mirrors an applied row whole into the store", async () => {
+  it("leaves the committed row untouched when an optimistic patch applies over an applied row", async () => {
     const { client, storage } = harness(noteSchema);
     await callApplyAction(client, put(1, noteId, "note", { title: "One", body: "300 KB body" }));
 
     await client.actions.run(({ note: notes }) => notes.update(noteId, { title: "Two" }));
 
+    expect((await client.readLocalEntity(noteId))?.data.fields.title).toEqual(
+      expect.objectContaining({ value: "Two" }),
+    );
     const stored = await storage.entities.get(noteId);
-    expect(stored?.data.fields.title).toEqual(expect.objectContaining({ value: "Two" }));
+    expect(stored?.data.fields.title).toEqual(expect.objectContaining({ value: "One" }));
     expect(stored?.data.fields.body).toEqual(expect.objectContaining({ value: "300 KB body" }));
   });
 });
@@ -989,5 +1011,113 @@ describe("a read that cannot supply a carried component fails loudly (#974)", ()
 
     expect(await client.note.get(noteId)).toBeNull();
     expect(client.replica.get(noteId)).toBeUndefined();
+  });
+
+  it("the pre-sync capture keeps the rows it could read when one row's component cannot load", async () => {
+    const { client, storage, written } = harness(noteSchema, { residencyTtlMs: 10 });
+    const createNote = async (title: string): Promise<string> => {
+      gsn += 1;
+      const before = written.length;
+      await client.actions.run(({ note: notes }) => {
+        notes.create({ title, body: { text: "hello" } }, { groups: ["g_1"] });
+      });
+      const created = written.slice(before);
+      for (const action of created) await callApplyAction(client, { ...action, gsn });
+      return created[0]!.updates.find((update) => updateModel(update) === "note")!.subject_id;
+    };
+    const readableId = await createNote("Readable");
+    const unreadableId = await createNote("Unreadable");
+    await waitFor(
+      () =>
+        !client.replica.isComponentResident(readableId, bodyComponentName) &&
+        !client.replica.isComponentResident(unreadableId, bodyComponentName),
+    );
+    const stored = storage.entities.readComponent.bind(storage.entities);
+    vi.spyOn(storage.entities, "readComponent").mockImplementation(async (id, component) =>
+      id === unreadableId && component === bodyComponentName ? undefined : stored(id, component),
+    );
+    // The unreadable row is at risk first, so a capture that aborts the pass
+    // would never reach the readable one.
+    const pending = (actionId: string, entityId: string, hlc: string): Action => ({
+      id: actionId,
+      actor_id: "actor_1",
+      hlc,
+      gsn: 0,
+      updates: [
+        {
+          id: `${actionId}_u`,
+          subject_id: entityId,
+          component: "note/title",
+          method: "replace",
+          data: { value: "Pending", update_id: `${actionId}_u`, hlc },
+        },
+      ],
+    });
+    await client.outbox.enqueue(
+      pending("act_unreadable", unreadableId, makeHlc(1_711_036_801_000)),
+    );
+    await client.outbox.enqueue(pending("act_readable", readableId, makeHlc(1_711_036_801_001)));
+    // The premise: that row's read really does fail, so the pass has to survive it.
+    await expect(client.readLocalEntity(unreadableId)).rejects.toBeInstanceOf(
+      MissingComponentError,
+    );
+
+    await (
+      client as unknown as { capturePreSyncSnapshots(id: string): Promise<void> }
+    ).capturePreSyncSnapshots("cu_1");
+
+    const captured = (
+      client as unknown as { preSyncCaptures: Map<string, Map<string, Entity>> }
+    ).preSyncCaptures.get("cu_1");
+    expect(captured?.has(readableId)).toBe(true);
+    expect(captured?.has(unreadableId)).toBe(false);
+  });
+
+  it("the pre-sync capture materializes a nonresident removable component into before", async () => {
+    const { client, written } = harness(noteSchema, { residencyTtlMs: 10 });
+    gsn += 1;
+    const before = written.length;
+    await client.actions.run(({ note: notes }) => {
+      notes.create({ title: "One", body: { text: "hello" } }, { groups: ["g_1"] });
+    });
+    const created = written.slice(before);
+    for (const action of created) await callApplyAction(client, { ...action, gsn });
+    const noteId = created[0]!.updates.find((update) => updateModel(update) === "note")!.subject_id;
+    await waitFor(() => !client.replica.isComponentResident(noteId, bodyComponentName));
+
+    const hlc = makeHlc(2_000_000_000_000);
+    await client.outbox.enqueue({
+      id: "act_pending_title",
+      actor_id: "actor_1",
+      hlc,
+      gsn: 0,
+      updates: [
+        {
+          id: "u_pending_title",
+          subject_id: noteId,
+          component: "note/title",
+          method: "replace",
+          data: { value: "Pending", update_id: "u_pending_title", hlc },
+        },
+      ],
+    });
+    expect(client.replica.isComponentResident(noteId, bodyComponentName)).toBe(false);
+
+    await (
+      client as unknown as { capturePreSyncSnapshots(id: string): Promise<void> }
+    ).capturePreSyncSnapshots("cu_1");
+
+    const captured = (
+      client as unknown as { preSyncCaptures: Map<string, Map<string, Entity>> }
+    ).preSyncCaptures
+      .get("cu_1")
+      ?.get(noteId);
+    // `before` is the local view: the pending title rides in the overlay, and
+    // the nonresident body is materialized through the store seam rather than
+    // skipped.
+    expect(captured?.data.fields.title).toEqual(expect.objectContaining({ value: "Pending" }));
+    expect(captured?.data.fields.body).toEqual({
+      map: { text: expect.objectContaining({ value: "hello" }) },
+    });
   });
 });

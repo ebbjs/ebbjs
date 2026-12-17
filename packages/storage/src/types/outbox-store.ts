@@ -61,10 +61,13 @@ export interface ConflictRemoteAction {
  * The before/after entity rows for one losing subject. `before` is the
  * row as the client had it immediately before the catch-up window was
  * applied: last-synced server state with its own unflushed writes
- * optimistically applied. `after` is the materialized row at detection,
- * once the inbound window has replaced the optimistic row with the
- * server's view. Both are structured-clone copies, not references into
- * the action log, so the comparison survives a reload and compaction.
+ * optimistically applied. `after` is the committed store's row at
+ * detection — the server's view with no optimistic overlay. It is not the
+ * row the client converges on: another pending local Action on the same
+ * subject is absent from it, so a `before`/`after` diff can name a write
+ * that is still queued as removed. Both are structured-clone copies, not
+ * references into the action log, so the comparison survives a reload and
+ * compaction.
  */
 export interface ConflictSubjectState {
   readonly subjectId: string;
@@ -101,8 +104,9 @@ export interface OutboxConflict {
   readonly subjects: readonly string[];
   /**
    * Full entity rows for each losing subject, in the same order as
-   * `subjects`. `after` is read as the materialized row at detection and
-   * is `null` only when replay yields no row.
+   * `subjects`. `after` is read from the committed store at detection —
+   * the server's row, never the client's converged view — and is `null`
+   * only when the store holds no row.
    */
   readonly subjectStates: readonly ConflictSubjectState[];
   /**

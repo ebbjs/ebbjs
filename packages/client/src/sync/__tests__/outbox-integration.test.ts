@@ -5,7 +5,7 @@
  * direct-POST write path:
  *
  * - every write funnels through `client.outbox` (enqueue + flush);
- * - the local cache reflects the write before the server echo;
+ * - the replica local view reflects the write before the server echo;
  * - an accepted write stays `acknowledged` until its own sync echo
  *   retires it, and a reload between ack and echo neither drops nor
  *   double-applies it;
@@ -503,8 +503,8 @@ describe("client.actions writes through the outbox", () => {
     return { client, storage, ...stub };
   };
 
-  it("create() is visible to a local read before the echo", async () => {
-    const { client } = mkSchemaClient();
+  it("create() is visible to a local read before the echo and absent from the store", async () => {
+    const { client, storage } = mkSchemaClient();
 
     await client.actions.create({
       entity: "todo",
@@ -515,38 +515,41 @@ describe("client.actions writes through the outbox", () => {
     const rows = await client.todo.query();
     expect(rows).toHaveLength(1);
     expect(rows[0]?.title).toBe("Ship");
+    expect(await storage.entities.query("todo")).toEqual([]);
     expect(client.outbox.size()).toBe(0);
   });
 
-  it("update() optimistically patches the local row", async () => {
+  it("update() optimistically patches the local row without writing the store", async () => {
     const { client, storage } = mkSchemaClient();
     await client.actions.create({
       entity: "todo",
       input: { title: "Ship", completed: false },
       groups: ["g_1"],
     });
-    const id = (await storage.entities.query("todo"))[0]!.id;
+    const id = (await client.todo.query())[0]!.id;
 
     await client.actions.update({ entity: "todo", id, patch: { completed: true } });
 
     const row = await client.readLocalEntity(id);
     expect(row?.data.fields.completed.value).toBe(true);
     expect(row?.data.fields.title.value).toBe("Ship");
+    expect(await storage.entities.get(id)).toBeNull();
   });
 
-  it("delete() optimistically tombstones the local row", async () => {
+  it("delete() optimistically tombstones the local row without writing the store", async () => {
     const { client, storage } = mkSchemaClient();
     await client.actions.create({
       entity: "todo",
       input: { title: "Ship", completed: false },
       groups: ["g_1"],
     });
-    const id = (await storage.entities.query("todo"))[0]!.id;
+    const id = (await client.todo.query())[0]!.id;
 
     await client.actions.delete({ entity: "todo", id });
 
     const row = await client.readLocalEntity(id);
     expect(row?.deleted_hlc).not.toBeNull();
+    expect(await storage.entities.get(id)).toBeNull();
   });
 });
 
@@ -593,7 +596,46 @@ describe("outbox rehydration across a simulated reload", () => {
 
     expect(clientB.outbox.size()).toBe(1);
     expect(clientB.replica.revision).toBe(revision);
+    expect(await storage.entities.get("todo_1")).toBeNull();
     expect((await clientB.readLocalEntity("todo_1"))?.data.fields.title.value).toBe("Hello");
+  });
+
+  it("reloads committed rows from the store and overlays the durable outbox without writing it", async () => {
+    const storage = createMemoryAdapter();
+    const failing = mkStubFetch([{ status: 500, body: "boom" }]);
+    const clientA = mkClient(failing.fn, storage);
+    await callApplyAction(clientA, { ...mkAction(), gsn: 1 });
+    const pending: Action = {
+      ...mkAction(),
+      id: "act_pending",
+      hlc: makeHlc(1_711_036_800_001),
+      updates: [
+        {
+          id: "u_pending_0",
+          subject_id: "todo_1",
+          component: "todo/title",
+          method: "replace",
+          data: {
+            value: "Pending",
+            update_id: "u_pending",
+            hlc: makeHlc(1_711_036_800_001),
+          },
+        },
+      ],
+    };
+    await expect(clientA.write([pending])).rejects.toThrow(/write failed: 500/);
+    expect((await storage.entities.get("todo_1"))?.data.fields.title.value).toBe("Hello");
+    clientA.close();
+
+    const reloaded = mkStubFetch();
+    const clientB = mkClient(reloaded.fn, storage);
+    await clientB.hydrateReplica();
+
+    // The committed row is rebuilt from the store; the durable outbox entry
+    // overlays it as the local view, still leaving the store committed-only.
+    expect((await storage.entities.get("todo_1"))?.data.fields.title.value).toBe("Hello");
+    expect((await clientB.readLocalEntity("todo_1"))?.data.fields.title.value).toBe("Pending");
+    expect(clientB.replica.isComponentResident("todo_1", "todo/title")).toBe(true);
   });
 });
 

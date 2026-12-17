@@ -4,8 +4,8 @@
  *
  * The read path under test is `client.<entity>.get(id)` and the accessors
  * it attaches: forward-one, forward-many, reverse, and the built-in
- * `groups`. Each must read the replica's adjacency index — not the async
- * storage shim — and `get` must hydrate the replica itself rather than
+ * `groups`. Each must read the replica's adjacency index — not the
+ * committed store — and `get` must hydrate the replica itself rather than
  * require a manual `hydrateReplica()`.
  *
  * Rows are seeded through the inbound Action funnel so the action log and

@@ -86,7 +86,6 @@ const readMethods = [
   "get",
   "base",
   "iterate",
-  "fullyResident",
   "read",
   "hold",
   "isComponentResident",
@@ -207,7 +206,7 @@ describe("read-model path ledger", () => {
     expect(ledger.replicaCalls["get"]).toBe(3);
   });
 
-  it("permission reads committed subjects, memberships and grants from the store", async () => {
+  it("permission reads the local view and queries the store only for out-of-scope fallbacks", async () => {
     const { client, ledger, seed } = mkClient();
     await seed(entityRow("todo_1", "todo", { title: "Ship" }));
     await seed(membershipRow("eg_1", "todo_1", "g_1"));
@@ -220,15 +219,20 @@ describe("read-model path ledger", () => {
       groupIds: ["g_1"],
     });
 
+    // Membership and grant fallback lookups still ask the store which rows
+    // exist, but the subject, its memberships and its grants are read whole
+    // from the replica: no row-envelope or component store reads.
     expect(ledger.storeQueryBy).toBe(2);
     expect(ledger.storeQuery).toBe(0);
     expect(ledger.storeGet).toBe(0);
-    expect(ledger.storeRowMeta).toBe(2);
-    expect(ledger.storeReadComponent).toBe(8);
-    expect(ledger.replicaReads).toBe(0);
+    expect(ledger.storeRowMeta).toBe(0);
+    expect(ledger.storeReadComponent).toBe(0);
+    expect(ledger.replicaCalls["get"]).toBe(2);
+    expect(ledger.replicaCalls["components"]).toBe(1);
+    expect(ledger.replicaCalls["membershipLinks"]).toBe(1);
   });
 
-  it("pre-sync capture keeps reading the durable pre-image row", async () => {
+  it("pre-sync capture reads the local view rather than the committed store", async () => {
     const { client, storage, ledger } = mkClient();
     const row = entityRow("todo_1", "todo", { title: "Before" });
     await storage.entities.set(row);
@@ -254,13 +258,15 @@ describe("read-model path ledger", () => {
       client as unknown as { capturePreSyncSnapshots(id: string): Promise<void> }
     ).capturePreSyncSnapshots("cu_1");
 
-    expect(ledger.storeGet).toBe(1);
+    expect(ledger.storeGet).toBe(0);
     expect(ledger.storeQueryBy).toBe(0);
     expect(ledger.storeQuery).toBe(0);
     expect(ledger.storeRowMeta).toBe(0);
     expect(ledger.storeComponentsOf).toBe(0);
     expect(ledger.storeReadComponent).toBe(0);
-    expect(ledger.replicaReads).toBe(0);
+    expect(ledger.replicaCalls["get"]).toBe(1);
+    expect(ledger.replicaCalls["carriedComponents"]).toBe(1);
+    expect(ledger.replicaCalls["isComponentResident"]).toBe(1);
   });
 
   it("conflict base reads the durable row from the store", async () => {
@@ -310,7 +316,7 @@ describe("read-model path ledger", () => {
     expect(ledger.replicaReads).toBe(0);
   });
 
-  it("write-provider entity reads a whole durable row from the store", async () => {
+  it("write-provider entity falls back to the committed store for an absent replica row", async () => {
     const { client, ledger } = mkClient();
     await client.hydrateReplica();
     resetLedger(ledger);
@@ -325,7 +331,7 @@ describe("read-model path ledger", () => {
     expect(ledger.storeRowMeta).toBe(0);
     expect(ledger.storeComponentsOf).toBe(0);
     expect(ledger.storeReadComponent).toBe(0);
-    expect(ledger.replicaReads).toBe(0);
+    expect(ledger.replicaCalls["get"]).toBe(1);
   });
 
   it("write-provider relationshipTargets reads the replica adjacency index", async () => {
@@ -356,7 +362,7 @@ describe("read-model path ledger", () => {
     expect(ledger.replicaCalls["membershipLinks"]).toBeGreaterThan(0);
   });
 
-  it("write-provider grants reads the replica grant index and rows", async () => {
+  it("write-provider grants reads the replica grant index and rows with a store fallback", async () => {
     const { client, ledger, seed } = mkClient();
     await seed(
       platformEntity("gm_1", "grant", {
@@ -370,8 +376,10 @@ describe("read-model path ledger", () => {
 
     await expect(client.actions.deleteMembership({ id: "gm_1" })).rejects.toBeInstanceOf(Error);
 
-    expect(ledger.storeGet).toBe(1);
-    expect(ledger.storeQueryBy).toBe(0);
+    // The grant index is queried for evicted/out-of-scope rows; the seeded
+    // grant itself is read from the replica.
+    expect(ledger.storeQueryBy).toBe(1);
+    expect(ledger.storeGet).toBe(0);
     expect(ledger.storeQuery).toBe(0);
     expect(ledger.storeRowMeta).toBe(0);
     expect(ledger.storeComponentsOf).toBe(0);

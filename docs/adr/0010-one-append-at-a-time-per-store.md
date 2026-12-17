@@ -88,10 +88,11 @@ writers whose component writes race.
   passed. Removing the read needs the watermark read inside the write's own
   transaction (the single-transaction append below), or the store ceasing to
   accept direct writes. Tracked by #1069.
-- The client still writes the row store outside the queue in one place:
-  `mirrorReplicaRows` calls `entities.set`. A queued append can still interleave
-  with it; this ADR does not close that path, and the queue is not the seam that
-  should swallow the whole `EntityStore`. Tracked by #981.
+- #981 deleted the client's last unqueued row-store write: `mirrorReplicaRows`,
+  which called `entities.set`. No production path writes the row store outside
+  the queue now. The store still accepts direct writes for adapter and test
+  use, so `writeComponents` and `appliedPosition` remain a non-queued entry;
+  closing that needs the single-transaction append below. Tracked by #1069.
 - Two tests force the interleaving and one covers rejection isolation, all in
   the shared adapter suite, so memory and IndexedDB cannot drift apart again.
   The ordering test asserts that no later append has written rows while one
@@ -120,9 +121,9 @@ writers whose component writes race.
   belongs to the store the two writers share, and the next caller — a second
   backfill, a seed, a repair — would reopen it.
 - _Wrapping `EntityStore` in the queue_: rejected. A queued append calls
-  `writeComponents`, so a queued store would wait on itself. The store needs a
-  non-queued entry, and that is what the client's mirror path still uses — the
-  gap above, kept on purpose.
+  `writeComponents`, so a queued store would wait on itself. The store keeps a
+  non-queued entry for direct adapter and test writes; #981 deleted the client
+  mirror path that used it, and #1069 takes the remaining gap.
 - _Leaving the tail repair in the client as separate reads_: rejected with the
   move to `readBase`. Composed by the client, the rebuild and the tail it
   ingests are two observations of a store another append can move between.

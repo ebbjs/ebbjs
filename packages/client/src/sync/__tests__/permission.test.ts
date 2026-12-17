@@ -989,6 +989,10 @@ describe("collectPermissionViolations — group bootstrap", () => {
       update("membership", "eg_1", "put", { entity_id: "todo_1", group_id: "g_new" }),
     );
     await client.write([created]);
+    // The bootstrap is optimistic only: the committed store has none of it.
+    expect(await client.storage.entities.get("g_new")).toBeNull();
+    expect(await client.storage.entities.get("gm_1")).toBeNull();
+    expect(await client.readLocalEntity("g_new")).not.toBeNull();
 
     const followUp = action(
       update("todo", "todo_2", "put", { title: "Ship again" }),

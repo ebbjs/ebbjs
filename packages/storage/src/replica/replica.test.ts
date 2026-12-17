@@ -4135,38 +4135,6 @@ describe("replica: residency from holds, not declarations (#943)", () => {
     }
   });
 
-  it("reports a row fully resident once every component it carries has a value", () => {
-    const replica = createReplica();
-    ingest(
-      replica,
-      put({
-        actionId: "a_1",
-        updateId: "u_1",
-        entityId: "note_1",
-        model: "note",
-        ms: 10,
-        fields: { title: leaf("One", "u_title", 10) },
-      }),
-      1,
-    );
-
-    const row = replica.get("note_1");
-    expect(row).toBeDefined();
-    expect(replica.fullyResident(row!)).toBe(true);
-
-    const absent = storedNote();
-    expect(replica.fullyResident(absent)).toBe(false);
-
-    // The replica's row is whole, but the store's copy carries a body it never
-    // installed: that component is not covered, so the store row is the one the
-    // mirror rule must refuse.
-    const wider = {
-      ...row!,
-      data: { fields: { ...row!.data.fields, body: leaf("body", "u_body", 10) } },
-    };
-    expect(replica.fullyResident(wider)).toBe(false);
-  });
-
   it("keeps every component a synced action applies, with no declaration to consult", () => {
     const replica = createReplica();
     ingest(
@@ -5338,7 +5306,7 @@ describe("replica: a write to a value not in memory (#976)", () => {
     expectTwinsAgree(resident, cold, from);
   });
 
-  it("does not apply an optimistic write over an absent value, so the mirror guard is not fooled", async () => {
+  it("does not apply an optimistic write over an absent value", async () => {
     const twins = await openTwins(
       docPut(map({ a: leaf("a", "u_a", 10), b: leaf("b", "u_b", 10) })),
     );
@@ -5350,9 +5318,6 @@ describe("replica: a write to a value not in memory (#976)", () => {
     expect(twins.cold.get("doc_1")?.updated_hlc).toBe(makeHlc(40));
     expect(twins.cold.isComponentResident("doc_1", "document/body")).toBe(false);
     expect(twins.cold.get("doc_1")?.data.fields.body).toBeUndefined();
-    const storeRow = twins.store.get("doc_1");
-    expect(storeRow).toBeDefined();
-    expect(twins.cold.fullyResident(storeRow!)).toBe(false);
     expect(twins.cold.changesSince(from.cold)[0]).toMatchObject({
       kind: "content",
       components: ["document/body"],

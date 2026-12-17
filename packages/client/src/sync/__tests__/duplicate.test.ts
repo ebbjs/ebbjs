@@ -191,11 +191,42 @@ describe("duplicate — field copy", () => {
     expect(componentOf(row!, "title")).toBe("Ship");
     expect(componentOf(row!, "completed")).toBe(false);
 
-    // Local materialization: the backup is readable immediately.
-    const copy = await storage.entities.get(id);
+    // Local materialization: the backup is readable immediately through the
+    // local view, yet absent from the committed store until its echo.
+    const copy = await client.readLocalEntity(id);
     expect(copy?.data?.fields?.["title"]?.value).toBe("Ship");
+    expect(await storage.entities.get(id)).toBeNull();
     // The source row is untouched.
     expect((await storage.entities.get("t_1"))?.data?.fields?.["title"]?.value).toBe("Ship");
+  });
+
+  it("copies a pending local edit over the committed row without writing the store", async () => {
+    const { client, storage, seen } = await mkClient();
+    await seedTodo(storage, "t_1", { title: "Committed", completed: false });
+    const hlc = makeHlc(1_711_036_800_010);
+    await client.outbox.enqueue({
+      id: "act_pending_edit",
+      actor_id: "actor_1",
+      hlc,
+      gsn: 0,
+      updates: [
+        {
+          id: "u_pending_edit",
+          subject_id: "t_1",
+          component: "todo/title",
+          method: "merge",
+          data: { value: "Local edit", update_id: "u_pending_edit", hlc },
+        },
+      ],
+    });
+    expect((await storage.entities.get("t_1"))?.data?.fields?.["title"]?.value).toBe("Committed");
+
+    const { id } = await client.actions.duplicateTodo({ id: "t_1" });
+
+    const [row] = rowsByModel(decodeFirstAction(actionRequests(seen)[0]!).updates, "todo");
+    expect(componentOf(row!, "title")).toBe("Local edit");
+    expect((await client.readLocalEntity(id))?.data?.fields?.["title"]?.value).toBe("Local edit");
+    expect(await storage.entities.get(id)).toBeNull();
   });
 
   it("preserves nested map values verbatim — run ids and field HLCs included", async () => {
@@ -220,7 +251,8 @@ describe("duplicate — field copy", () => {
     expect(content.data).toEqual({ map: { run_1: runField } });
 
     // The copy is an independent object graph, not an alias of the source.
-    const copied = await storage.entities.get(id);
+    expect(await storage.entities.get(id)).toBeNull();
+    const copied = await client.readLocalEntity(id);
     const copiedContent = copied?.data?.fields?.["content"];
     const copiedRun =
       copiedContent && "map" in copiedContent ? copiedContent.map["run_1"] : undefined;
@@ -241,7 +273,7 @@ describe("duplicate — field copy", () => {
 
     const { id } = await client.actions.duplicateTodo({ id: "t_1" });
 
-    const copy = await storage.entities.get(id);
+    const copy = await client.readLocalEntity(id);
     expect(copy?.data?.fields?.["title"]?.value).toBe("gone");
     expect(copy?.deleted_hlc).toBeNull();
   });
@@ -367,7 +399,8 @@ describe("duplicate — at: preSync", () => {
     const [put] = rowsByModel(decodeFirstAction(actionRequests(seen)[0]!).updates, "todo");
     expect(componentOf(put!, "title")).toBe("mine");
     expect(componentOf(put!, "completed")).toBe(true);
-    expect((await storage.entities.get(id))?.data?.fields?.["title"]?.value).toBe("mine");
+    expect((await client.readLocalEntity(id))?.data?.fields?.["title"]?.value).toBe("mine");
+    expect(await storage.entities.get(id)).toBeNull();
   });
 
   it("throws when no unresolved conflict references the id", async () => {
@@ -447,7 +480,12 @@ describe("duplicate({ at: preSync }) after an offline merge (#397)", () => {
     const unsubscribe = client.subscribe(["grp_1"], 0, () => {});
 
     await waitFor(async () => (await client.conflicts.list()).length > 0);
-    await waitFor(async () => (await client.storage.entities.get("todo_1")) !== null);
+    // The catch-up applied the peer's row to the committed store; the local
+    // edit stayed in the replica overlay and in the conflict's captured before.
+    await waitFor(
+      async () =>
+        (await client.storage.entities.get("todo_1"))?.data.fields.title.value === "Remote edit",
+    );
 
     const { id } = await client.actions.duplicateTodo({
       id: "todo_1",

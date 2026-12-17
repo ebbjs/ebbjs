@@ -1091,8 +1091,8 @@ describe("SyncClient group listing", () => {
     await waitFor(async () => (await client.readLocalEntity("post_1")) !== null);
     await tick();
 
-    // The base landed, and the optimistic row sits on top of it in both the
-    // replica and the async `entities` shim.
+    // The base landed, and the optimistic row sits on top of it in the
+    // replica's local view while the store keeps the committed base.
     expect((await client.storage.actions.getAll()).map((action) => action.id)).toContain(
       listingSeedActionId("g_1", "post_1"),
     );
