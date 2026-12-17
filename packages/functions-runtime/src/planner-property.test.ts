@@ -5,8 +5,9 @@
  * produce the same Updates and the same full Action.
  *
  * The generator covers what the writer decides: multi-entity batches, rows
- * created and then patched, related, or deleted in the same batch, and both
- * relationship cardinalities.
+ * created and then patched, related, or deleted in the same batch, both
+ * relationship cardinalities, and one-cardinality moves on created and stored
+ * rows.
  */
 
 import { describe, expect, it } from "vitest";
@@ -43,7 +44,7 @@ const GROUPS = ["g_alpha", "g_beta"] as const;
 const pick = <T>(rng: () => number, values: readonly T[]): T =>
   values[Math.floor(rng() * values.length)] as T;
 
-/** Generate one batch of 2–7 verbs over the fixture schema. */
+/** Generate one batch of 2–7 random verbs plus fixed move coverage. */
 const generateBatch = (rng: () => number): WriteVerb[] => {
   const verbs: WriteVerb[] = [];
   const created: string[] = [];
@@ -51,6 +52,29 @@ const generateBatch = (rng: () => number): WriteVerb[] => {
 
   const target = (): string =>
     created.length > 0 && rng() < 0.5 ? pick(rng, created) : pick(rng, STORED);
+
+  // A created row with a project that is then moved, and a stored row related
+  // twice (the host returns null in this transport, so its second relate must
+  // resolve through the first buffered relate).
+  const moveSource = `e_generated${(minted += 1)}`;
+  created.push(moveSource);
+  verbs.push(
+    {
+      verb: "create",
+      entity: "issue",
+      id: moveSource,
+      fields: {
+        title: `title-${minted}`,
+        done: false,
+        project: PROJECTS[0],
+        labels: [],
+      },
+      groups: [GROUPS[0]],
+    },
+    { verb: "relate", entity: "issue", id: moveSource, as: "project", target: PROJECTS[1] },
+    { verb: "relate", entity: "issue", id: STORED[0], as: "project", target: PROJECTS[0] },
+    { verb: "relate", entity: "issue", id: STORED[0], as: "project", target: PROJECTS[1] },
+  );
 
   const count = 2 + Math.floor(rng() * 6);
   for (let i = 0; i < count; i += 1) {
@@ -179,5 +203,30 @@ describe("planner property: client planner and ctx agree", () => {
       ),
     );
     expect(refersToCreated).toBe(true);
+  });
+
+  it("exercises one-cardinality moves on created and stored rows", () => {
+    const batches = SEEDS.map((seed) => generateBatch(mulberry32(seed)));
+    for (const verbs of batches) {
+      const created = verbs.find(
+        (verb): verb is Extract<WriteVerb, { verb: "create" }> =>
+          verb.verb === "create" && verb.fields.project !== undefined,
+      );
+      expect(created).toBeDefined();
+      expect(
+        verbs.some(
+          (verb) =>
+            verb.verb === "relate" &&
+            verb.id === created?.id &&
+            verb.as === "project" &&
+            verb.target !== created?.fields.project,
+        ),
+      ).toBe(true);
+
+      const storedRelates = verbs.filter(
+        (verb) => verb.verb === "relate" && verb.id === STORED[0] && verb.as === "project",
+      );
+      expect(storedRelates.length).toBeGreaterThanOrEqual(2);
+    }
   });
 });

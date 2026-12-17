@@ -3,7 +3,7 @@
  * resolve against, and the verbs that fill it.
  *
  * Every verb resolves through `@ebbjs/write`'s shared verb table and runs the
- * planner operation synchronously, so field validation, relationship
+ * planner operation as part of the call, so field validation, relationship
  * resolution, and the membership pre-flight fail at the offending call rather
  * than at return. The buffer goes out as exactly one Action — on
  * `ctx.commit()` or when the runner flushes a handler that returned — and is
@@ -76,7 +76,7 @@ export interface WriteSurface extends PreflightView {
     sourceId: string,
     as: string,
     targets: PointerTarget | readonly PointerTarget[],
-  ): void;
+  ): Promise<void>;
   unrelate(entity: string, sourceId: string, as: string, target?: PointerTarget): Promise<void>;
   /** Submit the buffered Updates as one Action and seal the buffer. */
   commit(): Promise<CommitOutcome>;
@@ -426,14 +426,16 @@ export const createWriteSurface = (options: WriteSurfaceOptions): WriteSurface =
     run(operationCallFor(schema, { verb: "delete", entity, id, groups: groupsOf(id) }));
   };
 
-  const relate = (
+  const relate = async (
     entity: string,
     sourceId: string,
     as: string,
     targets: PointerTarget | readonly PointerTarget[],
-  ): void => {
+  ): Promise<void> => {
     assertWritable();
     const schema = requireRegistry();
+    const rel = requireRelationship(schema, entity, as);
+    const type = rel.type ?? entity;
     const verb: RelateVerb = Array.isArray(targets)
       ? { verb: "relate", entity, id: sourceId, as, targets, groups: groupsOf(sourceId) }
       : {
@@ -444,11 +446,22 @@ export const createWriteSurface = (options: WriteSurfaceOptions): WriteSurface =
           target: targets as PointerTarget,
           groups: groupsOf(sourceId),
         };
-    // `relate` is synchronous and cannot read the source row, so it carries no
-    // resolution: it writes presence for its targets and tombstones nothing. A
-    // one-cardinality move's tombstone needs the live target, which only a
-    // surface that can read the row (the client's planner) supplies.
-    run(operationCallFor(schema, verb));
+    const plan = (liveTargets: readonly string[] | undefined): OperationCall | undefined =>
+      operationCallFor(schema, verb, {
+        ...UNRESOLVED,
+        groupsOf,
+        targetsOf: () => liveTargets,
+      });
+    // Only a one-cardinality relate moves an edge and reads the live target;
+    // a many-cardinality relate is an add. Validate the call before that
+    // read, and keep presence-only when the source view is null.
+    let liveTargets: readonly string[] | undefined;
+    if (rel.sourceCardinality === "one") {
+      plan(undefined);
+      const view = await read(sourceId);
+      liveTargets = view === null ? undefined : linkTargets(view, as, type);
+    }
+    run(plan(liveTargets));
   };
 
   const unrelate = async (

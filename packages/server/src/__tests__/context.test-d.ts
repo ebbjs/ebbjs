@@ -19,8 +19,11 @@ describe("Context types", () => {
 
       ctx.update("ticket", created.id, { title: "Patched" }, { validate: true });
       ctx.delete("comment", "e_1");
-      ctx.relate("ticket", created.id, "comments", "e_2");
-      ctx.relate("ticket", created.id, "comments", ["e_2", "e_3"]);
+      expectTypeOf(ctx.relate("ticket", created.id, "comments", "e_2")).toEqualTypeOf<
+        Promise<void>
+      >();
+      await ctx.relate("ticket", created.id, "comments", "e_2");
+      await ctx.relate("ticket", created.id, "comments", ["e_2", "e_3"]);
       // A target names the edge's key; no target clears the accessor, which
       // reads the source row through `get`.
       expectTypeOf(ctx.unrelate("ticket", created.id, "comments", "e_2")).toEqualTypeOf<

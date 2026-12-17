@@ -7,17 +7,20 @@
  * commit) and the `ctx` path (the buffered verbs).
  */
 
-import type { Update } from "@ebbjs/core";
+import { isRowCreate, linkTargets, type Update } from "@ebbjs/core";
 import {
   call,
   commit,
   operationCallFor,
   type CommitCapability,
+  type OpContext,
+  type OperationCall,
   type WriteVerb,
 } from "@ebbjs/write";
 import { registryFrom, type IdSequence } from "@ebbjs/functions-protocol/testing";
 
 import type { Context } from "../index.ts";
+import { createOverlay } from "../overlay.ts";
 
 export {
   fixtureNames,
@@ -51,10 +54,71 @@ export const planWithClient = async (
       return { rejected: [] };
     },
   };
-  const planned = calls.flatMap((verb) => {
-    const entry = operationCallFor(registry, verb);
-    return entry === undefined ? [] : [call(entry.operation, entry.input)];
+
+  // Resolve relationship verbs against the state earlier verbs in this batch
+  // build up, the same live set the runtime reads through its overlay. The
+  // fold stays independent of `createWriteSurface` so a resolution drift on
+  // either side of the parity test turns it red. Each operation is dry-run
+  // with a separate id seam to advance that state; the real batch still
+  // consumes `ids` once in `commit`.
+  const buffered = new Map<string, Update[]>();
+  const models = new Map<string, string>();
+  const groupsByEntity = new Map<string, Set<string>>();
+  const overlay = createOverlay({
+    updatesFor: (id) => buffered.get(id) ?? [],
+    modelOf: (id) => models.get(id),
+    readHost: async () => null,
   });
+  const groupsOf = (entityId: string): readonly string[] => [
+    ...(groupsByEntity.get(entityId) ?? []),
+  ];
+  let dryTick = 0;
+  const dryContext: OpContext = {
+    registry,
+    actorId,
+    ids: {
+      updateId: () => `u_state${(dryTick += 1)}`,
+      hlc: () => String(111690000000000000n + BigInt((dryTick += 1))),
+      newId: (prefix: string) => `${prefix}_state${(dryTick += 1)}`,
+    },
+  };
+
+  const planned: OperationCall[] = [];
+  for (const verb of calls) {
+    const rel =
+      verb.verb === "relate" || verb.verb === "unrelate"
+        ? registry.getRelationship(verb.entity, verb.as)
+        : undefined;
+    // The verbs the runtime resolves against the live set: a one-cardinality
+    // relate and an unrelate that clears the accessor.
+    const needsLiveSet =
+      rel !== undefined &&
+      ((verb.verb === "relate" && rel.sourceCardinality === "one") ||
+        (verb.verb === "unrelate" && verb.target === undefined));
+    let liveTargets: readonly string[] | undefined;
+    if (needsLiveSet) {
+      const view = await overlay.read(verb.id);
+      liveTargets = view === null ? undefined : linkTargets(view, verb.as, rel.type ?? verb.entity);
+    }
+    const entry = operationCallFor(registry, verb, {
+      groupsOf,
+      targetsOf: () => liveTargets,
+    });
+    if (entry === undefined) continue;
+    const result = entry.operation(dryContext, entry.input);
+    for (const update of result.updates) {
+      const held = buffered.get(update.subject_id);
+      if (held === undefined) buffered.set(update.subject_id, [update]);
+      else held.push(update);
+      if (isRowCreate(update)) models.set(update.subject_id, update.model);
+    }
+    if (verb.verb === "create") {
+      const held = groupsByEntity.get(verb.id) ?? new Set<string>();
+      for (const group of verb.groups) held.add(group);
+      groupsByEntity.set(verb.id, held);
+    }
+    planned.push(call(entry.operation, entry.input));
+  }
   await commit(planned, capability);
   return updates;
 };
@@ -91,7 +155,7 @@ export const applyVerb = async (ctx: Context, verb: WriteVerb): Promise<void> =>
           : verb.target === undefined
             ? []
             : pointerOf(verb.target);
-      ctx.relate(verb.entity, verb.id, verb.as, target);
+      await ctx.relate(verb.entity, verb.id, verb.as, target);
       return;
     }
     case "unrelate":

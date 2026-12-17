@@ -176,7 +176,7 @@ describe("ctx.relate / ctx.unrelate", () => {
     const host = fakeHost();
     const ctx = testContext(host);
 
-    ctx.relate("issue", "e_issue1", "project", "e_proj1");
+    await ctx.relate("issue", "e_issue1", "project", "e_proj1");
     await ctx.unrelate("issue", "e_issue1", "project");
     await ctx.commit();
 
@@ -196,7 +196,7 @@ describe("ctx.relate / ctx.unrelate", () => {
     const host = fakeHost();
     const ctx = testContext(host);
 
-    ctx.relate("issue", "e_issue1", "labels", ["e_l1", "e_l2"]);
+    await ctx.relate("issue", "e_issue1", "labels", ["e_l1", "e_l2"]);
     await ctx.unrelate("issue", "e_issue1", "labels");
     await ctx.commit();
 
@@ -217,7 +217,7 @@ describe("ctx.relate / ctx.unrelate", () => {
     });
     const ctx = testContext(host);
 
-    ctx.relate("issue", "e_issue1", "labels", ["e_l3"]);
+    await ctx.relate("issue", "e_issue1", "labels", ["e_l3"]);
     await ctx.commit();
 
     const [action] = host.commits as { updates: Update[] }[];
@@ -229,7 +229,7 @@ describe("ctx.relate / ctx.unrelate", () => {
     expect(host.calls.filter((call) => call.op === "get")).toHaveLength(0);
   });
 
-  it("adds a one-cardinality target without moving the readable edge", async () => {
+  it("moves a one-cardinality edge on a readable row as one combined Update", async () => {
     const host = fakeHost({
       e_issue1: hostRow("e_issue1", "issue", {
         link: { project: { issue: { e_proj1: true } } },
@@ -237,16 +237,81 @@ describe("ctx.relate / ctx.unrelate", () => {
     });
     const ctx = testContext(host);
 
-    ctx.relate("issue", "e_issue1", "project", "e_proj2");
+    await ctx.relate("issue", "e_issue1", "project", "e_proj2");
     await ctx.commit();
 
     const [action] = host.commits as { updates: Update[] }[];
-    // The documented v1 gap: this `relate` is synchronous, so it cannot read
-    // the source row and writes presence only — no tombstone for e_proj1.
-    // Closing the gap (a one-cardinality move as one Update) needs the async
-    // `ctx` port; until then a caller that must move an edge unrelates first.
+    // The move is one Update: the previous key's tombstone and the new key's
+    // presence are one merged position set on the source.
+    expect(action!.updates).toHaveLength(1);
+    expect(action!.updates[0]).toMatchObject({
+      subject_id: "e_issue1",
+      component: "ebb/link",
+      method: "merge",
+    });
+    const leaves = linkLeaves(action!.updates);
+    expect(leaves).toHaveLength(2);
+    expect(leaves).toEqual(
+      expect.arrayContaining([
+        { as: "project", type: "issue", targetId: "e_proj1", value: null },
+        { as: "project", type: "issue", targetId: "e_proj2", value: true },
+      ]),
+    );
+  });
+
+  it("moves a one-cardinality edge created earlier in the invocation through the overlay", async () => {
+    const host = fakeHost();
+    const ctx = testContext(host);
+
+    ctx.create(
+      "issue",
+      { title: "Ship", done: false, project: "e_proj1" },
+      { id: "e_issue1", groups: ["g_1"] },
+    );
+    await ctx.relate("issue", "e_issue1", "project", "e_proj2");
+    await ctx.commit();
+
+    const [action] = host.commits as { updates: Update[] }[];
+    const linkUpdates = action!.updates.filter(
+      (update) => isComponentUpdate(update) && update.component === "ebb/link",
+    );
+    // One create pointer Update, then one combined move Update.
+    expect(linkUpdates).toHaveLength(2);
+    const [move] = linkUpdates.slice(-1);
+    expect(linkLeaves([move!])).toEqual(
+      expect.arrayContaining([
+        { as: "project", type: "issue", targetId: "e_proj1", value: null },
+        { as: "project", type: "issue", targetId: "e_proj2", value: true },
+      ]),
+    );
+    expect(host.calls.filter((call) => call.op === "get")).toHaveLength(0);
+  });
+
+  it("keeps a one-cardinality relate presence-only when the source has no live edge", async () => {
+    const host = fakeHost({
+      e_issue1: hostRow("e_issue1", "issue", { title: "Ship" }),
+    });
+    const ctx = testContext(host);
+
+    await ctx.relate("issue", "e_issue1", "project", "e_proj1");
+    await ctx.commit();
+
+    const [action] = host.commits as { updates: Update[] }[];
     expect(linkLeaves(action!.updates)).toEqual([
-      { as: "project", type: "issue", targetId: "e_proj2", value: true },
+      { as: "project", type: "issue", targetId: "e_proj1", value: true },
+    ]);
+  });
+
+  it("keeps a one-cardinality relate presence-only when the source is unreadable", async () => {
+    const host = fakeHost();
+    const ctx = testContext(host);
+
+    await ctx.relate("issue", "e_issue1", "project", "e_proj1");
+    await ctx.commit();
+
+    const [action] = host.commits as { updates: Update[] }[];
+    expect(linkLeaves(action!.updates)).toEqual([
+      { as: "project", type: "issue", targetId: "e_proj1", value: true },
     ]);
   });
 
@@ -289,11 +354,18 @@ describe("ctx.relate / ctx.unrelate", () => {
     );
   });
 
-  it("refuses an undeclared relationship and the built-in membership accessor", () => {
-    const ctx = testContext(fakeHost());
+  it("refuses malformed relates before reading the source row", async () => {
+    const host = fakeHost();
+    const ctx = testContext(host);
 
-    expect(() => ctx.relate("issue", "e_issue1", "bogus", "e_x")).toThrow(EntityValidationError);
-    expect(() => ctx.relate("issue", "e_issue1", "groups", "g_1")).toThrow(/built-in/);
+    await expect(ctx.relate("issue", "e_issue1", "bogus", "e_x")).rejects.toThrow(
+      EntityValidationError,
+    );
+    await expect(ctx.relate("issue", "e_issue1", "groups", "g_1")).rejects.toThrow(/built-in/);
+    await expect(ctx.relate("issue", "e_issue1", "project", ["e_p1", "e_p2"])).rejects.toThrow(
+      /one-cardinality relationship "project" takes one target/,
+    );
+    expect(host.calls.filter((call) => call.op === "get")).toHaveLength(0);
   });
 });
 
@@ -339,7 +411,9 @@ describe("ctx.commit", () => {
       WritesCommittedError,
     );
     expect(() => ctx.create("issue", ISSUE, { groups: ["g_1"] })).toThrow(WritesCommittedError);
-    expect(() => ctx.relate("issue", "e_issue1", "project", "e_p1")).toThrow(WritesCommittedError);
+    await expect(ctx.relate("issue", "e_issue1", "project", "e_p1")).rejects.toThrow(
+      WritesCommittedError,
+    );
   });
 
   it("refuses an Action naming a subject type the schema does not know", async () => {

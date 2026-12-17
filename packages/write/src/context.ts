@@ -69,16 +69,19 @@ export interface ContextBase<Entity extends string = string> {
   /** Soft-delete an existing row. */
   delete(entity: Entity, id: string): void;
   /**
-   * Link a relationship. One-cardinality relationships take a single target;
-   * a many-cardinality relationship takes the whole set the call carries. The
-   * edge is a key on the source row, so each target is one `ebb/link` key.
+   * Link a relationship. One-cardinality relationships take a single target
+   * and move the edge: the source row is read through `get` (including this
+   * invocation's buffered writes) to learn the live target, so one Update
+   * tombstones the previous key and writes the new one. A many-cardinality
+   * relationship takes the targets the call adds and needs no read. The edge
+   * is a key on the source row, so each target is one `ebb/link` key.
    */
   relate(
     entity: Entity,
     sourceId: string,
     as: string,
     target: RelationshipTarget | readonly RelationshipTarget[],
-  ): void;
+  ): Promise<void>;
   /**
    * Remove a relationship. `target` names the edge's key, for either
    * cardinality. With no target the call clears the accessor, which reads the
