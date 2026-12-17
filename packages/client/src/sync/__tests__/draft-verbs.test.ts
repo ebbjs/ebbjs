@@ -11,6 +11,7 @@ import { describe, expect, it } from "vitest";
 import { Type } from "@sinclair/typebox";
 import {
   decodeSync,
+  EBB_MODEL_NAME,
   isComponentUpdate,
   makeHlc,
   type Action,
@@ -846,6 +847,51 @@ describe("drafts — membership.update / membership.delete", () => {
 
     const error = await client.actions
       .removeMember({ memberId: "gm_1" })
+      .catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ActionRejectedError);
+    expect((error as ActionRejectedError).rejections.map((rejection) => rejection.reason)).toEqual([
+      "last_grant",
+    ]);
+    expect(actionCalls(seen)).toHaveLength(0);
+  });
+
+  it("membership.update refuses the group's last capable member from a pending local grant", async () => {
+    const { client, storage, seen } = await mkClient();
+    const hlc = makeHlc(1_711_036_800_010);
+    await client.outbox.enqueue({
+      id: "act_pending_grant",
+      actor_id: "actor_1",
+      hlc,
+      gsn: 0,
+      updates: [
+        {
+          id: "u_pending_grant_create",
+          subject_id: "gm_1",
+          model: EBB_MODEL_NAME,
+          method: "create",
+          hlc,
+          data: null,
+        },
+        {
+          id: "u_pending_grant",
+          subject_id: "gm_1",
+          component: "ebb/grant",
+          method: "replace",
+          data: {
+            value: { group_id: "g_1", actor_id: "actor_1", permissions: ["ebb/grant.*"] },
+            update_id: "u_pending_grant",
+            hlc,
+          },
+        },
+      ],
+    });
+    // The grant is only optimistically applied to the replica, never mirrored
+    // into the committed store.
+    expect(await storage.entities.get("gm_1")).toBeNull();
+
+    const error = await client.actions
+      .demoteMember({ memberId: "gm_1" })
       .catch((err: unknown) => err);
 
     expect(error).toBeInstanceOf(ActionRejectedError);

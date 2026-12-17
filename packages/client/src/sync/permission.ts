@@ -440,15 +440,20 @@ const readLocalMemberships = async (
 };
 
 /**
- * Grant rows from the local view. The replica index covers every row the
- * replica holds, including optimistic ones; the committed store's grant index
- * adds evicted/out-of-scope rows the replica never knew. A row the replica
- * holds wins over the committed copy.
+ * Grant rows from the local view, for the permission pass and the draft
+ * `last_grant` guard. The replica index covers every row the replica holds,
+ * including optimistic ones; the committed store's grant index adds
+ * evicted/out-of-scope rows the replica never knew. A row the replica holds
+ * wins over the committed copy.
  */
-const localGrantRows = async (view: LocalView): Promise<readonly Entity[]> => {
+export const readLocalGrants = async (
+  replica: Replica,
+  storage: StorageAdapter,
+): Promise<readonly Entity[]> => {
+  const view: LocalView = { storage, replica };
   const ids = new Set([
-    ...view.replica.components(ebbComponent("grant")),
-    ...(await view.storage.entities.queryByComponent(ebbComponent("grant"))),
+    ...replica.components(ebbComponent("grant")),
+    ...(await storage.entities.queryByComponent(ebbComponent("grant"))),
   ]);
   const rows: Entity[] = [];
   for (const id of ids) {
@@ -457,15 +462,6 @@ const localGrantRows = async (view: LocalView): Promise<readonly Entity[]> => {
   }
   return rows;
 };
-
-/**
- * Grant rows of every group for the draft `last_grant` guard, read from the
- * replica local view with the committed store as the evicted-row fallback.
- */
-export const readLocalGrants = (
-  replica: Replica,
-  storage: StorageAdapter,
-): Promise<readonly Entity[]> => localGrantRows({ storage, replica });
 
 /**
  * The local-view half of {@link RuleInputs}, shared by the write path and the
@@ -1090,7 +1086,7 @@ const mergeLocalMemberships = async (
   cached: Map<string, readonly string[]>,
   ctx: PermissionContext,
 ): Promise<void> => {
-  for (const row of await localGrantRows(localViewOf(ctx))) {
+  for (const row of await readLocalGrants(ctx.replica, ctx.storage)) {
     if (row.deleted_hlc !== null) continue;
     if (systemValueField(row, "grant", "actor_id") !== ctx.actorId) continue;
     const groupId = asString(systemValueField(row, "grant", "group_id"));
@@ -1205,14 +1201,14 @@ export async function queryEntityPermission(
       ? row.data?.fields?.[name]?.value
       : (systemValueField(row, kind, name) ?? undefined),
   );
+  const groupSetFor = async (entityId: string): Promise<readonly string[]> =>
+    (await readLocalMemberships(view, entityId)).map((m) => m.groupId);
   const resolution = await resolveRule(kind, row.model, id, verb, NO_WRITTEN, {
     ...inputs,
     resolveModel: async (entityId) => (await inputs.exists(entityId))?.model ?? null,
     // The query path reads the same local view, so both sources agree.
-    groupSetFor: async (entityId) =>
-      (await readLocalMemberships(view, entityId)).map((m) => m.groupId),
-    filedGroupSetFor: async (entityId) =>
-      (await readLocalMemberships(view, entityId)).map((m) => m.groupId),
+    groupSetFor,
+    filedGroupSetFor: groupSetFor,
   });
   const decision = decideRule(
     resolution,

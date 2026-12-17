@@ -106,8 +106,8 @@ const mkUser = (id: string, name: string): ReplicaRow => mkRow(id, "user", { nam
 let seedPosition = 0;
 
 /**
- * Apply a row to the client's replica, then write it to the shim.
- * `useQuery` reads the replica, so a shim-only row is invisible; the write uses
+ * Apply a row to the client's replica, then write it to the committed store.
+ * `useQuery` reads the replica, so a store-only row is invisible; the write uses
  * the same Action / Update path the client's writes do.
  *
  * `@ebbjs/client`'s sync tests have the same helper (`seedReplicaRow`), but the

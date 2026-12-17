@@ -13,6 +13,13 @@ A client's local copy of the groups it is subscribed to. It owns the action log
 (the history) and the materialized entities (the current state).
 _Avoid_: read model, store, cache, local database
 
+**Local view**:
+The row a local check reads: the replica's composed row — committed base plus
+any optimistic overlay, with carried components materialized through the store
+seam — falling back to the committed store when the replica does not hold the
+id. The committed store itself stays committed-only.
+_Avoid_: mirror, shim, cache
+
 **Action**:
 A batch of Updates submitted as one unit; the unit of sync, permission, and
 delivery.
