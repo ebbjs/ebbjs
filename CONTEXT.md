@@ -114,6 +114,18 @@ writer claim decides who writes the store, a hold decides who keeps a value
 _Resident_. The method keeps the name because #985 fixed the interface.
 _Avoid_: lock, ownership, lease, leader
 
+**Write unit**:
+One queued write an adapter commits as a whole: on IndexedDB one readwrite
+transaction over every store the write touches, and in memory the bare store
+calls ordered by the write queue (ADR 0010). An append's log entry, component
+rows and indices, applied position and tail repair are one write unit.
+_Avoid_: transaction, batch
+
+**Write scope**:
+The adapter-owned handle a write unit passes through the store operations that
+join it, carrying the unit's transaction on IndexedDB and absent in memory.
+_Avoid_: context, handle
+
 ### Presence
 
 **Presence**:

@@ -1582,12 +1582,13 @@ export class SyncClient<
    * both use this: the store is unscoped and holds every applied row.
    */
   private async hydrateReplicaFromStore(forceLoad = false): Promise<StoreHydration> {
-    // The log append and the row-store write are separate durable writes, so a
-    // crash can leave the log ahead of the store. The writer repairs that gap
-    // in the same queued member as the observation, before the replica ingests
-    // the tail, so no published revision outruns the components it names
-    // (#970 / #1063). Re-applying an already-applied Update is a no-op under
-    // the store's merge rule.
+    // On IndexedDB an append lands the log entry, component writes and applied
+    // position in one transaction; the memory adapter's steps and a store
+    // written before #1069 can still leave the log ahead of the store. The
+    // writer repairs that gap in the same queued member as the observation,
+    // before the replica ingests the tail, so no published revision outruns
+    // the components it names (#970 / #1063). Re-applying an already-applied
+    // Update is a no-op under the store's merge rule.
     const base = await this.storage.readBase({
       readValue: (component) => this.readsComponentOnColdStart(component),
       repair: this.writingStore()

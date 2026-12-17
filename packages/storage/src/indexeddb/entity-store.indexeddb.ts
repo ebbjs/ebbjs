@@ -4,7 +4,6 @@ import { EBB_COMPONENTS, fieldComponent, type Entity, type FieldValue } from "@e
 import type { RowEntry } from "../replica/row-index";
 import type {
   ComponentWrite,
-  EntityStore,
   MembershipLink,
   RebuildRowsOptions,
   RebuiltRows,
@@ -12,6 +11,12 @@ import type {
   RowMeta,
   WriteComponentsOptions,
 } from "../types/entity-store";
+import type { ScopedEntityStore, WriteUnit } from "../internal/write-unit";
+import {
+  abortWriteTransaction,
+  openWriteTransaction,
+  type IndexedDBWriteScope,
+} from "./write-scope.indexeddb";
 import {
   componentOfWrite,
   entityOfRowState,
@@ -126,32 +131,18 @@ const setRowIn = async (tx: Tx<"readwrite">, entity: Entity): Promise<void> => {
  * the same transaction as the durable `appliedPosition` counter, so the
  * per-component store is current before a revision is published.
  */
-export const createIndexedDBEntityStore = (db: IDBPDatabase<EbbDBSchema>): EntityStore => {
-  /**
-   * A readwrite transaction over the row, component, adjacency and sequence
-   * stores. `sequence` carries the durable applied position the batch writes.
-   */
-  const writeTx = () => {
-    const tx = db.transaction(["rows", "components", "relationships", "sequence"], "readwrite");
-    // Observe an abort rejection here too, so a failed write surfaces its own
-    // error rather than leaving a second unhandled rejection.
-    void tx.done.catch(() => {});
-    return tx;
-  };
-
+export const createIndexedDBEntityStore = (
+  db: IDBPDatabase<EbbDBSchema>,
+): ScopedEntityStore<IndexedDBWriteScope> => {
   /** Run one readwrite unit, aborting it together when any write fails. */
   const withWriteTx = async <T>(run: (tx: Tx<"readwrite">) => Promise<T>): Promise<T> => {
-    const tx = writeTx();
+    const tx = openWriteTransaction(db, ["rows", "components", "relationships", "sequence"]);
     try {
       const result = await run(tx);
       await tx.done;
       return result;
     } catch (error) {
-      try {
-        tx.abort();
-      } catch {
-        // Already finished; surface the original failure.
-      }
+      await abortWriteTransaction(tx);
       throw error;
     }
   };
@@ -160,122 +151,120 @@ export const createIndexedDBEntityStore = (db: IDBPDatabase<EbbDBSchema>): Entit
     await withWriteTx((tx) => setRowIn(tx, entity));
   };
 
-  const writeComponentWrites = async (
+  const applyWritesIn = async (
+    tx: Tx<"readwrite">,
     writes: readonly ComponentWrite[],
     options?: WriteComponentsOptions,
   ): Promise<void> => {
     const position = options?.appliedPosition;
     const versionOf = options?.versionOf;
-    if (writes.length === 0 && position === undefined) return;
-    await withWriteTx(async (tx) => {
-      const rows = tx.objectStore("rows");
-      const components = tx.objectStore("components");
+    const rows = tx.objectStore("rows");
+    const components = tx.objectStore("components");
 
-      // Group by row so one batch page reads each row envelope and component
-      // once and writes its final state once, rather than paying a round trip
-      // per Update. Observers only ever see the state before or after the
-      // batch; a row's final index movement is its initial→final diff.
-      const order: string[] = [];
-      const byRow = new Map<string, ComponentWrite[]>();
-      for (const write of writes) {
-        const id = write.update.subject_id;
-        const group = byRow.get(id);
-        if (group === undefined) {
-          byRow.set(id, [write]);
-          order.push(id);
-        } else {
-          group.push(write);
-        }
+    // Group by row so one batch page reads each row envelope and component
+    // once and writes its final state once, rather than paying a round trip
+    // per Update. Observers only ever see the state before or after the
+    // batch; a row's final index movement is its initial→final diff.
+    const order: string[] = [];
+    const byRow = new Map<string, ComponentWrite[]>();
+    for (const write of writes) {
+      const id = write.update.subject_id;
+      const group = byRow.get(id);
+      if (group === undefined) {
+        byRow.set(id, [write]);
+        order.push(id);
+      } else {
+        group.push(write);
+      }
+    }
+
+    for (const id of order) {
+      const group = byRow.get(id) as ComponentWrite[];
+      const touched = new Set<string>();
+      for (const write of group) {
+        const named = componentOfWrite(write.update);
+        if (named !== null) touched.add(named);
       }
 
-      for (const id of order) {
-        const group = byRow.get(id) as ComponentWrite[];
-        const touched = new Set<string>();
-        for (const write of group) {
-          const named = componentOfWrite(write.update);
-          if (named !== null) touched.add(named);
-        }
-
-        const initialMeta = (await rows.get(id)) ?? null;
-        let currentMeta: RowMeta | null = initialMeta;
-        const initialComponents = new Map<string, FieldValue | undefined>();
-        const currentComponents = new Map<string, FieldValue | undefined>();
-        for (const component of touched) {
-          const record = await components.get([id, component]);
-          initialComponents.set(component, record?.value);
-          currentComponents.set(component, record?.value);
-        }
-
-        let changed = false;
-        for (const write of group) {
-          const named = componentOfWrite(write.update);
-          const previousValue = named === null ? undefined : currentComponents.get(named);
-          const planned = planComponentWrite(currentMeta, named, previousValue, write, versionOf);
-          if (planned === null) continue;
-          changed = true;
-          currentMeta = planned.meta;
-          if (planned.component !== null) {
-            currentComponents.set(
-              planned.component,
-              planned.value === null ? undefined : planned.value,
-            );
-          }
-        }
-        if (!changed || currentMeta === null) continue;
-
-        const need = indexNeedFor(initialMeta, currentMeta, touched);
-        for (const [component, needed] of [
-          [EBB_COMPONENTS.link, need.link],
-          [EBB_COMPONENTS.membership, need.membership],
-        ] as const) {
-          if (!needed || currentComponents.has(component)) continue;
-          const record = await components.get([id, component]);
-          initialComponents.set(component, record?.value);
-          currentComponents.set(component, record?.value);
-        }
-
-        const indexDelta = need.needed
-          ? indexDeltaFor(
-              id,
-              currentMeta.model,
-              {
-                deletedHlc: initialMeta?.deleted_hlc ?? null,
-                link: initialComponents.get(EBB_COMPONENTS.link),
-                membership: initialComponents.get(EBB_COMPONENTS.membership),
-              },
-              {
-                deletedHlc: currentMeta.deleted_hlc,
-                link: currentComponents.get(EBB_COMPONENTS.link),
-                membership: currentComponents.get(EBB_COMPONENTS.membership),
-              },
-            )
-          : null;
-
-        await rows.put(currentMeta);
-        for (const component of touched) {
-          const before = initialComponents.get(component);
-          const after = currentComponents.get(component);
-          if (before === after) continue;
-          if (after === undefined) await components.delete([id, component]);
-          else await components.put({ id, component, value: after });
-        }
-        if (indexDelta !== null) {
-          await applyIndexDeltaIn(tx, indexDelta.reverse);
-          await applyIndexDeltaIn(tx, indexDelta.forward);
-        }
+      const initialMeta = (await rows.get(id)) ?? null;
+      let currentMeta: RowMeta | null = initialMeta;
+      const initialComponents = new Map<string, FieldValue | undefined>();
+      const currentComponents = new Map<string, FieldValue | undefined>();
+      for (const component of touched) {
+        const record = await components.get([id, component]);
+        initialComponents.set(component, record?.value);
+        currentComponents.set(component, record?.value);
       }
 
-      if (position !== undefined) {
-        const sequence = tx.objectStore("sequence");
-        const current = (await sequence.get(APPLIED_POSITION_SEQUENCE_ID))?.value ?? 0;
-        if (position > current) {
-          await sequence.put({ id: APPLIED_POSITION_SEQUENCE_ID, value: position });
+      let changed = false;
+      for (const write of group) {
+        const named = componentOfWrite(write.update);
+        const previousValue = named === null ? undefined : currentComponents.get(named);
+        const planned = planComponentWrite(currentMeta, named, previousValue, write, versionOf);
+        if (planned === null) continue;
+        changed = true;
+        currentMeta = planned.meta;
+        if (planned.component !== null) {
+          currentComponents.set(
+            planned.component,
+            planned.value === null ? undefined : planned.value,
+          );
         }
       }
-    });
+      if (!changed || currentMeta === null) continue;
+
+      const need = indexNeedFor(initialMeta, currentMeta, touched);
+      for (const [component, needed] of [
+        [EBB_COMPONENTS.link, need.link],
+        [EBB_COMPONENTS.membership, need.membership],
+      ] as const) {
+        if (!needed || currentComponents.has(component)) continue;
+        const record = await components.get([id, component]);
+        initialComponents.set(component, record?.value);
+        currentComponents.set(component, record?.value);
+      }
+
+      const indexDelta = need.needed
+        ? indexDeltaFor(
+            id,
+            currentMeta.model,
+            {
+              deletedHlc: initialMeta?.deleted_hlc ?? null,
+              link: initialComponents.get(EBB_COMPONENTS.link),
+              membership: initialComponents.get(EBB_COMPONENTS.membership),
+            },
+            {
+              deletedHlc: currentMeta.deleted_hlc,
+              link: currentComponents.get(EBB_COMPONENTS.link),
+              membership: currentComponents.get(EBB_COMPONENTS.membership),
+            },
+          )
+        : null;
+
+      await rows.put(currentMeta);
+      for (const component of touched) {
+        const before = initialComponents.get(component);
+        const after = currentComponents.get(component);
+        if (before === after) continue;
+        if (after === undefined) await components.delete([id, component]);
+        else await components.put({ id, component, value: after });
+      }
+      if (indexDelta !== null) {
+        await applyIndexDeltaIn(tx, indexDelta.reverse);
+        await applyIndexDeltaIn(tx, indexDelta.forward);
+      }
+    }
+
+    if (position !== undefined) {
+      const sequence = tx.objectStore("sequence");
+      const current = (await sequence.get(APPLIED_POSITION_SEQUENCE_ID))?.value ?? 0;
+      if (position > current) {
+        await sequence.put({ id: APPLIED_POSITION_SEQUENCE_ID, value: position });
+      }
+    }
   };
 
-  const store: EntityStore = {
+  const store: ScopedEntityStore<IndexedDBWriteScope> = {
     async get(id: string): Promise<Entity | null> {
       const tx = db.transaction(["rows", "components"], "readonly");
       const row = await readRowIn(tx, id);
@@ -369,14 +358,21 @@ export const createIndexedDBEntityStore = (db: IDBPDatabase<EbbDBSchema>): Entit
     },
 
     async writeComponent(write: ComponentWrite): Promise<void> {
-      await writeComponentWrites([write]);
+      await withWriteTx((tx) => applyWritesIn(tx, [write]));
     },
 
     async writeComponents(
       writes: readonly ComponentWrite[],
       options?: WriteComponentsOptions,
+      unit?: WriteUnit<IndexedDBWriteScope>,
     ): Promise<void> {
-      await writeComponentWrites(writes, options);
+      if (writes.length === 0 && options?.appliedPosition === undefined) return;
+      const scope = unit?.scope;
+      if (scope !== undefined) {
+        await applyWritesIn(scope.transaction, writes, options);
+        return;
+      }
+      await withWriteTx((tx) => applyWritesIn(tx, writes, options));
     },
 
     async appliedPosition(): Promise<number> {

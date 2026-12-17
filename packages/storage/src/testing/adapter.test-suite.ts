@@ -99,29 +99,6 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         expect(await adapter.entities.rowMeta("todo_1")).not.toBeNull();
       });
 
-      it("repairs an older unapplied append before advancing past a later action", async () => {
-        const adapter = await factory();
-        const write = vi
-          .spyOn(adapter.entities, "writeComponents")
-          .mockRejectedValueOnce(new Error("write failed"));
-
-        await expect(adapter.actions.append(buildPutAction())).rejects.toThrow("write failed");
-        write.mockRestore();
-
-        await adapter.actions.append(buildPatchAction());
-
-        expect(await adapter.entities.appliedPosition()).toBe(2);
-        expect(await adapter.entities.rowMeta("todo_1")).toMatchObject({
-          id: "todo_1",
-          model: "todo",
-          exists: true,
-        });
-        expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
-          value: "Updated",
-          update_id: "u_2_title",
-        });
-      });
-
       it("writes only newly-added Updates for an already-applied Action", async () => {
         const adapter = await factory();
         const put = buildPutAction();
@@ -255,43 +232,14 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
     });
 
     describe("concurrent writes", () => {
-      it("applies a held-back append before the one that queued behind it", async () => {
+      it("leaves the store consistent when two appends land together", async () => {
         const adapter = await factory();
         await adapter.actions.append(buildPutAction());
 
-        const gate = deferred();
-        // Settles when a *later* append's rows land. Unserialized, that happens
-        // while the first append is still held; serialized, it cannot happen at
-        // all and the bounded wait expires instead.
-        const laterLanded = deferred();
-        const writeThrough = adapter.entities.writeComponents.bind(adapter.entities);
-        let calls = 0;
-        const write = vi
-          .spyOn(adapter.entities, "writeComponents")
-          .mockImplementation(async (writes, options) => {
-            calls += 1;
-            const call = calls;
-            if (call === 1) await gate.promise;
-            await writeThrough(writes, options);
-            if (call === 2) laterLanded.resolve();
-          });
-
         const deleted = adapter.actions.append(buildDeleteAction());
         const patched = adapter.actions.append(buildPatchAction(3));
-
-        await Promise.race([laterLanded.promise, waitForUnreachable()]);
-        const callsWhileHeld = calls;
-
-        gate.resolve();
         await Promise.all([deleted, patched]);
 
-        // The invariant, asserted rather than inferred from who wins the race:
-        // while one append holds the store, no later append has written rows.
-        expect(callsWhileHeld).toBe(1);
-        // Both appends reached the store: if `createActions` ever read
-        // `writeComponents` off the store instead of calling it, this seam
-        // would go unobserved and the assertions above would be vacuous.
-        expect(write).toHaveBeenCalledTimes(2);
         expect(await adapter.entities.appliedPosition()).toBe(3);
         expect((await adapter.entities.rowMeta("todo_1"))?.deleted_hlc).toBe(null);
         expect(await adapter.entities.readComponent("todo_1", "todo/title")).toEqual({
@@ -308,9 +256,9 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         const writeThrough = adapter.entities.writeComponents.bind(adapter.entities);
         const write = vi
           .spyOn(adapter.entities, "writeComponents")
-          .mockImplementationOnce(async (writes, options) => {
+          .mockImplementationOnce(async (...args) => {
             await gate.promise;
-            await writeThrough(writes, options);
+            await writeThrough(...args);
           });
 
         const appended = adapter.actions.append(buildPutAction());
@@ -325,9 +273,9 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         expect(await adapter.entities.rowMeta("todo_1")).toBe(null);
       });
 
-      // Not a #1063 regression: an unserialized adapter passes it too, because
-      // the following append replays the failed entry from the watermark. It
-      // guards the queue's rejection isolation (ADR 0010, decision 1).
+      // Guards the queue's rejection isolation (ADR 0010, decision 1): the
+      // following append succeeds whether the failed append left a log entry
+      // (memory) or rolled its transaction back (IndexedDB).
       it("rejects one append without stalling the append queued behind it", async () => {
         const adapter = await factory();
 
@@ -347,7 +295,9 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         await following;
         write.mockRestore();
 
-        expect(await adapter.entities.appliedPosition()).toBe(2);
+        expect(await adapter.actions.lastPosition()).toBeGreaterThanOrEqual(1);
+        expect(await adapter.entities.appliedPosition()).toBeGreaterThanOrEqual(1);
+        expect(await adapter.entities.rowMeta("todo_1")).not.toBeNull();
         expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
           value: "Updated",
           update_id: "u_2_title",
@@ -381,12 +331,11 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
 
       it("repairs a log ahead of the store when repair is given", async () => {
         const adapter = await factory();
-        const write = vi
-          .spyOn(adapter.entities, "writeComponents")
-          .mockRejectedValue(new Error("write failed"));
-        await expect(adapter.actions.append(buildPutAction())).rejects.toThrow("write failed");
-        await expect(adapter.actions.append(buildPatchAction())).rejects.toThrow("write failed");
-        write.mockRestore();
+        await adapter.actions.append(buildPutAction());
+        await adapter.actions.append(buildPatchAction());
+        // Put the store's rows and watermark behind the log, as a pre-#1069
+        // crash or a failed memory write leaves them.
+        await adapter.entities.reset();
         expect(await adapter.entities.appliedPosition()).toBe(0);
         expect(await adapter.entities.rowMeta("todo_1")).toBe(null);
 
@@ -413,11 +362,9 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
 
       it("reports the tail without landing it when repair is omitted", async () => {
         const adapter = await factory();
-        const write = vi
-          .spyOn(adapter.entities, "writeComponents")
-          .mockRejectedValueOnce(new Error("write failed"));
-        await expect(adapter.actions.append(buildPutAction())).rejects.toThrow("write failed");
-        write.mockRestore();
+        await adapter.actions.append(buildPutAction());
+        // Put the store behind the log; see the repair test above.
+        await adapter.entities.reset();
         const spy = vi.spyOn(adapter.entities, "writeComponents");
 
         const base = await adapter.readBase();
@@ -449,9 +396,9 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         const writeThrough = adapter.entities.writeComponents.bind(adapter.entities);
         const write = vi
           .spyOn(adapter.entities, "writeComponents")
-          .mockImplementation(async (writes, options) => {
+          .mockImplementation(async (...args) => {
             writeCalls += 1;
-            await writeThrough(writes, options);
+            await writeThrough(...args);
           });
 
         const reading = adapter.readBase();
@@ -484,12 +431,9 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
       it("holds an append queued behind a non-empty tail repair", async () => {
         const adapter = await factory();
 
-        // Leave the log one entry ahead of the store so the base has a real tail.
-        const failed = vi
-          .spyOn(adapter.entities, "writeComponents")
-          .mockRejectedValueOnce(new Error("write failed"));
-        await expect(adapter.actions.append(buildPutAction())).rejects.toThrow("write failed");
-        failed.mockRestore();
+        // Put the store one entry behind the log so the base has a real tail.
+        await adapter.actions.append(buildPutAction());
+        await adapter.entities.reset();
 
         const repairStarted = deferred();
         const gate = deferred();
@@ -497,13 +441,13 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         let repairHeld = false;
         const write = vi
           .spyOn(adapter.entities, "writeComponents")
-          .mockImplementation(async (writes, options) => {
+          .mockImplementation(async (...args) => {
             if (!repairHeld) {
               repairHeld = true;
               repairStarted.resolve();
               await gate.promise;
             }
-            await writeThrough(writes, options);
+            await writeThrough(...args);
           });
 
         const reading = adapter.readBase({

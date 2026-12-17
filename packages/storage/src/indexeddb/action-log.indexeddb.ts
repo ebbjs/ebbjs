@@ -1,7 +1,14 @@
-import type { IDBPDatabase, IDBPTransaction, StoreNames } from "idb";
+import type { IDBPDatabase } from "idb";
 import type { Action } from "@ebbjs/core";
 import { addedUpdates, mergeActionUpdates } from "../internal/action-merge";
-import type { ActionLog, LoggedAction } from "../types/action-log";
+import type { AppendOptions, LoggedAction } from "../types/action-log";
+import type { ScopedActionLog, WriteUnit } from "../internal/write-unit";
+import {
+  abortWriteTransaction,
+  openWriteTransaction,
+  type IndexedDBWriteScope,
+  type WriteTransaction,
+} from "./write-scope.indexeddb";
 import { ACTION_POSITION_SEQUENCE_ID, type EbbDBSchema } from "./schema";
 
 /**
@@ -42,7 +49,7 @@ const toPublicAction = (stored: EbbDBSchema["actions"]["value"]): Action => {
   return rest;
 };
 
-type LogTransaction = IDBPTransaction<EbbDBSchema, StoreNames<EbbDBSchema>[], "readwrite">;
+type LogTransaction = WriteTransaction;
 
 /**
  * Append one Action inside `tx`, taking the next log position from
@@ -70,45 +77,92 @@ const appendInto = async (
   return { action: merged, position, added };
 };
 
-export const createIndexedDBActionLog = (db: IDBPDatabase<EbbDBSchema>): ActionLog => {
-  /** Append a page in one transaction, reading and writing the sequence once. */
-  const appendPage = async (page: readonly Action[]): Promise<readonly LoggedAction[]> => {
-    const tx = db.transaction(["actions", "sequence"], "readwrite");
-    const sequence = tx.objectStore("sequence");
-    const start = (await sequence.get(ACTION_POSITION_SEQUENCE_ID))?.value ?? 0;
-    let position = start;
-    const entries: LoggedAction[] = [];
-    for (const action of page) {
-      entries.push(await appendInto(tx, action, () => (position += 1)));
+const appendPageIn = async (
+  tx: LogTransaction,
+  page: readonly Action[],
+): Promise<readonly LoggedAction[]> => {
+  const sequence = tx.objectStore("sequence");
+  const start = (await sequence.get(ACTION_POSITION_SEQUENCE_ID))?.value ?? 0;
+  let position = start;
+  const entries: LoggedAction[] = [];
+  for (const action of page) {
+    entries.push(await appendInto(tx, action, () => (position += 1)));
+  }
+  if (position !== start) {
+    await sequence.put({ id: ACTION_POSITION_SEQUENCE_ID, value: position });
+  }
+  return entries;
+};
+
+const toLoggedTail = (
+  stored: ReadonlyArray<EbbDBSchema["actions"]["value"]>,
+): readonly LoggedAction[] =>
+  stored.map((row) => ({
+    action: toPublicAction(row),
+    position: row.position,
+    added: row.updates,
+  }));
+
+export const readTailInTransaction = async (
+  transaction: LogTransaction,
+  afterPosition: number,
+): Promise<readonly LoggedAction[]> => {
+  const stored = await transaction
+    .objectStore("actions")
+    .index("position")
+    .getAll(IDBKeyRange.lowerBound(afterPosition, true));
+  return toLoggedTail(stored);
+};
+
+export const createIndexedDBActionLog = (
+  db: IDBPDatabase<EbbDBSchema>,
+): ScopedActionLog<IndexedDBWriteScope> => {
+  const appendPage = async (
+    page: readonly Action[],
+    unit?: WriteUnit<IndexedDBWriteScope>,
+  ): Promise<readonly LoggedAction[]> => {
+    const scope = unit?.scope;
+    if (scope !== undefined) return appendPageIn(scope.transaction, page);
+    const tx = openWriteTransaction(db, ["actions", "sequence"]);
+    try {
+      const entries = await appendPageIn(tx, page);
+      await tx.done;
+      return entries;
+    } catch (error) {
+      await abortWriteTransaction(tx);
+      throw error;
     }
-    if (position !== start) {
-      await sequence.put({ id: ACTION_POSITION_SEQUENCE_ID, value: position });
-    }
-    await tx.done;
-    return entries;
   };
 
-  return {
-    async append(action: Action): Promise<LoggedAction> {
-      return (await appendPage([action]))[0] as LoggedAction;
+  const log: ScopedActionLog<IndexedDBWriteScope> = {
+    async append(
+      action: Action,
+      _options?: AppendOptions,
+      unit?: WriteUnit<IndexedDBWriteScope>,
+    ): Promise<LoggedAction> {
+      return (await appendPage([action], unit))[0] as LoggedAction;
     },
 
-    async appendMany(actions: readonly Action[]): Promise<readonly LoggedAction[]> {
-      return appendPage(actions);
+    async appendMany(
+      actions: readonly Action[],
+      _options?: AppendOptions,
+      unit?: WriteUnit<IndexedDBWriteScope>,
+    ): Promise<readonly LoggedAction[]> {
+      return appendPage(actions, unit);
     },
 
-    async readTail(afterPosition: number): Promise<readonly LoggedAction[]> {
+    async readTail(
+      afterPosition: number,
+      unit?: WriteUnit<IndexedDBWriteScope>,
+    ): Promise<readonly LoggedAction[]> {
+      const scope = unit?.scope;
+      if (scope !== undefined) return readTailInTransaction(scope.transaction, afterPosition);
       const tx = db.transaction("actions", "readonly");
       const stored = await tx.store
         .index("position")
         .getAll(IDBKeyRange.lowerBound(afterPosition, true));
       await tx.done;
-
-      return stored.map((row) => ({
-        action: toPublicAction(row),
-        position: row.position,
-        added: row.updates,
-      }));
+      return toLoggedTail(stored);
     },
 
     async lastPosition(): Promise<number> {
@@ -138,4 +192,6 @@ export const createIndexedDBActionLog = (db: IDBPDatabase<EbbDBSchema>): ActionL
       await tx.done;
     },
   };
+
+  return log;
 };
