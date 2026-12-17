@@ -132,12 +132,12 @@ Permitting it costs more than the type:
 
 ## Transitional, and what deletes it
 
-| Thing                                                        | Why it exists                                                      | Deleted by                       |
-| ------------------------------------------------------------ | ------------------------------------------------------------------ | -------------------------------- |
-| `replica` and `storage.entities.queryBy*` both serve reads   | The per-component store and the row index are both live            | #980, #981                       |
-| `isAlwaysResident`'s unnamed `ebb/` check                    | The shape rule, before ADR 0007 named and tested it                | #975                             |
-| Optional delta parts, `IndexResolver`'s `null`, `byIndexAll` | This decision's starting point                                     | #1024, #1025                     |
-| `componentRowView`                                           | Platform components are atomic; the public read shape is the value | stays — it is a view             |
-| `covered`, `relationCovers`                                  | The mechanism that makes index keys narrower than component keys   | stays — removing it reverts #961 |
+| Thing                                                        | Why it exists                                                                               | Deleted by                       |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------- | -------------------------------- |
+| `replica` and `storage.entities.queryBy*` both serve reads   | Permission reads the store's grant and membership indices for evicted and out-of-scope rows | #1064                            |
+| `isAlwaysResident`'s unnamed `ebb/` check                    | The shape rule, before ADR 0007 named and tested it                                         | #975                             |
+| Optional delta parts, `IndexResolver`'s `null`, `byIndexAll` | This decision's starting point                                                              | #1024, #1025                     |
+| `componentRowView`                                           | Platform components are atomic; the public read shape is the value                          | stays — it is a view             |
+| `covered`, `relationCovers`                                  | The mechanism that makes index keys narrower than component keys                            | stays — removing it reverts #961 |
 
 References: #965, #1004, #1005, #1006, #1020, #961, #1003, ADR 0002, ADR 0004.

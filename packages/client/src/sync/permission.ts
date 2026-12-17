@@ -537,7 +537,7 @@ const rowSystemField = (
  * it knows no live row carrying `kind` (a new row, or one whose row is
  * tombstoned — the server's by-id row is gone too).
  */
-const committedSystemField = async (
+const filedSystemField = async (
   subjectId: string,
   kind: EbbComponentKind,
   field: string,
@@ -674,22 +674,22 @@ async function resolveGrantRule(
   inputs: RuleInputs,
 ): Promise<RuleResolution> {
   const declaredGroupId = asString(inputs.fieldValue("group_id"));
-  const committedGroupId = await committedSystemField(subjectId, "grant", "group_id", inputs);
+  const filedGroupId = await filedSystemField(subjectId, "grant", "group_id", inputs);
   if (verb !== "delete") {
     const refused = await keyMismatch(
       "grant",
       "group_id",
       subjectId,
       declaredGroupId,
-      committedGroupId,
+      filedGroupId,
     );
     if (refused !== null) return refused;
   }
   const groupIds =
     declaredGroupId !== null
       ? [declaredGroupId]
-      : committedGroupId !== null
-        ? [committedGroupId]
+      : filedGroupId !== null
+        ? [filedGroupId]
         : await resolveMembershipGroupIds(subjectId, inputs);
   if (groupIds.length === 0) return { kind: "unresolved", reason: "entity-unknown" };
   return componentRule("grant", verb, groupIds, false);
@@ -728,8 +728,8 @@ async function resolveMembershipRule(
     ["entity_id", declaredEntityId],
     ["group_id", declaredGroupId],
   ] as const) {
-    const committed = await committedSystemField(subjectId, "membership", field, inputs);
-    const refused = await keyMismatch("membership", field, subjectId, declared, committed);
+    const filed = await filedSystemField(subjectId, "membership", field, inputs);
+    const refused = await keyMismatch("membership", field, subjectId, declared, filed);
     if (refused !== null) return refused;
   }
 

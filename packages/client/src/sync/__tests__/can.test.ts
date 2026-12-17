@@ -316,6 +316,50 @@ describe("client.can — per-entity form", () => {
     });
   });
 
+  it("a pending local grant delete removes the grant from the local view before the echo", async () => {
+    const { client } = await mkClient([["g_1", []]]);
+    await setRow(client, entityRow("todo_1", "todo", {}));
+    await setRow(
+      client,
+      platformEntity("eg_1", "membership", { entity_id: "todo_1", group_id: "g_2" }),
+    );
+    await setRow(
+      client,
+      platformEntity("gm_1", "grant", {
+        actor_id: ACTOR_ID,
+        group_id: "g_2",
+        permissions: ["todo.update"],
+      }),
+    );
+    await expect(client.can("todo_1", "update")).resolves.toEqual({
+      kind: "allowed",
+      groupIds: ["g_2"],
+    });
+
+    const hlc = makeHlc(1_711_036_800_002);
+    await client.outbox.enqueue({
+      id: "act_delete_grant",
+      actor_id: ACTOR_ID,
+      hlc,
+      gsn: 0,
+      updates: [{ id: "u_gm_delete", subject_id: "gm_1", method: "delete", data: null }],
+    });
+
+    // The tombstone lives in the replica overlay only; the committed store
+    // still holds the grant live.
+    expect((await client.storage.entities.get("gm_1"))?.deleted_hlc).toBeNull();
+    await expect(client.can("todo_1", "update")).resolves.toEqual({
+      kind: "denied",
+      violation: {
+        kind: "missing-permission",
+        permissionSubject: "todo",
+        subjectId: "todo_1",
+        required: "todo.update",
+        groupIds: ["g_2"],
+      },
+    });
+  });
+
   it("accepts an entity-like subject carrying an id", async () => {
     const { client } = await mkClient([["g_1", ["todo.*"]]]);
     await setRow(client, entityRow("todo_1", "todo", {}));

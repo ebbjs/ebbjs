@@ -17,7 +17,10 @@ The committed store is written only by `actions.append` / `writeComponents`.
 Local checks read the replica local view, falling back to the committed store
 for evicted or out-of-scope rows: permission predicates, draft `read.entity`
 (duplicate/drop/grant guard), the append-only log guard, and pre-sync conflict
-`before` snapshots. Conflict `after` snapshots remain committed-store reads.
+`before` snapshots. Conflict `after` snapshots remain committed-store reads:
+`after` is the committed row alone, never the client's converged state, so
+another pending local Action on the same subject is absent from it and a
+`before`/`after` diff can report a still-queued write as removed.
 The IndexedDB schema bumps to 22 with a reset gate: a pre-v22 database can hold
 unconfirmed mirrored rows with no log provenance, indistinguishable from
 committed rows once the mirror is gone, so it is discarded at open: cached

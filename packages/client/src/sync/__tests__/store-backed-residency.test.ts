@@ -1072,4 +1072,52 @@ describe("a read that cannot supply a carried component fails loudly (#974)", ()
     expect(captured?.has(readableId)).toBe(true);
     expect(captured?.has(unreadableId)).toBe(false);
   });
+
+  it("the pre-sync capture materializes a nonresident removable component into before", async () => {
+    const { client, written } = harness(noteSchema, { residencyTtlMs: 10 });
+    gsn += 1;
+    const before = written.length;
+    await client.actions.run(({ note: notes }) => {
+      notes.create({ title: "One", body: { text: "hello" } }, { groups: ["g_1"] });
+    });
+    const created = written.slice(before);
+    for (const action of created) await callApplyAction(client, { ...action, gsn });
+    const noteId = created[0]!.updates.find((update) => updateModel(update) === "note")!.subject_id;
+    await waitFor(() => !client.replica.isComponentResident(noteId, bodyComponentName));
+
+    const hlc = makeHlc(2_000_000_000_000);
+    await client.outbox.enqueue({
+      id: "act_pending_title",
+      actor_id: "actor_1",
+      hlc,
+      gsn: 0,
+      updates: [
+        {
+          id: "u_pending_title",
+          subject_id: noteId,
+          component: "note/title",
+          method: "replace",
+          data: { value: "Pending", update_id: "u_pending_title", hlc },
+        },
+      ],
+    });
+    expect(client.replica.isComponentResident(noteId, bodyComponentName)).toBe(false);
+
+    await (
+      client as unknown as { capturePreSyncSnapshots(id: string): Promise<void> }
+    ).capturePreSyncSnapshots("cu_1");
+
+    const captured = (
+      client as unknown as { preSyncCaptures: Map<string, Map<string, Entity>> }
+    ).preSyncCaptures
+      .get("cu_1")
+      ?.get(noteId);
+    // `before` is the local view: the pending title rides in the overlay, and
+    // the nonresident body is materialized through the store seam rather than
+    // skipped.
+    expect(captured?.data.fields.title).toEqual(expect.objectContaining({ value: "Pending" }));
+    expect(captured?.data.fields.body).toEqual({
+      map: { text: expect.objectContaining({ value: "hello" }) },
+    });
+  });
 });
