@@ -101,5 +101,5 @@
       }
     ]
   },
-  "notes": "Neither call can read the source row, so a set adds presence for its targets and moves nothing; a surface that can read supplies the live target and the move becomes one Update."
+  "notes": "This fixture has no stored source row, so the one-cardinality relate reads a null view and writes presence only, while the many-cardinality relate is an add and needs no read. On a readable source the one-cardinality move is one Update."
 }

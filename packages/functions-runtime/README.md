@@ -20,16 +20,18 @@ export default {
       { groups: [params.groupId] },
     );
     ctx.update("issue", issue.id, { done: true });
-    ctx.relate("issue", issue.id, "labels", ["e_label1"]);
+    await ctx.relate("issue", issue.id, "labels", ["e_label1"]);
     return { id: issue.id };
   },
 };
 ```
 
-Each verb resolves through the shared planner in `@ebbjs/write` and runs its
-operation synchronously, so a field-shape violation, an undeclared
-relationship, or a membership refusal throws at the offending call — not at
-return with a 422 you have to reconstruct.
+Each verb resolves through the shared planner in `@ebbjs/write`, so a
+field-shape violation, an undeclared relationship, or a membership refusal
+fails at the offending call — not at return with a 422 you have to
+reconstruct. The buffer verbs record synchronously except `ctx.relate`, which
+returns a `Promise<void>` because a one-cardinality move reads the source row;
+await it like `ctx.get` and `ctx.commit`.
 
 On the way out, `ctx.commit()` runs the same registry pass the client runs
 before it enqueues an Action, so an Update naming an unregistered entity type
@@ -42,12 +44,15 @@ group lands in the same Action.
 `relate` / `unrelate` follow the registry's declared cardinality:
 
 An edge is a key on its source row's `ebb/link` component, so both cardinalities
-name a target and one Update writes one edge:
+name a target and one Update writes one edge. A one-cardinality `relate` is a
+move: it reads the source row through `ctx.get` and writes the previous target's
+tombstone plus the new target's presence as one Update. A many-cardinality
+`relate` is an add and reads nothing.
 
-| cardinality | `relate`                                 | `unrelate`                         |
-| ----------- | ---------------------------------------- | ---------------------------------- |
-| `one`       | add the new target's presence            | tombstone the named target's key   |
-| `many`      | add presence for each target in the list | tombstone one target, or clear all |
+| cardinality | `relate`                                                                             | `unrelate`                         |
+| ----------- | ------------------------------------------------------------------------------------ | ---------------------------------- |
+| `one`       | move the edge: tombstone the previous target's key and add the new target's presence | tombstone the named target's key   |
+| `many`      | add presence for each target in the list, without reading the source                 | tombstone one target, or clear all |
 
 ## One Action per invocation
 
@@ -154,17 +159,17 @@ makes a rejection look like a rollback that never happened.
 
 `ctx.get` is the only read. An edge is a keyed component of its source row, so
 a target names an edge for either cardinality and removing one never needs a
-read. Two cases still resolve through `ctx.get`, and refuse rather than emit an
-Update that would lose links:
+read. Two cases resolve through `ctx.get`:
 
 - **Clearing an accessor** (`unrelate` with no target) reads the source row's
   live edges through `ctx.get` and refuses when the row is absent or not
   readable.
-- **`relate` is synchronous**, so it cannot read the source row: a
-  one-cardinality `relate` adds the new target's presence and does not tombstone
-  a previous target it cannot see. The client's draft planner reads its replica
-  and writes the whole move as one Update; a handler that must move an edge it
-  did not create unrelates first.
+- **A one-cardinality move** reads the source row through `ctx.get` and writes
+  the previous target's tombstone plus the new target's presence as one Update
+  through the shared planner. A many-cardinality `relate` remains an add and
+  reads nothing. When the source view is `null` — the row is absent or not
+  readable — a one-cardinality `relate` preserves the presence-only write rather
+  than refusing.
 - **`last_grant`** is only provable for a group this invocation created:
   that group's roster is exactly the members written here. An existing group's
   member rows are not readable, so the check defers to the server, exactly as

@@ -375,8 +375,98 @@ defmodule EbbServer.Functions.WriteBunIntegrationTest do
     Task.shutdown(stream, :brutal_kill)
   end
 
-  # Two edges stored on the todo the function will unlink one of.
-  defp seed_edges(actor_id, todo_id, target_ids) do
+  test "a one-cardinality relate moves a stored edge as one Update", %{dir: dir} do
+    name = "moveOneCardinalityEdge"
+    actor_id = unique("a")
+    group_id = unique("g")
+    todo_id = unique("todo")
+    old_project_id = unique("project_old")
+    new_project_id = unique("project_new")
+
+    seed_member(actor_id, group_id, [
+      "function." <> name,
+      "todo.create",
+      "todo.update",
+      "todo.read",
+      "project.create",
+      "ebb/link.*"
+    ])
+
+    hlc = generate_hlc()
+
+    assert write_entity_in_group(actor_id, old_project_id, "project", group_id, fields("old")).status ==
+             200
+
+    assert write_entity_in_group(actor_id, new_project_id, "project", group_id, fields("new")).status ==
+             200
+
+    assert write_entity_in_group(actor_id, todo_id, "todo", group_id, %{
+             "title" => %{"value" => "moving", "hlc" => hlc}
+           }).status == 200
+
+    # The source already points at one project before the invocation.
+    assert seed_edges(actor_id, todo_id, [old_project_id], "project").status == 200
+
+    BunSupport.deploy_fixture!(dir, name)
+    configure_bun(dir)
+
+    before = WatermarkTracker.committed_watermark()
+
+    response =
+      post_function(
+        name,
+        Jason.encode!(%{
+          "todo_id" => todo_id,
+          "old_project_id" => old_project_id,
+          "new_project_id" => new_project_id
+        }),
+        actor_id
+      )
+
+    assert response.status == 200
+    body = Jason.decode!(response.resp_body)
+    assert body["result"]["new_project_id"] == new_project_id
+
+    assert WatermarkTracker.committed_watermark() == before + 1
+    assert [action] = ActionLog.read(before + 1, before + 1)
+
+    # The move is one Update: the previous key's tombstone and the new key's
+    # presence share the source row's `ebb/link` component.
+    assert [move] = action["updates"]
+    assert move["subject_id"] == todo_id
+    assert move["component"] == "ebb/link"
+    assert move["method"] == "merge"
+
+    leaves =
+      for {field, type, target, leaf} <- link_edges(move["data"]),
+          do: {field, type, target, leaf["value"]}
+
+    assert Enum.sort(leaves) ==
+             Enum.sort([
+               {"project", "todo", old_project_id, nil},
+               {"project", "todo", new_project_id, true}
+             ])
+
+    read = get_entity(todo_id, actor_id)
+    assert read.status == 200
+    read_entity = Jason.decode!(read.resp_body)
+
+    edges =
+      for {field, type, target, leaf} <- link_edges(read_entity["data"]["fields"]["link"]),
+          do: {field, type, target, leaf["value"]}
+
+    # Only the new target is live after commit; the old key is tombstoned.
+    assert Enum.sort(edges) ==
+             Enum.sort([
+               {"project", "todo", old_project_id, nil},
+               {"project", "todo", new_project_id, true}
+             ])
+
+    assert Enum.count(edges, fn {_field, _type, _target, value} -> value == true end) == 1
+  end
+
+  # One edge per target stored on the source todo under `field`.
+  defp seed_edges(actor_id, todo_id, target_ids, field \\ "labels") do
     hlc = generate_hlc()
 
     leaves =
@@ -394,7 +484,7 @@ defmodule EbbServer.Functions.WriteBunIntegrationTest do
           todo_id,
           "ebb/link",
           "merge",
-          %{"map" => %{"labels" => %{"map" => %{"todo" => %{"map" => leaves}}}}}
+          %{"map" => %{field => %{"map" => %{"todo" => %{"map" => leaves}}}}}
         )
       ]
     }

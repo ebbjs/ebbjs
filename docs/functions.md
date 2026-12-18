@@ -129,29 +129,32 @@ export const proofreadDocument = defineFunction(
 
 ### `ctx`
 
-| Member                                   | Behavior                                                                    |
-| ---------------------------------------- | --------------------------------------------------------------------------- |
-| `ctx.get(id)`                            | One entity in wire shape, or `null` when absent **or not readable**.        |
-| `ctx.create(entity, fields, { groups })` | Buffers a create plus one `entityGroup` row per group; returns a handle.    |
-| `ctx.update(entity, id, patch)`          | Buffers a patch.                                                            |
-| `ctx.delete(entity, id)`                 | Buffers a soft delete.                                                      |
-| `ctx.relate` / `ctx.unrelate`            | Buffers relationship writes under the declared cardinality.                 |
-| `ctx.commit()`                           | Submits the buffer now and resolves `{ replayed }`.                         |
-| `ctx.actor` / `ctx.caller`               | The subject and whether it is an actor or a service. Never client-supplied. |
+| Member                                   | Behavior                                                                                                                                             |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ctx.get(id)`                            | One entity in wire shape, or `null` when absent **or not readable**.                                                                                 |
+| `ctx.create(entity, fields, { groups })` | Buffers a create plus one `entityGroup` row per group; returns a handle.                                                                             |
+| `ctx.update(entity, id, patch)`          | Buffers a patch.                                                                                                                                     |
+| `ctx.delete(entity, id)`                 | Buffers a soft delete.                                                                                                                               |
+| `ctx.relate` / `ctx.unrelate`            | Buffers relationship writes under the declared cardinality; `ctx.relate` returns a `Promise<void>`, and a one-cardinality move reads the source row. |
+| `ctx.commit()`                           | Submits the buffer now and resolves `{ replayed }`.                                                                                                  |
+| `ctx.actor` / `ctx.caller`               | The subject and whether it is an actor or a service. Never client-supplied.                                                                          |
 
 `ctx.get` sees the invocation's own buffered writes (read-your-writes) but is
 **the only read in v1**: there is no `ctx.query` or `ctx.getMany`, so a handler
 that needs a set reads rows one at a time. `ctx.unrelate` names one edge by its
 target and needs no read at all; without a target it clears the accessor, and
-that read happens inside `ctx.unrelate` rather than at the call site. A
-one-cardinality `ctx.relate` cannot tombstone a previous target on its own —
-`ctx.relate` is synchronous and the row it would have to read is not in the
-buffer — so a surface that can read writes the move as one Update.
+that read happens inside `ctx.unrelate` rather than at the call site.
+`ctx.relate` is async: a one-cardinality `ctx.relate` reads the source row
+through `ctx.get` (the read-your-writes overlay) and writes the move — the
+previous target's tombstone plus the new target's presence — as one Update,
+matching the client planner. If the source view is `null` (the row is absent or
+not readable), it falls back to a presence-only write rather than refusing. A
+many-cardinality `ctx.relate` remains an add and reads nothing.
 
 `ctx.create` requires a non-empty `groups` list, exactly as the client does: an
 entity with no owning group is not representable. The writes are validated
-against the schema at the call, so a bad field or undeclared entity fails at
-that line rather than as a server rejection.
+against the schema before anything is buffered, so a bad field or undeclared
+entity fails at that line rather than as a server rejection.
 
 ## One Action per invocation
 

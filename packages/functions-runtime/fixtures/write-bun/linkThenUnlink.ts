@@ -16,7 +16,7 @@ interface Params {
  */
 export const linkThenUnlink = async (ctx: Context, params: Params) => {
   const todo = ctx.create("todo", { title: "linked" }, { groups: [params.group_id] });
-  ctx.relate("todo", todo.id, "project", params.project_id);
+  await ctx.relate("todo", todo.id, "project", params.project_id);
   await ctx.unrelate("todo", todo.id, "project");
   return { id: todo.id };
 };
