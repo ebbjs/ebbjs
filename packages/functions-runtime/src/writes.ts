@@ -426,6 +426,16 @@ export const createWriteSurface = (options: WriteSurfaceOptions): WriteSurface =
     run(operationCallFor(schema, { verb: "delete", entity, id, groups: groupsOf(id) }));
   };
 
+  /** Live targets through the overlay; undefined when the source is absent or unreadable. */
+  const readLiveTargets = async (
+    sourceId: string,
+    as: string,
+    type: string,
+  ): Promise<readonly string[] | undefined> => {
+    const view = await read(sourceId);
+    return view === null ? undefined : linkTargets(view, as, type);
+  };
+
   const relate = async (
     entity: string,
     sourceId: string,
@@ -458,8 +468,7 @@ export const createWriteSurface = (options: WriteSurfaceOptions): WriteSurface =
     let liveTargets: readonly string[] | undefined;
     if (rel.sourceCardinality === "one") {
       plan(undefined);
-      const view = await read(sourceId);
-      liveTargets = view === null ? undefined : linkTargets(view, as, type);
+      liveTargets = await readLiveTargets(sourceId, as, type);
     }
     run(plan(liveTargets));
   };
@@ -477,11 +486,8 @@ export const createWriteSurface = (options: WriteSurfaceOptions): WriteSurface =
     // A named target is a key, so removing it needs no read. Clearing the
     // accessor needs the live edges, which `ctx.get` supplies through the
     // overlay: an edge this invocation wrote is already in it.
-    let liveTargets: readonly string[] | undefined;
-    if (target === undefined) {
-      const view = await read(sourceId);
-      liveTargets = view === null ? undefined : linkTargets(view, as, type);
-    }
+    const liveTargets =
+      target === undefined ? await readLiveTargets(sourceId, as, type) : undefined;
     const verb: UnrelateVerb = {
       verb: "unrelate",
       entity,
