@@ -59,12 +59,13 @@ export interface AppendOptions {
  * ## Concurrency
  * An adapter serializes `append`, `appendMany`, `clear` and its `reset` per
  * instance, as one step with the rows those Actions write and the store's
- * `appliedPosition` (ADR 0010). A caller never has to serialize them. A reader
- * is not queued, so it can still catch an append between its two durable steps
- * and see the log entry before the rows it writes — the gap ADR 0009's tail
- * repair exists for. Two instances writing the same database are a different
- * problem: that is ADR 0003's writer election, which this queue does not
- * provide.
+ * `appliedPosition` (ADR 0010). A caller never has to serialize them. On
+ * IndexedDB an append's log entry, component writes and applied position share
+ * one readwrite transaction; on memory the queue orders those steps without a
+ * transaction, so a plain reader there can still catch an append and see the
+ * log entry before the rows it writes — the gap ADR 0009's tail repair exists
+ * for. Two instances writing the same database are a different problem: that
+ * is ADR 0003's writer election, which this queue does not provide.
  */
 export interface ActionLog {
   /**

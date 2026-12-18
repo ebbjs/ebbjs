@@ -202,10 +202,10 @@ export interface EntityStore {
    * the same transaction, and when `options.versionOf` is supplied the written
    * components' version stamps land in the same transaction.
    *
-   * The batch and its `appliedPosition` are one step under the adapter's write
-   * queue, next to the log append that produced them. Calling this directly is
-   * not a serialization point: it does not order itself against an in-flight
-   * `append`.
+   * Inside the adapter's append the log entry, the watermark read, this batch
+   * and the applied position share one write unit (one IndexedDB transaction).
+   * Calling this directly opens its own transaction and is not a serialization
+   * point: it does not order itself against an in-flight `append`.
    */
   writeComponents(
     writes: readonly ComponentWrite[],

@@ -2,6 +2,7 @@ import type { StorageAdapter } from "../types/storage-adapter";
 import { clearStores, createActions } from "../internal/append-actions";
 import { createReadBase } from "../internal/read-base";
 import { createWriteQueue } from "../internal/write-queue";
+import type { OpenWriteUnit } from "../internal/write-unit";
 
 import { createMemoryActionLog } from "./action-log.memory";
 import { createMemoryEntityStore } from "./entity-store.memory";
@@ -43,7 +44,9 @@ import { createMemoryOutboxStore } from "./outbox-store.memory";
  * never orders them itself: an append cannot land its rows after a later
  * append's, a reset cannot wipe the log under an append that then writes rows
  * the log never held, and no append interleaves with a base observation or
- * tail repair (#1063). Other reads are not queued.
+ * tail repair (#1063). The memory adapter's write unit has no transaction: the
+ * queue orders the append's steps, and a failed component write can still
+ * leave a log tail for the repair path (#1069). Other reads are not queued.
  */
 export const createMemoryAdapter = (): StorageAdapter => {
   const actionLog = createMemoryActionLog();
@@ -51,9 +54,16 @@ export const createMemoryAdapter = (): StorageAdapter => {
   const cursorStore = createMemoryCursorStore();
   const outboxStore = createMemoryOutboxStore();
   const queue = createWriteQueue();
+  const openWriteUnit: OpenWriteUnit<undefined> = () => ({
+    scope: undefined,
+    appliedPosition: () => entityStore.appliedPosition(),
+    readTail: (afterPosition) => actionLog.readTail(afterPosition),
+    commit: async () => {},
+    abort: async () => {},
+  });
 
   return {
-    actions: createActions({ actionLog, entityStore, queue }),
+    actions: createActions<undefined>({ actionLog, entityStore, queue, openWriteUnit }),
 
     entities: entityStore,
 

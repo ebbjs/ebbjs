@@ -47,7 +47,7 @@ const todos = await storage.entities.query("todo");
 
 ## Architecture
 
-The action log is the source of truth and the row store is a durable per-component current-state view: appending an action writes its components and advances a durable applied position in the same call, so reads never replay the log. A cold start rebuilds the replica's row list from the durable store without reading map-shaped component values.
+The action log is the source of truth and the row store is a durable per-component current-state view: appending an action writes its components and advances a durable applied position in the same call, so reads never replay the log. On IndexedDB the log entry, component rows and indices, applied position and any tail repair land in one readwrite transaction; the memory adapter orders the same steps through its write queue. A cold start rebuilds the replica's row list from the durable store without reading map-shaped component values.
 
 ```
 Client receives action

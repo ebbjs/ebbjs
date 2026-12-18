@@ -3,9 +3,16 @@ import type { StorageAdapter } from "../types/storage-adapter";
 import { clearStores, createActions } from "../internal/append-actions";
 import { createReadBase } from "../internal/read-base";
 import { createWriteQueue } from "../internal/write-queue";
+import type { OpenWriteUnit } from "../internal/write-unit";
+import {
+  abortWriteTransaction,
+  openWriteTransaction,
+  readAppliedPositionInTransaction,
+  type IndexedDBWriteScope,
+} from "./write-scope.indexeddb";
 import { createEbbStores, DEFAULT_DB_NAME, EBB_SCHEMA_VERSION, type EbbDBSchema } from "./schema";
 
-import { createIndexedDBActionLog } from "./action-log.indexeddb";
+import { createIndexedDBActionLog, readTailInTransaction } from "./action-log.indexeddb";
 import { createIndexedDBCursorStore } from "./cursor-store.indexeddb";
 import { createIndexedDBEntityStore } from "./entity-store.indexeddb";
 import { createIndexedDBOutboxStore } from "./outbox-store.indexeddb";
@@ -35,7 +42,10 @@ export interface IndexedDBAdapterOptions {
  * never orders them itself: an append cannot land its rows after a later
  * append's, a reset cannot wipe the log under an append that then writes rows
  * the log never held, and no append interleaves with a base observation or
- * tail repair (#1063). Other reads are not queued.
+ * tail repair (#1063). Each append opens one readwrite transaction over
+ * `actions`, `rows`, `components`, `relationships` and `sequence`, so its log
+ * entry, component rows and indices, applied position and any tail repair
+ * commit or roll back together (#1069). Other reads are not queued.
  *
  * Single-tab ownership is assumed for v1. Multi-tab coordination is
  * out of scope per issue #145; the queue is per instance, so it does not
@@ -60,8 +70,25 @@ export const createIndexedDBAdapter = async (
   const outboxStore = createIndexedDBOutboxStore(db);
   const queue = createWriteQueue();
 
+  const openWriteUnit: OpenWriteUnit<IndexedDBWriteScope> = () => {
+    const transaction = openWriteTransaction(db, [
+      "actions",
+      "rows",
+      "components",
+      "relationships",
+      "sequence",
+    ]);
+    return {
+      scope: { transaction },
+      appliedPosition: () => readAppliedPositionInTransaction(transaction),
+      readTail: (afterPosition) => readTailInTransaction(transaction, afterPosition),
+      commit: () => transaction.done,
+      abort: () => abortWriteTransaction(transaction),
+    };
+  };
+
   return {
-    actions: createActions({ actionLog, entityStore, queue }),
+    actions: createActions<IndexedDBWriteScope>({ actionLog, entityStore, queue, openWriteUnit }),
 
     entities: entityStore,
 

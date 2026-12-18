@@ -60,15 +60,19 @@ export interface BaseRead {
  * ## Concurrency
  * An adapter serializes `actions.append`, `actions.appendMany`, `actions.clear`,
  * `reset` and `readBase` per instance (ADR 0010). An append, clear or reset is
- * one step with the rows those Actions write and the store's applied position,
- * so a caller never orders them itself and they cannot interleave: an append
- * cannot land its rows after a later append's, and a reset cannot wipe the log
- * under an append that then writes rows the log never held (#1063).
+ * one queued step with the rows those Actions write and the store's applied
+ * position, so a caller never orders them itself and they cannot interleave:
+ * an append cannot land its rows after a later append's, and a reset cannot
+ * wipe the log under an append that then writes rows the log never held
+ * (#1063). On IndexedDB one append's log entry, component rows and indices,
+ * the applied position and any repair of a prior gap commit in one readwrite
+ * transaction; the memory adapter's write unit has no transaction and the
+ * queue orders those steps (#1069).
  *
  * `readBase` is a member because it observes the base and (for a writer)
  * repairs the tail's component writes; no queued append can land between the
- * rebuild and the tail it ingests. Other reads are not queued, so a plain
- * reader can still catch an append between its two durable steps — the log
+ * rebuild and the tail it ingests. Other reads are not queued: on memory a
+ * plain reader can still catch an append between its durable steps — the log
  * entry is visible before the rows it writes, which is the gap the writer's
  * `readTail(appliedPosition)` repair exists for (#970).
  * Two instances writing the same database are a different problem: that is
