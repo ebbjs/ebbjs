@@ -4,8 +4,7 @@ import { addedUpdates, mergeActionUpdates } from "../internal/action-merge";
 import type { AppendOptions, LoggedAction } from "../types/action-log";
 import type { ScopedActionLog, WriteUnit } from "../internal/write-unit";
 import {
-  abortWriteTransaction,
-  openWriteTransaction,
+  runWriteTransaction,
   type IndexedDBWriteScope,
   type WriteTransaction,
 } from "./write-scope.indexeddb";
@@ -123,15 +122,7 @@ export const createIndexedDBActionLog = (
   ): Promise<readonly LoggedAction[]> => {
     const scope = unit?.scope;
     if (scope !== undefined) return appendPageIn(scope.transaction, page);
-    const tx = openWriteTransaction(db, ["actions", "sequence"]);
-    try {
-      const entries = await appendPageIn(tx, page);
-      await tx.done;
-      return entries;
-    } catch (error) {
-      await abortWriteTransaction(tx);
-      throw error;
-    }
+    return runWriteTransaction(db, ["actions", "sequence"], (tx) => appendPageIn(tx, page));
   };
 
   const log: ScopedActionLog<IndexedDBWriteScope> = {
@@ -151,12 +142,7 @@ export const createIndexedDBActionLog = (
       return appendPage(actions, unit);
     },
 
-    async readTail(
-      afterPosition: number,
-      unit?: WriteUnit<IndexedDBWriteScope>,
-    ): Promise<readonly LoggedAction[]> {
-      const scope = unit?.scope;
-      if (scope !== undefined) return readTailInTransaction(scope.transaction, afterPosition);
+    async readTail(afterPosition: number): Promise<readonly LoggedAction[]> {
       const tx = db.transaction("actions", "readonly");
       const stored = await tx.store
         .index("position")

@@ -29,7 +29,6 @@ export interface ScopedActionLog<TScope> extends ActionLog {
     options?: AppendOptions,
     unit?: WriteUnit<TScope>,
   ): Promise<readonly LoggedAction[]>;
-  readTail(afterPosition: number, unit?: WriteUnit<TScope>): Promise<readonly LoggedAction[]>;
 }
 
 /** The EntityStore operations a write unit can run in its own scope. */

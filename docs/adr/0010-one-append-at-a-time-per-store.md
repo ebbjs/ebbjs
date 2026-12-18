@@ -103,11 +103,14 @@ writers whose component writes race.
   the queue now. The store still accepts direct writes for adapter and test
   use; the adapter's append joins its component writes to the write unit's
   transaction on IndexedDB (#1069).
-- Two tests force the interleaving and one covers rejection isolation, all in
-  the shared adapter suite, so memory and IndexedDB cannot drift apart again.
-  The ordering test asserts that no later append has written rows while one
-  append holds the store — an assertion, not a race margin. `readBase` has its
-  own member tests: a rebuild held in flight leaves the append queued behind it
+- The ordering test that forces one append to hold the store runs on the
+  memory adapter, where it asserts that no later append has written rows while
+  one append is held — an assertion, not a race margin. A timer gate cannot
+  hold an IndexedDB transaction open, so IndexedDB's own adapter tests pin the
+  transaction's store set, rollback and in-transaction watermark read instead.
+  Rejection isolation is shared by the adapter suite: a failed append does not
+  stall the one queued behind it. `readBase` has its own member tests, shared
+  by both adapters: a rebuild held in flight leaves the append queued behind it
   unincluded in the base it returns, and an append cannot land while a non-empty
   tail repair is writing it.
 

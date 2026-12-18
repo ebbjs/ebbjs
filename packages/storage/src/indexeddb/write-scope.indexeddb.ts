@@ -30,6 +30,23 @@ export const abortWriteTransaction = async (transaction: WriteTransaction): Prom
   await transaction.done.catch(() => {});
 };
 
+/** Run one readwrite transaction over `stores`, committing or rolling back as a unit. */
+export const runWriteTransaction = async <T>(
+  db: IDBPDatabase<EbbDBSchema>,
+  stores: readonly StoreNames<EbbDBSchema>[],
+  run: (transaction: WriteTransaction) => Promise<T>,
+): Promise<T> => {
+  const transaction = openWriteTransaction(db, stores);
+  try {
+    const result = await run(transaction);
+    await transaction.done;
+    return result;
+  } catch (error) {
+    await abortWriteTransaction(transaction);
+    throw error;
+  }
+};
+
 /** The store's applied log position, read on the unit's transaction. */
 export const readAppliedPositionInTransaction = async (
   transaction: WriteTransaction,
