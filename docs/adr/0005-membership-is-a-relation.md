@@ -83,12 +83,13 @@ the read path already uses the word correctly.
 4. **The key set belongs to the result, and there is exactly one of it.** A
    result registers `membership:<id>` for the ids it projects through
    `depend(dependencies, indices?)` (#1007). Keys come from ids only — never from
-   values, rows, or a group list — so a result that holds only ids after #991
-   still holds precise keys. Dispatch, `isRelevant`, and the patch gate read
-   that one set; `isRelevant` must not keep a wider second test, because dispatch
-   now touches fewer entries than the compiled read set matches. Removing
-   `ebb/membership` from the read set without teaching `isRelevant` the new keys
-   would silently skip the change, so the two move together.
+   values, rows, or a group list — so a result that holds only ids — a
+   collection result, or any ids-only retention — still holds precise keys.
+   Dispatch, `isRelevant`, and the patch gate read that one set; `isRelevant`
+   must not keep a wider second test, because dispatch now touches fewer entries
+   than the compiled read set matches. Removing `ebb/membership` from the read
+   set without teaching `isRelevant` the new keys would silently skip the change,
+   so the two move together.
 5. **Resolving a membership change.** The `membership` resolver (#961) already
    answers row subscriptions keyed on the filed entity id; a query result's keys
    mean the same thing. A membership row arriving, refiling, or changing value
@@ -105,8 +106,8 @@ the read path already uses the word correctly.
    but is not yet the win.
 7. **The row index stays membership's source of truth.** #978's scope eviction
    keeps reading it, so a value never decides which groups a client is in and #978
-   needs no revision. #991's inactive result keeps the ids it projects, so it
-   keeps precise keys while it holds no rows.
+   needs no revision. A result's membership keys come from the ids it projects, not
+   from its values, so they stay precise whatever happens to the values.
 
 ## Consequences
 
@@ -167,5 +168,5 @@ the read path already uses the word correctly.
   need payload-derived delivery scope. The client-side copy would need the same
   invalidation this decision declines to pay.
 
-References: #1008, #962, #1007, #1005, #1004, #978, #991, #971, #961, #965.
+References: #1008, #962, #1007, #1005, #1004, #978, #971, #961, #965.
 See also `docs/research/membership-and-links-as-components.md`.
