@@ -30,6 +30,7 @@ const factory = async (): Promise<StorageAdapter> => {
 defineAdapterTests({
   name: "IndexedDB",
   factory,
+  atomicAppend: true,
 });
 
 describe("IndexedDB append transaction (#1069)", () => {

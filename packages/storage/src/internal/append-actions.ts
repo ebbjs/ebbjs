@@ -68,7 +68,7 @@ export const createActions = <TScope>({
     append: (action: Action, options?: AppendOptions) =>
       queue(() =>
         inWriteUnit(async (unit) => {
-          const entry = await actionLog.append(action, undefined, unit);
+          const entry = await actionLog.append(action, options, unit);
           await writePlanOf(unit, [entry], options);
           return entry;
         }),
@@ -77,7 +77,7 @@ export const createActions = <TScope>({
     appendMany: (actions: readonly Action[], options?: AppendOptions) =>
       queue(() =>
         inWriteUnit(async (unit) => {
-          const entries = await actionLog.appendMany(actions, undefined, unit);
+          const entries = await actionLog.appendMany(actions, options, unit);
           await writePlanOf(unit, entries, options);
           return entries;
         }),

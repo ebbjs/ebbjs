@@ -12,7 +12,7 @@ import type {
   WriteComponentsOptions,
 } from "../types/entity-store";
 import type { ScopedEntityStore, WriteUnit } from "../internal/write-unit";
-import { runWriteTransaction, type IndexedDBWriteScope } from "./write-scope.indexeddb";
+import { inWriteScope, type IndexedDBWriteScope } from "./write-scope.indexeddb";
 import {
   componentOfWrite,
   entityOfRowState,
@@ -39,6 +39,13 @@ import {
 import { APPLIED_POSITION_SEQUENCE_ID, type EbbDBSchema } from "./schema";
 
 type Tx<M extends IDBTransactionMode> = IDBPTransaction<EbbDBSchema, StoreNames<EbbDBSchema>[], M>;
+
+const WRITE_STORES: readonly StoreNames<EbbDBSchema>[] = [
+  "rows",
+  "components",
+  "relationships",
+  "sequence",
+];
 
 /** The `[id, ...]` range covering every component of row `id`. */
 const rowComponentsRange = (id: string): IDBKeyRange =>
@@ -132,7 +139,7 @@ export const createIndexedDBEntityStore = (
 ): ScopedEntityStore<IndexedDBWriteScope> => {
   /** Run one readwrite unit, aborting it together when any write fails. */
   const withWriteTx = <T>(run: (tx: Tx<"readwrite">) => Promise<T>): Promise<T> =>
-    runWriteTransaction(db, ["rows", "components", "relationships", "sequence"], run);
+    inWriteScope(db, WRITE_STORES, undefined, run);
 
   const writeWholeRow = async (entity: Entity): Promise<void> => {
     await withWriteTx((tx) => setRowIn(tx, entity));
@@ -354,12 +361,7 @@ export const createIndexedDBEntityStore = (
       unit?: WriteUnit<IndexedDBWriteScope>,
     ): Promise<void> {
       if (writes.length === 0 && options?.appliedPosition === undefined) return;
-      const scope = unit?.scope;
-      if (scope !== undefined) {
-        await applyWritesIn(scope.transaction, writes, options);
-        return;
-      }
-      await withWriteTx((tx) => applyWritesIn(tx, writes, options));
+      await inWriteScope(db, WRITE_STORES, unit, (tx) => applyWritesIn(tx, writes, options));
     },
 
     async appliedPosition(): Promise<number> {

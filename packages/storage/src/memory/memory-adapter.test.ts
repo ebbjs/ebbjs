@@ -22,6 +22,7 @@ const waitForUnreachable = (): Promise<void> =>
 defineAdapterTests({
   name: "Memory",
   factory: () => createMemoryAdapter(),
+  atomicAppend: false,
 });
 
 describe("Memory adapter non-atomic append path", () => {
@@ -92,25 +93,6 @@ describe("Memory adapter non-atomic append path", () => {
       model: "todo",
       exists: true,
     });
-    expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
-      value: "Updated",
-      update_id: "u_2_title",
-    });
-  });
-
-  it("rejects one append without stalling the append queued behind it", async () => {
-    const adapter = createMemoryAdapter();
-    vi.spyOn(adapter.entities, "writeComponents").mockRejectedValueOnce(new Error("write failed"));
-
-    const failing = adapter.actions.append(buildPutAction());
-    const following = adapter.actions.append(buildPatchAction());
-    const rejected = expect(failing).rejects.toThrow("write failed");
-    await rejected;
-    await following;
-
-    expect(await adapter.actions.lastPosition()).toBe(2);
-    expect(await adapter.entities.appliedPosition()).toBe(2);
-    expect(await adapter.entities.rowMeta("todo_1")).toMatchObject({ exists: true });
     expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
       value: "Updated",
       update_id: "u_2_title",

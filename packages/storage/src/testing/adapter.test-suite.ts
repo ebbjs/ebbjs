@@ -30,6 +30,8 @@ const waitForUnreachable = (): Promise<void> =>
 export interface AdapterTestSuiteOptions {
   name: string;
   factory: () => Promise<StorageAdapter> | StorageAdapter;
+  /** Whether a failed append rolls back its log entry with the row write. */
+  atomicAppend: boolean;
 }
 
 /**
@@ -38,7 +40,11 @@ export interface AdapterTestSuiteOptions {
  * exposes by reference (`entities`, `cursors`, `outbox`, `replica`) is covered
  * by its own suite and is not retested here.
  */
-export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): void => {
+export const defineAdapterTests = ({
+  name,
+  factory,
+  atomicAppend,
+}: AdapterTestSuiteOptions): void => {
   describe(`${name} StorageAdapter`, () => {
     // A test that fails mid-way leaves its spy installed for the next one.
     afterEach(() => {
@@ -273,9 +279,9 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         expect(await adapter.entities.rowMeta("todo_1")).toBe(null);
       });
 
-      // Guards the queue's rejection isolation (ADR 0010, decision 1): the
-      // following append succeeds whether the failed append left a log entry
-      // (memory) or rolled its transaction back (IndexedDB).
+      // Guards the queue's rejection isolation (ADR 0010, decision 1) and pins
+      // each adapter's post-failure contract: the failed append's log entry
+      // stays on memory and rolls back with its transaction on IndexedDB.
       it("rejects one append without stalling the append queued behind it", async () => {
         const adapter = await factory();
 
@@ -295,8 +301,9 @@ export const defineAdapterTests = ({ name, factory }: AdapterTestSuiteOptions): 
         await following;
         write.mockRestore();
 
-        expect(await adapter.actions.lastPosition()).toBeGreaterThanOrEqual(1);
-        expect(await adapter.entities.appliedPosition()).toBeGreaterThanOrEqual(1);
+        const expectedPosition = atomicAppend ? 1 : 2;
+        expect(await adapter.actions.lastPosition()).toBe(expectedPosition);
+        expect(await adapter.entities.appliedPosition()).toBe(expectedPosition);
         expect(await adapter.entities.rowMeta("todo_1")).not.toBeNull();
         expect(await adapter.entities.readComponent("todo_1", "todo/title")).toMatchObject({
           value: "Updated",

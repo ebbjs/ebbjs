@@ -1,4 +1,5 @@
 import type { IDBPDatabase, IDBPTransaction, StoreNames } from "idb";
+import type { WriteUnit } from "../internal/write-unit";
 import { APPLIED_POSITION_SEQUENCE_ID, type EbbDBSchema } from "./schema";
 
 export type WriteTransaction = IDBPTransaction<EbbDBSchema, StoreNames<EbbDBSchema>[], "readwrite">;
@@ -45,6 +46,18 @@ export const runWriteTransaction = async <T>(
     await abortWriteTransaction(transaction);
     throw error;
   }
+};
+
+/** Run a store operation inside the unit's transaction, or one new transaction. */
+export const inWriteScope = <T>(
+  db: IDBPDatabase<EbbDBSchema>,
+  stores: readonly StoreNames<EbbDBSchema>[],
+  unit: WriteUnit<IndexedDBWriteScope> | undefined,
+  run: (transaction: WriteTransaction) => Promise<T>,
+): Promise<T> => {
+  const scope = unit?.scope;
+  if (scope !== undefined) return run(scope.transaction);
+  return runWriteTransaction(db, stores, run);
 };
 
 /** The store's applied log position, read on the unit's transaction. */

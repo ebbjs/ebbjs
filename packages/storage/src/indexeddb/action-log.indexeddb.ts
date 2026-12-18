@@ -4,7 +4,7 @@ import { addedUpdates, mergeActionUpdates } from "../internal/action-merge";
 import type { AppendOptions, LoggedAction } from "../types/action-log";
 import type { ScopedActionLog, WriteUnit } from "../internal/write-unit";
 import {
-  runWriteTransaction,
+  inWriteScope,
   type IndexedDBWriteScope,
   type WriteTransaction,
 } from "./write-scope.indexeddb";
@@ -116,14 +116,11 @@ export const readTailInTransaction = async (
 export const createIndexedDBActionLog = (
   db: IDBPDatabase<EbbDBSchema>,
 ): ScopedActionLog<IndexedDBWriteScope> => {
-  const appendPage = async (
+  const appendPage = (
     page: readonly Action[],
     unit?: WriteUnit<IndexedDBWriteScope>,
-  ): Promise<readonly LoggedAction[]> => {
-    const scope = unit?.scope;
-    if (scope !== undefined) return appendPageIn(scope.transaction, page);
-    return runWriteTransaction(db, ["actions", "sequence"], (tx) => appendPageIn(tx, page));
-  };
+  ): Promise<readonly LoggedAction[]> =>
+    inWriteScope(db, ["actions", "sequence"], unit, (tx) => appendPageIn(tx, page));
 
   const log: ScopedActionLog<IndexedDBWriteScope> = {
     async append(
