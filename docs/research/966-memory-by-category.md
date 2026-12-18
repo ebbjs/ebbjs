@@ -24,7 +24,8 @@ and `933-*`/`957` history for residency.
 - **[measured] With a 1,024-entry journal, 100 unconfirmed optimistic writes, and one released
   result holding 10,000 projected rows, the same tab's steady state is 12.6 MB of JSON.** The
   journal is 0.1 MB, the overlay with its composed views 0.1 MB, and the inactive result 0.7 MB —
-  the last one is #991's target.
+  the last one was #991's measured target, now closed as not pursued: the snapshot is dropped
+  at the residency TTL and value eviction is Residency's rule (ADR 0007).
 - **[measured] The full-row snapshot `toRecord()` writes is 9.1 MB**, 1.2 MB more than the rows
   and values it persists, because it also writes a version stamp per component. #977 replaces it
   with a row list.
@@ -151,8 +152,11 @@ this one (ADR [`0003`](../adr/0003-one-writer-per-local-store.md)).
   rows/store reads are unchanged; repeat `load` rises from ~27 to ~36 ms on the 20,101-row
   fixture because entries are canonicalised as they are set.
 - **An inactive result keeps the whole projection.** Releasing a 10,000-row result leaves a
-  0.7 MB array of projected rows, plus the claims it still holds for one residency TTL. #991
-  drops the rows and re-projects on remount; this is the measured "before".
+  0.7 MB array of projected rows, plus the holds it still owns for one residency TTL; the
+  snapshot and holds end together when that TTL elapses. #991 proposed dropping the rows
+  earlier and re-projecting on remount, and was closed as not pursued: this remains the
+  measured cost of the one-TTL inactive window, and value eviction is Residency's rule
+  (ADR 0007).
 - **The snapshot is a second copy of the base.** 9.1 MB for a base that is 7.9 MB of rows and
   values, because `toRecord()` writes a version stamp for every component of every row. #977
   replaces the full-row snapshot with a row list.
@@ -195,8 +199,9 @@ invariant is in `packages/client/src/benchmark/__tests__/replica-read-model.test
   accounted in; JSON bytes are stable and category-comparable, but a V8 heap budget would need
   the heap harness. The category split is the part both can share.
 - **What counts as an inactive result's bytes?** This note counts the entry's published
-  `QueryResult` (projected rows included) and not its claim list or read set. #991 removes the
-  rows; the remaining claim list is the registry's bookkeeping.
+  `QueryResult` (projected rows included) and not its hold list or read set. #991 proposed
+  removing the rows and was closed as not pursued; the remaining hold list is the registry's
+  bookkeeping.
 - **The index is one bucket.** #989's acceptance ("the index is smaller") may want its own split
   (adjacency vs component-existence vs version stamps) before it can attribute a win. This slice
   deliberately keeps the issue's seven categories.
